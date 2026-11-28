@@ -960,7 +960,7 @@ impl Sim {
                 let mut stranger = Kernel::new(InstanceId::new(u64::MAX), Limits::DEFAULT.with_effects(1))
                     .map_err(|error| format!("別の実行インスタンスを作れない: {error:?}"))?;
                 let permit = match kome::start_run(&mut stranger, held.permit, &mut kome::Contexts::<()>::new()) {
-                    Err(kome::NotRun::Rejected { permit, loaded: None, error: Error::Foreign }) => permit,
+                    Err(kome::NotStarted::Rejected { permit, error: Error::Foreign }) => permit,
                     other => return Err(format!("RUN-1: 別の実行インスタンスが実行を始めた、または実行権を返さなかった: {other:?}")),
                 };
                 let permit = match stranger.relinquish(permit, stop, consumed) {

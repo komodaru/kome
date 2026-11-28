@@ -54,8 +54,14 @@ pub enum HostFault {
 }
 
 /// 実行権は、このホストの `Kernel` から借りて同じ `Kernel` へ返す。拒否されるのは内部の誤りである。
-impl<C> From<kome::NotRun<C>> for HostFault {
-    fn from(refused: kome::NotRun<C>) -> HostFault {
+impl From<kome::NotStarted> for HostFault {
+    fn from(refused: kome::NotStarted) -> HostFault {
+        HostFault::Kernel(refused.error())
+    }
+}
+
+impl<C> From<kome::NotFinished<C>> for HostFault {
+    fn from(refused: kome::NotFinished<C>) -> HostFault {
         HostFault::Kernel(refused.error())
     }
 }
@@ -327,13 +333,14 @@ impl<C, P: Personality<C>> Host<C, P> {
                 guard = self.sleep(guard)?;
                 continue;
             };
-            let (permit, mut loaded) = start_run(&mut state.kernel, permit, &mut state.contexts)?;
+            let mut run = start_run(&mut state.kernel, permit, &mut state.contexts)?;
             drop(guard);
-            let stopped = executor.run(&permit, loaded.context());
+            let (permit, context) = run.parts();
+            let stopped = executor.run(permit, context);
             guard = self.lock()?;
             let before = guard.kernel.next_deadline();
             let state = &mut *guard;
-            let ran = finish_run(&mut state.kernel, permit, loaded, stopped, &mut state.contexts)?;
+            let ran = finish_run(&mut state.kernel, run, stopped, &mut state.contexts)?;
             state.personality.stopped(&mut state.kernel, &mut state.contexts, &ran)?;
             returned = Some(before);
         }

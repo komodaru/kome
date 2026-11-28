@@ -94,8 +94,13 @@ kome は、複数の OS Personality に共通する状態管理だけを持つ�
   内部の障害 (`NotRelinquished::Failed`) とは型で区別する。検査: lint `permit-returned`。
 - 実行器の入口 (`start_run`、`finish_run`、`run_permit`) は、実行を始める前と終える前に、実行権が
   その `Kernel` の貸しているものかを確かめる (`Kernel::lent`)。違えば、実行器を動かさず、文脈にも触れずに、
-  実行権と取り出していた文脈を失敗の値 (`NotRun::Rejected`) に入れて返す。別の `Kernel` の実行権で
-  ゲストが一度でも動くことは無く、貸した `Kernel` へ返せる。検査: lint `executor-contract`、決定的シミュレーション。
+  始める前なら実行権を (`NotStarted::Rejected`)、終える前なら始めた実行 (`StartedRun`、実行権と文脈の組) を
+  失敗の値 (`NotFinished::Rejected`) に入れて返す。別の `Kernel` の実行権でゲストが一度でも動くことは無く、
+  貸した `Kernel` へ返せる。検査: lint `executor-contract`、決定的シミュレーション。
+- 実行を始めると、実行権と、その実行のために取り出した文脈は一つの値 (`StartedRun`) になる。作れるのは
+  `start_run` だけで、`finish_run` も拒否の値もこの組のまま受け渡す。別々の実行の実行権と文脈を組み合わせて
+  終えることも、終える前の拒否から実行権だけを取り出して文脈を失うこともできない。検査: `exec.rs` の
+  compile_fail 試験、試験 `two_started_runs_finish_with_their_own_contexts`、lint `executor-contract`。
 - 実行権は、実行インスタンス、スレッド、プロセス、worker、実行の番号、アドレス空間の世代、
   実行してよい量を持つ。kome も貸し出しを記録し、返却のときに照合する (台帳 RUN-1)。
 - 実行の番号 (`RunGen`) は、一つの `Kernel` の中でスレッドをまたいで一意である (貸すたびに通し番号を

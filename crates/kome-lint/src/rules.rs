@@ -376,10 +376,14 @@ pub const RULES: &[Rule] = &[
         keeps: &[
             Keep { path: SCHED_RS, needle: "            stop_allowed(stop, interrupted, permit.budget, consumed).map_err(Error::Refused)?;\n", why: "relinquish が、受理の前に理由を確かめていない (stop_allowed)", broken: "" },
             Keep { path: SCHED_RS, needle: "        match after_stop(stop, kill) {", why: "実行権を返したスレッドの行き先を、理由と終了要求から決めていない (after_stop)", broken: "        match after_stop(stop, None) {" },
-            Keep { path: SIM_RS, needle: "Err(kome::NotRun::Rejected { permit, loaded: None, error: Error::Foreign }) => permit,", why: "決定的シミュレーションが、別の実行インスタンスの実行権で実行を始めないことを確かめていない", broken: "Err(kome::NotRun::Rejected { permit, .. }) => permit," },
+            Keep { path: SIM_RS, needle: "Err(kome::NotStarted::Rejected { permit, error: Error::Foreign }) => permit,", why: "決定的シミュレーションが、別の実行インスタンスの実行権で実行を始めないことを確かめていない", broken: "Err(kome::NotStarted::Rejected { permit, .. }) => permit," },
             Keep { path: TESTS_RS, needle: "fn a_permit_of_another_kernel_never_runs_and_comes_back_whole()", why: "別の Kernel の実行権が実行器を動かさずに返る試験が無い", broken: "fn a_permit_of_another_kernel()" },
-            Keep { path: EXEC_RS, needle: "        Err(NotRelinquished::Rejected(permit, error)) => NotRun::Rejected { permit, loaded: None, error },", why: "hand_back が、受け取られなかった実行権を返していない", broken: "        Err(NotRelinquished::Rejected(_, error)) => NotRun::Failed(error)," },
-            Keep { path: EXEC_RS, needle: "#[must_use = \"拒否された実行権は into_permit で取り戻す\"]\n#[derive(Debug)]\npub enum NotRun<C> {", why: "拒否の値 (NotRun) を捨てても警告が出ない、または複製できる", broken: "#[derive(Debug)]\npub enum NotRun<C> {" },
+            Keep { path: EXEC_RS, needle: "        Err(NotRelinquished::Rejected(..)) => Error::Broken(Invariant::RunOnePermit),", why: "hand_back が、lent を通った実行権の拒否を内部の障害として報告していない", broken: "        Err(NotRelinquished::Rejected(_, error)) => error," },
+            Keep { path: EXEC_RS, needle: "#[must_use = \"拒否された実行権は into_permit で取り戻す\"]\n#[derive(Debug, PartialEq, Eq)]\npub enum NotStarted {", why: "始める前の拒否の値 (NotStarted) を捨てても警告が出ない", broken: "#[derive(Debug, PartialEq, Eq)]\npub enum NotStarted {" },
+            Keep { path: EXEC_RS, needle: "#[must_use = \"拒否された実行は into_run で取り戻し、始めた Kernel の finish_run へ渡す\"]\n#[derive(Debug)]\npub enum NotFinished<C> {", why: "終える前の拒否の値 (NotFinished) を捨てても警告が出ない、または複製できる", broken: "#[derive(Debug, Clone)]\npub enum NotFinished<C> {" },
+            Keep { path: EXEC_RS, needle: "#[must_use = \"始めた実行は finish_run で終える\"]\n#[derive(Debug)]\npub struct StartedRun<C> {\n    permit: RunPermit,\n    loaded: Loaded<C>,\n}", why: "始めた実行 (StartedRun) の中身が外から組み立てられる、複製できる、または捨てても警告が出ない (レビュー K4)", broken: "#[derive(Debug)]\npub struct StartedRun<C> {\n    pub permit: RunPermit,\n    pub loaded: Loaded<C>,\n}" },
+            Keep { path: EXEC_RS, needle: "pub fn finish_run<C>(kernel: &mut Kernel, run: StartedRun<C>, stopped: Stopped, contexts: &mut Contexts<C>) -> Result<Ran, NotFinished<C>> {", why: "finish_run が、実行権と文脈を組 (StartedRun) で受け取っていない (レビュー K4)", broken: "pub fn finish_run<C>(kernel: &mut Kernel, run: StartedRun<C>, stopped: Stopped, contexts: &mut Contexts<C>) -> Result<Ran, NotStarted> {" },
+            Keep { path: TESTS_RS, needle: "fn two_started_runs_finish_with_their_own_contexts()", why: "同時に始めた二つの実行が、それぞれの文脈で終わる試験が無い (レビュー K4)", broken: "fn two_started_runs()" },
             Keep { path: SIM_RS, needle: "if self.rank(*other) > self.rank(picked) {", why: "優先度の高いスレッドを飛ばしていないこと", broken: "if false {" },
             Keep { path: SIM_RS, needle: "if self.rank(*other) == self.rank(picked) && *theirs < mine {", why: "同じ優先度の中で、先に実行待ちになったスレッドを飛ばしていないこと", broken: "if false {" },
             Keep { path: SIM_RS, needle: "if let Some(idle) = self.since.keys().find(|thread| self.open(**thread)) {", why: "貸せるスレッドがあるのに貸さないことが無いこと", broken: "if let Some(idle) = None::<&ThreadId> {" },
@@ -391,9 +395,10 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(ARCHITECTURE_MD, |text| text.replace("| `Stop::Fault` |", "| `Stop::Trap` |")),
             |repo| repo.edit(SCHED_RS, |text| text.replace("        self.lend(worker, at).map(Some)", "        self.ready.remove(at);\n        Ok(None)")),
             |repo| repo.edit("crates/kome/src/exec.rs", |text| text.replace("#[must_use = \"取り出した文脈は Contexts::save で戻さなければならない\"]\n#[derive(Debug)]", "#[derive(Debug, Clone)]")),
-            |repo| repo.edit(EXEC_RS, |text| text.replace("        Err(NotRelinquished::Rejected(permit, error)) => return Err(hand_back(kernel, permit, stopped.consumed, error)),", "        Err(NotRelinquished::Rejected(_, error)) => return Err(NotRun::Failed(error)),")),
+            |repo| repo.edit(EXEC_RS, |text| text.replace("            return Err(NotFinished::Failed(hand_back(kernel, permit, stopped.consumed, error)));\n        }", "            return Err(NotFinished::Failed(error));\n        }")),
             |repo| repo.edit(EXEC_RS, |text| text.replacen("    if let Err(error) = kernel.lent(&permit) {\n", "    if let Err(error) = Ok::<(), Error>(()) {\n", 1)),
-            |repo| repo.edit(EXEC_RS, |text| text.replace("        return Err(NotRun::Rejected { permit, loaded: Some(loaded), error });", "        return Err(NotRun::Failed(error));")),
+            |repo| repo.edit(EXEC_RS, |text| text.replace("        return Err(NotFinished::Rejected { run, error });", "        return Err(NotFinished::Failed(error));")),
+            |repo| repo.edit(EXEC_RS, |text| text.replace("    /// 受け取らなかった実行を、実行権と文脈の組のまま取り戻す。", "    /// 実行権だけを取り戻す。\n    #[must_use]\n    pub fn into_permit(self) -> Option<RunPermit> {\n        self.into_run().map(|run| run.permit)\n    }\n\n    /// 受け取らなかった実行を、実行権と文脈の組のまま取り戻す。")),
         ],
     },
     Rule {
@@ -523,7 +528,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: HOST_TESTS_RS, needle: "fn a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one() {", why: "実スレッド: 実行権を返した worker が作った期限で、眠っている worker が起きる", broken: "fn a_deadline()" },
         ],
         breaks: &[
-            |repo| repo.edit(HOST_RS, |text| text.replace("            drop(guard);\n            let stopped = executor.run(", "            let stopped = executor.run(")),
+            |repo| repo.edit(HOST_RS, |text| text.replace("            drop(guard);\n            let (permit, context) = run.parts();\n", "            let (permit, context) = run.parts();\n")),
             |repo| repo.append(HOST_RS, "fn other() -> std::sync::Mutex<u8> { std::sync::Mutex::new(0) }"),
             |repo| repo.append("crates/kome-host-std/src/store.rs", "use std::sync::atomic::AtomicBool;"),
             |repo| repo.append(HOST_RS, "fn back(kernel: &mut Kernel, permit: RunPermit) { let _ = kernel.relinquish(permit, kome::Stop::Trap, kome::Budget::new(0)); }"),
@@ -2022,9 +2027,9 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
         }
     }
     let kept = [
-        ("            drop(guard);\n            let stopped = executor.run(&permit, loaded.context());\n            guard = self.lock()?;\n", "ゲストは錠を放してから実行し、戻ったら取り直す"),
-        ("            let (permit, mut loaded) = start_run(&mut state.kernel, permit, &mut state.contexts)?;", "文脈は start_run で取り出す"),
-        ("            let ran = finish_run(&mut state.kernel, permit, loaded, stopped, &mut state.contexts)?;", "実行権は finish_run で返す"),
+        ("            drop(guard);\n            let (permit, context) = run.parts();\n            let stopped = executor.run(permit, context);\n            guard = self.lock()?;\n", "ゲストは錠を放してから実行し、戻ったら取り直す"),
+        ("            let mut run = start_run(&mut state.kernel, permit, &mut state.contexts)?;", "文脈は start_run で取り出す"),
+        ("            let ran = finish_run(&mut state.kernel, run, stopped, &mut state.contexts)?;", "実行権は finish_run で返す"),
     ];
     for (needed, what) in kept {
         if !host.contains(needed) {
@@ -2518,19 +2523,24 @@ fn executor_contract(repo: &Repo, report: &mut Report) {
     if !exec.contains("#[must_use = \"取り出した文脈は Contexts::save で戻さなければならない\"]\n#[derive(Debug)]\npub struct Loaded<C> {") {
         report.add_at(repo, "crates/kome/src/exec.rs", "pub struct Loaded", "取り出した文脈 (Loaded) が複製できる、または捨てても警告が出ない");
     }
-    if exec.matches("Err(hand_back(kernel, permit, ").count() != 3 {
+    if exec.matches("(hand_back(kernel, permit, ").count() != 3 {
         report.add_at(repo, EXEC_RS, "pub fn run_permit", "run_permit が、失敗を返す前に実行権を返していない経路がある");
     }
     // 実行を始める前と終える前に、実行権がこの Kernel の貸しているものかを確かめる。拒否した実行権と
     // 取り出していた文脈は、失わずに呼び出した側へ返す。
     let whole = [
-        ("    if let Err(error) = kernel.lent(&permit) {\n        return Err(NotRun::Rejected { permit, loaded: None, error });\n    }\n    match contexts.load(&permit) {", "start_run が、文脈を取り出す前に実行権の所属を確かめていない"),
-        ("    if let Err(error) = kernel.lent(&permit) {\n        return Err(NotRun::Rejected { permit, loaded: Some(loaded), error });\n    }\n    let thread = permit.thread();\n    if let Err(error) = contexts.save(loaded) {", "finish_run が、文脈を戻す前に実行権の所属を確かめていない、または拒否した文脈を返していない"),
+        ("    if let Err(error) = kernel.lent(&permit) {\n        return Err(NotStarted::Rejected { permit, error });\n    }\n    match contexts.load(&permit) {", "start_run が、文脈を取り出す前に実行権の所属を確かめていない"),
+        ("    if let Err(error) = kernel.lent(&run.permit) {\n        return Err(NotFinished::Rejected { run, error });\n    }\n    let StartedRun { permit, loaded } = run;\n    let thread = permit.thread();\n    if let Err(error) = contexts.save(loaded) {", "finish_run が、文脈を戻す前に実行権の所属を確かめていない、または拒否した実行を組のまま返していない"),
     ];
     for (needed, what) in whole {
         if !exec.contains(needed) {
             report.add_at(repo, EXEC_RS, "pub fn start_run", what);
         }
+    }
+    // 終える前の拒否から実行権だけを取り出す口を作らない (文脈を失う。レビュー K3)。
+    let finished = exec.split("impl<C> NotFinished<C> {").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap_or("");
+    if finished.is_empty() || finished.contains("-> Option<RunPermit>") || finished.contains("-> RunPermit") {
+        report.add_at(repo, EXEC_RS, "pub enum NotFinished", "NotFinished から実行権だけを取り出す口がある (文脈を失う)。into_run で組のまま返す");
     }
 }
 

@@ -3836,37 +3836,73 @@ fn a_permit_of_another_kernel_never_runs_and_comes_back_whole() {
     assert_eq!(theirs.lent(&permit), Ok(()));
     // 別の Kernel へ渡すと、実行器は一度も動かず、実行権がそのまま返ってくる。
     let before = ours.snapshot().unwrap();
-    let Err(NotRun::Rejected { permit, loaded: None, error: Error::Foreign }) = run_permit(&mut ours, permit, &mut executor, &mut contexts) else {
+    let Err(NotRun::NotStarted(NotStarted::Rejected { permit, error: Error::Foreign })) = run_permit(&mut ours, permit, &mut executor, &mut contexts) else {
         panic!("別の Kernel の実行権を受け取った");
     };
     assert_eq!((executor.runs.len(), theirs.running_count(), ours == before), (0, 1, true));
-    // 実行の後半を別の Kernel へ渡しても、実行権と文脈の両方が返ってくる。
-    let (permit, loaded) = start_run(&mut theirs, permit, &mut contexts).unwrap();
+    // 実行の後半を別の Kernel へ渡しても、始めた実行 (実行権と文脈) がそのまま返ってくる。
+    let mut run = start_run(&mut theirs, permit, &mut contexts).unwrap();
+    *run.context() = 50;
     let stopped = Stopped::new(Stop::Yielded, Budget::new(1));
-    let Err(NotRun::Rejected { permit, loaded: Some(loaded), error: Error::Foreign }) = finish_run(&mut ours, permit, loaded, stopped, &mut contexts) else {
-        panic!("別の Kernel の実行権を受け取った");
-    };
-    assert_eq!((theirs.running_count(), ours == before), (1, true));
-    // 返ってきたものを、貸した Kernel へ返せる。
-    let ran = ok!(theirs, finish_run(&mut theirs, permit, loaded, stopped, &mut contexts));
+    let refused = finish_run(&mut ours, run, stopped, &mut contexts).unwrap_err();
+    assert_eq!((refused.error(), theirs.running_count(), ours == before), (Error::Foreign, 1, true));
+    // 取り戻す口は、実行権と文脈を組のまま返す (レビュー K3: 実行権だけを取り出して文脈を失わない)。
+    let mut run = refused.into_run().unwrap();
+    assert_eq!((*run.context(), run.permit().thread()), (50, t));
+    let ran = ok!(theirs, finish_run(&mut theirs, run, stopped, &mut contexts));
     assert_eq!((ran.stopped().consumed(), theirs.limits().workers()), (Budget::new(1), 2));
-    assert_eq!((ran.fate(), theirs.running_count(), contexts.remove(t)), (ThreadFate::Ready, 0, Ok(Some(5))));
-    // 取り戻す口も同じものを返す。
+    assert_eq!((ran.fate(), theirs.running_count()), (ThreadFate::Ready, 0));
+    // 戻した文脈で、次の実行を続けられる。
+    let ran = ok!(theirs, run_once(&mut theirs, W0, &mut executor, &mut contexts)).unwrap();
+    assert_eq!((ran.thread(), executor.runs.last().map(|run| run.2)), (t, Some(51)));
+    assert_eq!(contexts.remove(t), Ok(Some(51)));
+    contexts.insert(t, 5).unwrap();
+    // 始める前の拒否は、実行権を返す。文脈は取り出していない。
     let permit = ok!(theirs, theirs.grant(W0)).unwrap();
     let refused = start_run(&mut ours, permit, &mut contexts).unwrap_err();
     assert_eq!(refused.error(), Error::Foreign);
     let permit = refused.into_permit().unwrap();
     assert_eq!(ok!(theirs, theirs.relinquish(permit, Stop::Yielded, Budget::new(0))), ThreadFate::Ready);
-    assert_eq!(NotRun::<u8>::Failed(Error::Foreign).into_permit(), None);
+    assert_eq!(NotStarted::Failed(Error::Foreign).into_permit(), None);
+    assert!(NotFinished::<u8>::Failed(Error::Foreign).into_run().is_none());
     // 実行の途中で文脈の記録を取り除かれたら、文脈は戻せない。実行権は返り、スレッドはサービス中になる。
     let mut fresh: Contexts<u8> = Contexts::default();
     fresh.insert(t, 6).unwrap();
     let permit = ok!(theirs, theirs.grant(W0)).unwrap();
-    let (permit, loaded) = start_run(&mut theirs, permit, &mut fresh).unwrap();
+    let run = start_run(&mut theirs, permit, &mut fresh).unwrap();
     assert_eq!(fresh.remove(t), Ok(None));
-    let lost = finish_run(&mut theirs, permit, loaded, stopped, &mut fresh).unwrap_err();
+    let lost = finish_run(&mut theirs, run, stopped, &mut fresh).unwrap_err();
     assert_eq!((lost.error(), theirs.running_count()), (Error::Refused(Refusal::NoContext), 0));
-    assert!(lost.into_permit().is_none());
+    assert!(lost.into_run().is_none());
+}
+
+/// 二つの実行を同時に始めても、それぞれの実行権と文脈は組のまま動く (レビュー K4)。組を作れるのは
+/// start_run だけなので、別の実行の文脈で終えることは書けない (exec.rs の compile_fail 試験)。
+#[test]
+fn two_started_runs_finish_with_their_own_contexts() {
+    let mut k = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
+    let (p, _) = process(&mut k);
+    let (a, _) = thread(&mut k, p);
+    let (b, _) = thread(&mut k, p);
+    let mut contexts = Contexts::new();
+    contexts.insert(a, 10u32).unwrap();
+    contexts.insert(b, 20u32).unwrap();
+    let first = ok!(k, k.grant(W0)).unwrap();
+    let second = ok!(k, k.grant(W1)).unwrap();
+    let mut runs = [start_run(&mut k, first, &mut contexts).unwrap(), start_run(&mut k, second, &mut contexts).unwrap()];
+    for run in &mut runs {
+        let (permit, context) = run.parts();
+        assert_eq!(*context, if permit.thread() == a { 10 } else { 20 });
+        *context = context.saturating_add(1);
+    }
+    let stopped = Stopped::new(Stop::Yielded, Budget::new(1));
+    // 始めた順と逆に終えてもよい。
+    let [run_a, run_b] = runs;
+    for run in [run_b, run_a] {
+        let ran = ok!(k, finish_run(&mut k, run, stopped, &mut contexts));
+        assert_eq!(ran.fate(), ThreadFate::Ready);
+    }
+    assert_eq!((contexts.remove(a), contexts.remove(b), k.running_count()), (Ok(Some(11)), Ok(Some(21)), 0));
 }
 
 #[test]

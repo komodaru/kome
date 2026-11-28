@@ -23,11 +23,22 @@
 //! fn twice(context: kome::Loaded<u8>) -> (kome::Loaded<u8>, kome::Loaded<u8>) { (context.clone(), context) }
 //! ```
 //!
+//! 実行を始めると、実行権とその実行のために取り出した文脈は一つの値 ([`StartedRun`]) になる。
+//! 終えるときも、拒否されて取り戻すときも、二つは一緒に動く。だから、別々の実行の実行権と文脈を
+//! 組み合わせて終えることも、拒否の値から実行権だけを取り出して文脈を失うこともできない。
+//! 部品から組み立てることもできない。
+//!
+//! ```compile_fail
+//! fn join<C>(permit: kome::RunPermit, loaded: kome::Loaded<C>) -> kome::StartedRun<C> {
+//!     kome::StartedRun { permit, loaded }
+//! }
+//! ```
+//!
 //! [`run_once`] は、この約束どおりの一回ぶん (借りる、載せる、実行する、降ろす、返す) である。
 //! worker が一つのホストはこれを繰り返す。worker ごとにホストのスレッドを持つホストは、
 //! 「載せる、実行する、降ろす」を worker の側で行い、実行権と止まった理由を単一 writer へ送る。
 
-use crate::error::{Error, Refusal, Resource};
+use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::ThreadId;
 use crate::kernel::Kernel;
 use crate::sched::{Budget, NotRelinquished, RunGen, RunPermit, Stop, ThreadFate, WorkerId};
@@ -86,6 +97,8 @@ struct Slot<C> {
 }
 
 /// 実行のために取り出した、一つのスレッドの文脈。複製できない。[`Contexts::save`] で戻す。
+///
+/// [`start_run`] が取り出した文脈は、実行権と一緒に [`StartedRun`] に入る。
 #[must_use = "取り出した文脈は Contexts::save で戻さなければならない"]
 #[derive(Debug)]
 pub struct Loaded<C> {
@@ -246,20 +259,79 @@ impl Ran {
     }
 }
 
-/// 実行を始められなかった、または終えられなかった理由。
+/// 始めた実行: 実行権と、その実行のために取り出した文脈の組。
 ///
-/// 実行権は複製できないだけでなく、失敗を返すときに失ってもならない。この型は、`Kernel` が
-/// 受け取らなかった実行権と文脈を、呼び出した側へそのまま返す。
-#[must_use = "拒否された実行権は into_permit で取り戻す"]
+/// [`start_run`] だけが作り、[`finish_run`] がまとめて受け取る。中の二つは同じ実行のものである
+/// (文脈は、この実行権で [`Contexts::load`] したもの)。
+#[must_use = "始めた実行は finish_run で終える"]
 #[derive(Debug)]
-pub enum NotRun<C> {
+pub struct StartedRun<C> {
+    permit: RunPermit,
+    loaded: Loaded<C>,
+}
+
+impl<C> StartedRun<C> {
+    /// 実行権。
+    #[must_use]
+    pub const fn permit(&self) -> &RunPermit {
+        &self.permit
+    }
+
+    /// 文脈。
+    pub const fn context(&mut self) -> &mut C {
+        &mut self.loaded.context
+    }
+
+    /// 実行器へ渡す二つ ([`Executor::run`] の引数): 実行権 (読むだけ) と文脈。
+    pub const fn parts(&mut self) -> (&RunPermit, &mut C) {
+        (&self.permit, &mut self.loaded.context)
+    }
+}
+
+/// 実行を始められなかった理由 ([`start_run`])。
+#[must_use = "拒否された実行権は into_permit で取り戻す"]
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotStarted {
     /// この `Kernel` が貸している実行権ではなかった (別の実行インスタンスのもの、返し済みのもの)。
-    /// 何も変えておらず、実行器も動かしていない。
+    /// 何も変えておらず、文脈にも触れていない。実行権は貸した `Kernel` へ返す。
     Rejected {
-        /// 受け取らなかった実行権。貸した `Kernel` へ返す。
+        /// 受け取らなかった実行権。
         permit: RunPermit,
-        /// 実行のために取り出していた文脈 ([`finish_run`] が拒否したとき)。
-        loaded: Option<Loaded<C>>,
+        /// 理由。
+        error: Error,
+    },
+    /// 実行権はこの `Kernel` へ返した (スレッドはサービス中)。または、内部の障害を見つけた。
+    Failed(Error),
+}
+
+impl NotStarted {
+    /// 理由。
+    #[must_use]
+    pub const fn error(&self) -> Error {
+        match self {
+            NotStarted::Rejected { error, .. } | NotStarted::Failed(error) => *error,
+        }
+    }
+
+    /// 受け取らなかった実行権を取り戻す。`Kernel` へ返し済みなら `None`。文脈は取り出していない。
+    #[must_use]
+    pub fn into_permit(self) -> Option<RunPermit> {
+        match self {
+            NotStarted::Rejected { permit, .. } => Some(permit),
+            NotStarted::Failed(_) => None,
+        }
+    }
+}
+
+/// 実行を終えられなかった理由 ([`finish_run`])。
+#[must_use = "拒否された実行は into_run で取り戻し、始めた Kernel の finish_run へ渡す"]
+#[derive(Debug)]
+pub enum NotFinished<C> {
+    /// この `Kernel` が貸している実行権ではなかった。何も変えておらず、文脈も置き場へ戻していない。
+    /// 始めた実行 (実行権と文脈) をそのまま返す。
+    Rejected {
+        /// 受け取らなかった実行。始めた `Kernel` の [`finish_run`] へ渡す。
+        run: StartedRun<C>,
         /// 理由。
         error: Error,
     },
@@ -267,21 +339,43 @@ pub enum NotRun<C> {
     Failed(Error),
 }
 
+impl<C> NotFinished<C> {
+    /// 理由。
+    #[must_use]
+    pub const fn error(&self) -> Error {
+        match self {
+            NotFinished::Rejected { error, .. } | NotFinished::Failed(error) => *error,
+        }
+    }
+
+    /// 受け取らなかった実行を、実行権と文脈の組のまま取り戻す。`Kernel` へ返し済みなら `None`。
+    #[must_use]
+    pub fn into_run(self) -> Option<StartedRun<C>> {
+        match self {
+            NotFinished::Rejected { run, .. } => Some(run),
+            NotFinished::Failed(_) => None,
+        }
+    }
+}
+
+/// 一回の実行 ([`run_permit`]、[`run_once`]) が成功しなかった理由。始める所と終える所のどちらで
+/// 止まったかを分け、それぞれの取り戻し方を使う。
+#[must_use = "拒否された実行権や実行は、中の値から取り戻す"]
+#[derive(Debug)]
+pub enum NotRun<C> {
+    /// 始められなかった。
+    NotStarted(NotStarted),
+    /// 終えられなかった。
+    NotFinished(NotFinished<C>),
+}
+
 impl<C> NotRun<C> {
     /// 理由。
     #[must_use]
     pub const fn error(&self) -> Error {
         match self {
-            NotRun::Rejected { error, .. } | NotRun::Failed(error) => *error,
-        }
-    }
-
-    /// 受け取らなかった実行権を取り戻す。`Kernel` へ返し済みなら `None`。
-    #[must_use]
-    pub fn into_permit(self) -> Option<RunPermit> {
-        match self {
-            NotRun::Rejected { permit, .. } => Some(permit),
-            NotRun::Failed(_) => None,
+            NotRun::NotStarted(refused) => refused.error(),
+            NotRun::NotFinished(refused) => refused.error(),
         }
     }
 }
@@ -294,7 +388,7 @@ pub fn run_once<E: Executor>(
     executor: &mut E,
     contexts: &mut Contexts<E::Context>,
 ) -> Result<Option<Ran>, NotRun<E::Context>> {
-    match kernel.grant(worker).map_err(NotRun::Failed)? {
+    match kernel.grant(worker).map_err(|error| NotRun::NotStarted(NotStarted::Failed(error)))? {
         Some(permit) => run_permit(kernel, permit, executor, contexts).map(Some),
         None => Ok(None),
     }
@@ -303,7 +397,7 @@ pub fn run_once<E: Executor>(
 /// 借りた実行権で一回実行する。スレッドを名指しして借りた実行権 ([`Kernel::grant_thread`]) にも使う。
 ///
 /// `kernel` が貸している実行権でなければ、実行器を動かさずに、実行権をそのまま返す
-/// ([`NotRun::Rejected`])。それ以外の失敗を返すときは、実行権を必ず `kernel` へ返している: 文脈が
+/// ([`NotStarted::Rejected`])。それ以外の失敗を返すときは、実行権を必ず `kernel` へ返している: 文脈が
 /// 無い、または実行器が状況と合わない理由を返したときは、スレッドをサービス中にして ([`Stop::Trap`])、
 /// その失敗を返す。スレッドが終了したら文脈を取り除く。
 pub fn run_permit<E: Executor>(
@@ -312,9 +406,10 @@ pub fn run_permit<E: Executor>(
     executor: &mut E,
     contexts: &mut Contexts<E::Context>,
 ) -> Result<Ran, NotRun<E::Context>> {
-    let (permit, mut loaded) = start_run(kernel, permit, contexts)?;
-    let stopped = executor.run(&permit, loaded.context());
-    finish_run(kernel, permit, loaded, stopped, contexts)
+    let mut run = start_run(kernel, permit, contexts).map_err(NotRun::NotStarted)?;
+    let (permit, context) = run.parts();
+    let stopped = executor.run(permit, context);
+    finish_run(kernel, run, stopped, contexts).map_err(NotRun::NotFinished)
 }
 
 /// 実行の前半: 実行権が `kernel` の貸しているものであることを確かめ、合う文脈を置き場から取り出す。
@@ -322,45 +417,39 @@ pub fn run_permit<E: Executor>(
 /// [`run_permit`] を二つに分けたもの。ゲストを実行している間は `Kernel` を借りないので、
 /// 複数の worker が一つの `Kernel` を順番に使いながら、ゲストは並行に実行できる。
 /// 文脈が無ければ、実行権を返してから ([`Stop::Trap`]) その失敗を返す。
-pub fn start_run<C>(
-    kernel: &mut Kernel,
-    permit: RunPermit,
-    contexts: &mut Contexts<C>,
-) -> Result<(RunPermit, Loaded<C>), NotRun<C>> {
+pub fn start_run<C>(kernel: &mut Kernel, permit: RunPermit, contexts: &mut Contexts<C>) -> Result<StartedRun<C>, NotStarted> {
     if let Err(error) = kernel.lent(&permit) {
-        return Err(NotRun::Rejected { permit, loaded: None, error });
+        return Err(NotStarted::Rejected { permit, error });
     }
     match contexts.load(&permit) {
-        Ok(loaded) => Ok((permit, loaded)),
-        Err(error) => Err(hand_back(kernel, permit, Budget::new(0), error)),
+        Ok(loaded) => Ok(StartedRun { permit, loaded }),
+        Err(error) => Err(NotStarted::Failed(hand_back(kernel, permit, Budget::new(0), error))),
     }
 }
 
 /// 実行の後半: 文脈を置き場へ戻し、止まった理由を添えて実行権を返す。
 ///
-/// 失敗を返すときの実行権の行き先は [`run_permit`] と同じ。
-pub fn finish_run<C>(
-    kernel: &mut Kernel,
-    permit: RunPermit,
-    loaded: Loaded<C>,
-    stopped: Stopped,
-    contexts: &mut Contexts<C>,
-) -> Result<Ran, NotRun<C>> {
-    if let Err(error) = kernel.lent(&permit) {
-        return Err(NotRun::Rejected { permit, loaded: Some(loaded), error });
+/// `kernel` が貸している実行権でなければ、何も変えずに、始めた実行をそのまま返す
+/// ([`NotFinished::Rejected`])。それ以外の失敗を返すときの実行権の行き先は [`run_permit`] と同じ。
+pub fn finish_run<C>(kernel: &mut Kernel, run: StartedRun<C>, stopped: Stopped, contexts: &mut Contexts<C>) -> Result<Ran, NotFinished<C>> {
+    if let Err(error) = kernel.lent(&run.permit) {
+        return Err(NotFinished::Rejected { run, error });
     }
+    let StartedRun { permit, loaded } = run;
     let thread = permit.thread();
     if let Err(error) = contexts.save(loaded) {
-        return Err(hand_back(kernel, permit, stopped.consumed, error));
+        return Err(NotFinished::Failed(hand_back(kernel, permit, stopped.consumed, error)));
     }
     let fate = match kernel.relinquish(permit, stopped.stop, stopped.consumed) {
         Ok(fate) => fate,
-        Err(NotRelinquished::Rejected(permit, error)) => return Err(hand_back(kernel, permit, stopped.consumed, error)),
-        Err(NotRelinquished::Failed(error)) => return Err(NotRun::Failed(error)),
+        Err(NotRelinquished::Rejected(permit, error)) => {
+            return Err(NotFinished::Failed(hand_back(kernel, permit, stopped.consumed, error)));
+        }
+        Err(NotRelinquished::Failed(error)) => return Err(NotFinished::Failed(error)),
     };
     match fate {
         ThreadFate::Exited(_) => {
-            contexts.remove(thread).map_err(NotRun::Failed)?;
+            contexts.remove(thread).map_err(NotFinished::Failed)?;
         }
         ThreadFate::Ready | ThreadFate::Servicing => {}
     }
@@ -368,11 +457,13 @@ pub fn finish_run<C>(
 }
 
 /// 続きを実行できなくなった実行権を返し、スレッドをサービス中にして、元の失敗 `why` を返す。
-/// ここでも受け取られなかった実行権は、失わずに呼び出した側へ返す。
-fn hand_back<C>(kernel: &mut Kernel, permit: RunPermit, consumed: Budget, why: Error) -> NotRun<C> {
+///
+/// 呼ぶのは `Kernel::lent` が認めた実行権についてだけである。その実行権を `Stop::Trap` で返すのを
+/// 拒否するのは、貸し出しの記録が壊れているときだけなので、それは内部の障害として報告する。
+fn hand_back(kernel: &mut Kernel, permit: RunPermit, consumed: Budget, why: Error) -> Error {
     match kernel.relinquish(permit, Stop::Trap, consumed) {
-        Ok(_) => NotRun::Failed(why),
-        Err(NotRelinquished::Rejected(permit, error)) => NotRun::Rejected { permit, loaded: None, error },
-        Err(NotRelinquished::Failed(error)) => NotRun::Failed(error),
+        Ok(_) => why,
+        Err(NotRelinquished::Rejected(..)) => Error::Broken(Invariant::RunOnePermit),
+        Err(NotRelinquished::Failed(error)) => error,
     }
 }
