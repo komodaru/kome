@@ -76,6 +76,12 @@ const LOOKUP_RS: &str = "crates/kome/src/lookup.rs";
 const MEM_RS: &str = "crates/kome/src/mem.rs";
 const FLUX_TSV: &str = "docs/flux.tsv";
 const FLUX_SH: &str = "scripts/ci/flux.sh";
+/// Flux が全てのファイルを確かめる crate: 名前、マニフェスト、src、わざと誤った定義の cfg。
+const FLUX_CRATES: [(&str, &str, &str, &str); 3] = [
+    ("kome", KOME_MANIFEST, KOME_SRC, "flux_broken"),
+    ("kome-host-std", "crates/kome-host-std/Cargo.toml", "crates/kome-host-std/src/", "flux_host_broken"),
+    ("kome-trace", "crates/kome-trace/Cargo.toml", "crates/kome-trace/src/", "flux_trace_broken"),
+];
 const ADDR_RS: &str = "crates/kome/src/addr.rs";
 const EFFECT_RS: &str = "crates/kome/src/effect.rs";
 const ID_RS: &str = "crates/kome/src/id.rs";
@@ -634,12 +640,16 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(ID_RS, |text| text.replacen("#[cfg_attr(flux, flux::spec(", "#[cfg_attr(flux, flux::trusted)]\n    #[cfg_attr(flux, flux::spec(", 1)),
             |repo| repo.append("crates/kome/src/time.rs", "#[cfg_attr(flux, flux::spec(fn(a: u64) -> u64[a]))]\nfn same(a: u64) -> u64 { a }"),
             |repo| repo.append(TIMER_RS, &format!("#[cfg_attr(flux, flux::{}nore)]\nfn unseen() {{}}", "ig")),
-            |repo| repo.edit(KOME_MANIFEST, |text| text.replace("\"def:effect::Seats\", ", "")),
+            |repo| repo.edit(KOME_MANIFEST, |text| text.replace("include = [\"src/**/*.rs\"]", "include = [\"src/addr.rs\"]")),
+            |repo| repo.edit("crates/kome-host-std/Cargo.toml", |text| text.replace("[package.metadata.flux]\nenabled = true", "[package.metadata.flux]\nenabled = false")),
+            |repo| repo.edit("crates/kome-trace/src/lib.rs", |text| text.replace("fn flux_broken_trace(", "fn trace_twice(")),
+            |repo| repo.edit("crates/kome-host-std/src/store.rs", |text| text.replacen("    pub const fn new() -> FlatStore {", &format!("    #[cfg_attr(flux, flux::{}nore)]\n    pub const fn new() -> FlatStore {{", "ig"), 1)),
+            |repo| repo.edit(FLUX_SH, |text| text.replace("broken flux_trace_broken kome-trace crates/kome-trace/src\n", "")),
             |repo| repo.edit(KOME_MANIFEST, |text| text.replace("check-overflow = \"strict\"\n", "")),
             |repo| repo.edit(KOME_MANIFEST, |text| text.replace("[package.metadata.flux]\nenabled = true", "[package.metadata.flux]\nenabled = false")),
             |repo| repo.edit(EFFECT_RS, |text| text.replace("    fn flux_broken_room(", "    fn room_twice(")),
-            |repo| repo.edit(FLUX_SH, |text| text.replace("--cfg flux_broken", "")),
-            |repo| repo.edit(FLUX_SH, |text| text.replace("    exit 1\n", "")),
+            |repo| repo.edit(FLUX_SH, |text| text.replace(" --cfg $1\"", "\"")),
+            |repo| repo.edit(FLUX_SH, |text| text.replace("        exit 1\n", "")),
             |repo| repo.remove(FLUX_TSV),
         ],
     },
@@ -654,13 +664,13 @@ pub const RULES: &[Rule] = &[
             Keep { path: BACKEND_RS, needle: "    if bytes != 0 {\n        observer.changed(", why: "外したものがあるときだけ知らせる", broken: "    if false {\n        observer.changed(" },
             Keep { path: SIM_RS, needle: "if dropped.bytes != code || dropped.forgotten != 0 {", why: "捨てさせたコードの範囲を、モデルのページから引いたものと比べる", broken: "if dropped.forgotten != 0 {" },
             Keep { path: SIM_RS, needle: "let mut flaky = Flaky { store: &mut self.store, left: breaks };", why: "backend が途中のバイトで失敗する書き込みを試す", broken: "let mut flaky = Flaky { store: &mut self.store, left: None };" },
-            Keep { path: SIM_RS, needle: "let result = map_observed(&mut self.k, &mut (&mut self.shadow, &mut self.fast), process, range, map_source, prot);", why: "map を通知つきで呼ぶ", broken: "let result = self.k.map(process, range, map_source, prot);" },
-            Keep { path: SIM_RS, needle: "match unmap_observed(&mut self.k, &mut (&mut self.shadow, &mut self.fast), process, range) {", why: "unmap を通知つきで呼ぶ", broken: "match self.k.unmap(process, range) {" },
-            Keep { path: SIM_RS, needle: "match protect_observed(&mut self.k, &mut (&mut self.shadow, &mut self.fast), process, range, prot) {", why: "protect を通知つきで呼ぶ", broken: "match self.k.protect(process, range, prot) {" },
+            Keep { path: SIM_RS, needle: "let result = map_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, map_source, prot);", why: "map を通知つきで呼ぶ", broken: "let result = self.k.map(process, range, map_source, prot);" },
+            Keep { path: SIM_RS, needle: "match unmap_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range) {", why: "unmap を通知つきで呼ぶ", broken: "match self.k.unmap(process, range) {" },
+            Keep { path: SIM_RS, needle: "match protect_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, prot) {", why: "protect を通知つきで呼ぶ", broken: "match self.k.protect(process, range, prot) {" },
             Keep { path: SIM_RS, needle: "        if seen != *model {", why: "通知から組み立てたアドレス空間をモデルと比べる", broken: "        if false {" },
             Keep { path: SIM_RS, needle: "if fault.addr() == GuestAddr::new(addr) && fault.kind() == kind =>", why: "アクセスの失敗の位置と種類をモデルと比べる", broken: "if fault.kind() == kind =>" },
             Keep { path: SIM_RS, needle: "} else if read.get(at).copied() != Some(self.content.byte(*backing, *offset)) {", why: "読んだ内容をモデルと比べる", broken: "} else if false {" },
-            Keep { path: SIM_RS, needle: "kome::SpaceObserver::cleared(&mut (&mut self.shadow, &mut self.fast), process);", why: "プロセスの終了を通知の受け取り手へ伝える", broken: "" },
+            Keep { path: SIM_RS, needle: "kome::SpaceObserver::cleared(&mut Both::new(&mut self.shadow, &mut self.fast), process);", why: "プロセスの終了を通知の受け取り手へ伝える", broken: "" },
         ],
         breaks: &[
             |repo| repo.append(BACKEND_RS, "fn peek(kernel: &Kernel) -> u64 { kernel.backing_bytes }"),
@@ -939,6 +949,8 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome/src/exec.rs", |text| text.replacen("@test(a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one)\n    /// - 変える: self.slots, self.held\n", "@test(a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one)\n    /// - 変える: self.held\n", 1)),
             // 閉包が貸すもの (`Some(range).and_then(|range| self.bytes.get_mut(range))`) への書き込みを「変える」から落とす。
             |repo| repo.edit("crates/kome/src/fast.rs", |text| text.replacen("    /// - 変える: self.bytes\n    /// - 失敗: 何も変えない @test(linear_contents_read_and_write_inside_the_backing_only)\n", "    /// - 変える: なし\n", 1).replacen("        self.bytes.get_mut(range).ok_or(Self::OUTSIDE)?.fill(0);\n", "        let to = Some(range).and_then(|range| self.bytes.get_mut(range)).ok_or(Self::OUTSIDE)?;\n        to.fill(0);\n", 1)),
+            // `&self` のままで中身を変える `fetch_max` の書き込みを「変える」から落とす。
+            |repo| repo.edit("crates/kome-host-std/src/lib.rs", |text| text.replacen("    /// - 変える: self.nanos\n    pub fn advance_to(", "    pub fn advance_to(", 1)),
             // 別名 (`let owner = self.alive_mut(..)?`) の型から呼んだ関数を見つけ、その失敗の約束を使う。
             |repo| repo.edit("crates/kome/src/process.rs", |text| text.replacen("    /// - 失敗: 何も変えない @test(holdings_limit_counts_kinds_not_references)\n", "    /// - 失敗: 変えうる self.list — 試験のための誤り\n", 1)),
         ],
@@ -2131,8 +2143,8 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
         "    explore(2, 1, 1, Some(7));",
         "    explore(2, 2, 0, Some(7));",
         "        host.with(|state| state.kernel.unsuspend_thread(guest)).unwrap().unwrap();",
-        "        let host = support::finished_host(2, || Instant::from_nanos(0));",
-        "        support::interrupt_names_one_run(|| Instant::from_nanos(0), thread::yield_now, |work| {",
+        "        let host = support::finished_host(2, Clock::manual(Instant::from_nanos(0)).0);",
+        "        support::interrupt_names_one_run(Clock::manual(Instant::from_nanos(0)).0, thread::yield_now, |work| {",
         "        host.wait_until(|state| state.personality.process_exited).unwrap();",
         "            assert_eq!(worker.join().unwrap(), Ok(()));",
         "        support::check(&host, &made, yields);\n",
@@ -2361,17 +2373,36 @@ fn refinements_kept(repo: &Repo, report: &mut Report) {
             Some((columns.next()?, columns.next()?.parse().ok()?, columns.next()?.parse().ok()?))
         })
         .collect();
-    let manifest = repo.text(KOME_MANIFEST);
-    let table = manifest.split_once("[package.metadata.flux]\n").map_or("", |(_, rest)| rest.split("\n[").next().unwrap_or(""));
-    for (needed, why) in [
-        ("enabled = true", "Flux が kome を確かめない"),
-        ("check-overflow = \"strict\"", "あふれを確かめないと、Flux は整数の上限を知らず、容量の式を証明できない"),
-    ] {
-        if !table.lines().any(|line| line == needed) {
-            report.add(KOME_MANIFEST, 1, format!("[package.metadata.flux] に `{needed}` が無い: {why}"));
+    // Flux は crate の全てのファイルを確かめる。crate ごとに、わざと誤った定義を一つ置き、その cfg で
+    // 拒まれることを flux.sh が確かめる。
+    for (crate_name, manifest_path, src, broken) in FLUX_CRATES {
+        let manifest = repo.text(manifest_path);
+        let table = manifest.split_once("[package.metadata.flux]\n").map_or("", |(_, rest)| rest.split("\n[").next().unwrap_or(""));
+        for (needed, why) in [
+            ("enabled = true", "Flux が crate を確かめない"),
+            ("include = [\"src/**/*.rs\"]", "Flux が crate の全てのファイルを確かめない"),
+            ("check-overflow = \"strict\"", "あふれを確かめないと、Flux は整数の上限を知らず、容量の式を証明できない"),
+        ] {
+            if !table.lines().any(|line| line == needed) {
+                report.add(manifest_path, 1, format!("[package.metadata.flux] に `{needed}` が無い: {why}"));
+            }
+        }
+        let defined: usize = repo.under(src, ".rs").map(|(_, text)| text.matches(&format!("#[cfg({broken})]\nfn flux_broken_")).count()).sum();
+        let named: usize = repo.under(src, ".rs").map(|(_, text)| text.matches("fn flux_broken_").count()).sum();
+        if crate_name != "kome" && (defined != 1 || named != 1) {
+            report.add(manifest_path, 1, format!("Flux が {crate_name} を確かめていることを示す、`#[cfg({broken})]` のわざと誤った定義 (`fn flux_broken_..`) が一つ要る"));
+        }
+        let skip = ["flux::", "ig", "nore"].concat();
+        for (path, text) in repo.under(src, ".rs") {
+            if crate_name != "kome" && let Some(at) = text.lines().position(|line| line.contains(&skip)) {
+                report.add(path, at.saturating_add(1), "Flux に無視させない。確かめられない定義は仕様を書かない");
+            }
+        }
+        let script = repo.text(FLUX_SH);
+        if !script.contains(&format!("\nbroken {broken} {crate_name} {src}\n").replace("/\n", "\n")) {
+            report.add(FLUX_SH, 1, format!("Flux のスクリプトが、{crate_name} のわざと誤った定義が拒まれることを確かめない"));
         }
     }
-    let include = table.lines().find(|line| line.starts_with("include = ")).unwrap_or("");
     for (path, text) in repo.under(KOME_SRC, ".rs") {
         let specs = text.matches("flux::spec(").count();
         let trusted = text.matches("flux::trusted").count();
@@ -2391,11 +2422,6 @@ fn refinements_kept(repo: &Repo, report: &mut Report) {
         if specs == 0 {
             continue;
         }
-        let name = path.strip_prefix(KOME_SRC).unwrap_or(path);
-        let module = name.strip_suffix(".rs").unwrap_or(name);
-        if !include.contains(&format!("\"src/{name}\"")) && !include.contains(&format!("\"def:{module}::")) {
-            report.add(path, 1, format!("篩型の仕様があるが、{KOME_MANIFEST} の include に無いので Flux が確かめない"));
-        }
         // わざと誤った定義がこのファイルで拒まれることを、flux.sh が確かめる。
         if text.matches("#[cfg(flux_broken)]\n").count() != 1 || text.matches("fn flux_broken_").count() != 1 {
             report.add(path, 1, "Flux がこのファイルを確かめていることを示す、わざと誤った定義 (`fn flux_broken_..`) が一つ要る");
@@ -2408,15 +2434,15 @@ fn refinements_kept(repo: &Repo, report: &mut Report) {
     }
     let script = repo.text(FLUX_SH);
     for (needed, why) in [
-        ("RUSTFLAGS=\"-L $sysroot/lib\" cargo flux -p kome\n", "仕様を確かめる"),
-        ("if RUSTFLAGS=\"-L $sysroot/lib --cfg flux_broken\" cargo flux -p kome >\"$log\" 2>&1; then\n", "わざと誤った定義が拒まれることを確かめる"),
+        ("RUSTFLAGS=\"-L $sysroot/lib\" cargo flux -p kome -p kome-host-std -p kome-trace\n", "全ての crate を確かめる"),
+        ("    if RUSTFLAGS=\"-L $sysroot/lib --cfg $1\" cargo flux -p \"$2\" >\"$log\" 2>&1; then\n", "わざと誤った定義が拒まれることを確かめる"),
         ("if [ \"$(echo \"$refused\" | sed 's/.*:://' | sort -u)\" != \"$expected\" ]; then\n", "拒まれた定義が、わざと誤った定義とちょうど同じであることを確かめる"),
     ] {
         if !script.contains(needed) {
             report.add(FLUX_SH, 1, format!("Flux のスクリプトが足りない: {why}"));
         }
     }
-    if script.matches("    exit 1\n").count() != 2 {
+    if script.matches("        exit 1\n").count() != 2 {
         report.add(FLUX_SH, 1, "わざと誤った定義が通ったとき、または拒まれた定義が合わないときは失敗させる");
     }
 }

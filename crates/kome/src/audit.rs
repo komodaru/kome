@@ -281,8 +281,7 @@ impl Kernel {
                     let in_flight = self
                         .ios
                         .iter()
-                        .filter(|(_, io)| io.process == id)
-                        .all(|(_, io)| io.state == IoState::CancelRequested);
+                        .all(|(_, io)| io.process != id || io.state == IoState::CancelRequested);
                     ensure(
                         in_flight && ios > 0,
                         Invariant::ProcessTree,

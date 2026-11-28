@@ -277,8 +277,22 @@ impl<O: SpaceObserver + ?Sized> SpaceObserver for &mut O {
     }
 }
 
-/// 二つの受け取り手へ、同じ順に知らせる。
-impl<A: SpaceObserver, B: SpaceObserver> SpaceObserver for (A, B) {
+/// 二つの受け取り手。同じ通知を、先の受け取り手、後の受け取り手の順に知らせる。
+#[derive(Debug)]
+pub struct Both<A, B>(A, B);
+
+impl<A, B> Both<A, B> {
+    /// `first`、`second` の順に知らせる受け取り手。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 通知を `first`、`second` の順に一度ずつ渡す受け取り手 @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
+    pub const fn new(first: A, second: B) -> Both<A, B> {
+        Both(first, second)
+    }
+}
+
+impl<A: SpaceObserver, B: SpaceObserver> SpaceObserver for Both<A, B> {
     fn changed(&mut self, process: ProcessId, generation: MapGen, change: MapChange) {
         self.0.changed(process, generation, change);
         self.1.changed(process, generation, change);

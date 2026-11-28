@@ -7,6 +7,7 @@
 mod support;
 
 use kome::{Instant, WorkerId};
+use kome_host_std::Clock;
 use loom::thread;
 
 /// `workers` 個の worker が、`threads` 本のスレッドを終了まで実行する。試した進み方の全てで、
@@ -19,7 +20,7 @@ fn explore(workers: u32, threads: usize, yields: u64, preemptions: Option<usize>
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = preemptions;
     builder.check(move || {
-        let (host, _, made) = support::host(workers, threads, yields, || Instant::from_nanos(0));
+        let (host, _, made) = support::host(workers, threads, yields, Clock::manual(Instant::from_nanos(0)).0);
         let running: Vec<_> = (0..workers)
             .map(|worker| {
                 let host = host.clone();
@@ -54,7 +55,7 @@ fn two_workers_run_two_threads_to_their_ends() {
 #[test]
 fn an_idle_worker_is_woken_for_new_work() {
     loom::model(|| {
-        let (host, _, made) = support::host(1, 1, 0, || Instant::from_nanos(0));
+        let (host, _, made) = support::host(1, 1, 0, Clock::manual(Instant::from_nanos(0)).0);
         let guest = made[0];
         host.with(|state| state.kernel.suspend_thread(guest)).unwrap().unwrap();
         let running = {
@@ -74,7 +75,7 @@ fn an_idle_worker_is_woken_for_new_work() {
 #[test]
 fn a_host_finished_from_the_start_lets_its_workers_go() {
     loom::model(|| {
-        let host = support::finished_host(2, || Instant::from_nanos(0));
+        let host = support::finished_host(2, Clock::manual(Instant::from_nanos(0)).0);
         let running: Vec<_> = (0..2)
             .map(|worker| {
                 let host = host.clone();
@@ -92,7 +93,7 @@ fn a_host_finished_from_the_start_lets_its_workers_go() {
 #[test]
 fn an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker() {
     loom::model(|| {
-        support::interrupt_names_one_run(|| Instant::from_nanos(0), thread::yield_now, |work| {
+        support::interrupt_names_one_run(Clock::manual(Instant::from_nanos(0)).0, thread::yield_now, |work| {
             let running = thread::spawn(work);
             Box::new(move || running.join().unwrap())
         });

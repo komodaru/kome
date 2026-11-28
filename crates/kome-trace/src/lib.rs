@@ -513,3 +513,9 @@ impl<'a> Lines<'a> {
         Ok(Some(content))
     }
 }
+
+/// Flux が kome-trace を確かめていることを示す、わざと誤った定義 (あふれうる足し算)。`scripts/ci/flux.sh` だけが有効にする。
+#[cfg(flux_trace_broken)]
+fn flux_broken_trace(count: u32) -> u32 {
+    count + 1
+}

@@ -16,3 +16,8 @@ proptest = "1.12"
 
 [lints]
 workspace = true
+
+[package.metadata.flux]
+enabled = true
+include = ["src/**/*.rs"]
+check-overflow = "strict"

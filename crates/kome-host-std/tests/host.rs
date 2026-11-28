@@ -14,11 +14,10 @@ use kome::{
     Interruptible, Kernel, Limits, ObjectId, PageSize, Ran, RunPermit, SignalMode, SignalSpec, Start, Stop, Stopped,
     ThreadFate, ThreadId, ThreadPhase, WaitMode, WorkerId,
 };
-use kome_host_std::{FlatStore, Host, HostFault, Interrupt, Personality, fault};
+use kome_host_std::{Clock, FlatStore, Host, HostFault, Interrupt, Personality, fault};
 
-fn clock() -> impl Fn() -> Instant + Send + Sync + 'static {
-    let origin = StdInstant::now();
-    move || Instant::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
+fn clock() -> Clock {
+    Clock::elapsed()
 }
 
 #[test]
@@ -355,7 +354,7 @@ fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {
     let limits = Limits::DEFAULT.with_workers(1).with_advance_batch(std::num::NonZeroU32::MIN);
     let mut kernel = Kernel::new(InstanceId::new(1), limits).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
-    let host: Host<support::Guest, support::Watch> = Host::new(kernel, support::Watch::default(), 1, move || at);
+    let host: Host<support::Guest, support::Watch> = Host::new(kernel, support::Watch::default(), 1, Clock::manual(at).0);
     // 一度錠を取ると、kome の時刻が時計の 10 に揃う。
     host.with(|state| assert_eq!(state.kernel.now(), Instant::ZERO)).unwrap();
     let object = host

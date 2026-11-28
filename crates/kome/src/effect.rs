@@ -298,7 +298,8 @@ impl Effects {
     /// - 失敗: 何も変えない
     /// - 不変: 予約とキューの数の和は上限以下 @inv(FX-1)
     pub(crate) fn promise(&mut self, count: u32) -> Result<(), Error> {
-        self.seats.promise(self.in_queue(), count)
+        let queued = self.in_queue();
+        self.seats.promise(queued, count)
     }
 
     /// 使わなかった予約を返す。

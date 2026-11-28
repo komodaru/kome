@@ -444,7 +444,8 @@ impl Kernel {
     pub fn set_priority(&mut self, thread: ThreadId, priority: Priority) -> Result<Priority, Error> {
         let entry = self.threads.find_mut(thread, &self.lineage)?;
         let previous = core::mem::replace(&mut entry.priority, priority);
-        if let Some(at) = entry.queued {
+        let queued = entry.queued;
+        if let Some(at) = queued {
             self.requeue(at, priority)?;
         }
         Ok(previous)

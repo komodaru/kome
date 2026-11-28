@@ -5,6 +5,7 @@ use std::fmt::Debug;
 use std::num::NonZeroU32;
 
 use kome::{
+    Both,
     Access, AccessError, AddrWidth, BackingId, BackingOffset, Budget, CancelReply, ChannelId, ChannelSpec, Completion, CompletionKind,
     Deadline, Duration, Effect, End, Error, ExitCode, GuestAddr, GuestRange, HostError, InstanceId, Instant, Interruptible, IoId, IoLinks,
     IoOutcome, IoPhase, Kernel, Limits, MapSource, MemFault, MemFaultKind, NotRelinquished, ObjectId, PageSize, Parcel, Period, Priority, ProcessId, ProcessPhase, Prot, Quota,
@@ -443,7 +444,7 @@ impl Sim {
             Effect::ProcessExited { process, .. } => {
                 // 通信路の端は、observe が先に外している。
                 self.spaces.remove(&process);
-                kome::SpaceObserver::cleared(&mut (&mut self.shadow, &mut self.fast), process);
+                kome::SpaceObserver::cleared(&mut Both::new(&mut self.shadow, &mut self.fast), process);
                 let phase = self.k.process_phase(process);
                 if !matches!(phase, Ok(ProcessPhase::Draining) | Err(Error::Stale(Tag::Process))) {
                     return Err(format!("PROC-1: 終了を通知したプロセスが {phase:?}"));
@@ -1361,7 +1362,7 @@ impl Sim {
                 };
                 let range = pages(first, count).ok_or("範囲")?;
                 let overlap = self.spaces.get(&process).is_some_and(|space| space.any(first, count));
-                let result = map_observed(&mut self.k, &mut (&mut self.shadow, &mut self.fast), process, range, map_source, prot);
+                let result = map_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, map_source, prot);
                 if source.is_some() {
                     let used = self.spaces.get(&process).map_or(0, Pages::backed_pages);
                     let after = used.saturating_add(count).saturating_mul(PAGE);
@@ -1385,7 +1386,7 @@ impl Sim {
                 let Some(process) = r.prefer(&self.processes, self.alive()) else { return Ok(Outcome::Skipped) };
                 let (first, count) = (r.below(PAGES), r.below(6).saturating_add(1));
                 let range = pages(first, count).ok_or("範囲")?;
-                match unmap_observed(&mut self.k, &mut (&mut self.shadow, &mut self.fast), process, range) {
+                match unmap_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range) {
                     Ok(bytes) => {
                         let space = self.spaces.get_mut(&process).ok_or("モデルに無いプロセスの unmap を受理した")?;
                         let (removed, backed) = space.unmap(first, count);
@@ -1406,7 +1407,7 @@ impl Sim {
                 let coverable = self.spaces.get(&process).is_some_and(|space| space.all_backed(first, count));
                 let before = self.k.map_generation(process);
                 let pending = self.k.pending_effects();
-                match protect_observed(&mut self.k, &mut (&mut self.shadow, &mut self.fast), process, range, prot) {
+                match protect_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, prot) {
                     Ok(_) if !coverable => {
                         return Err(format!("実体の無い部分を含む範囲の権限変更を受理した: {range:?}"));
                     }

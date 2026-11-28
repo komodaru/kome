@@ -16,7 +16,7 @@ use kome::{
     Limits, ObjectId, PageSize, Ran, RunPermit, SignalMode, SignalOp, SignalSpec, Start, Stop, Stopped, ThreadFate,
     ThreadId, ThreadPhase, TimerId, WaitMode, WaitOutcome, WaitStart, WorkerId,
 };
-use kome_host_std::{Host, HostFault, Interrupt, Personality, State};
+use kome_host_std::{Clock, Hand, Host, HostFault, Interrupt, Personality, State};
 use shuttle::rand::{Rng, thread_rng};
 use shuttle::scheduler::RandomScheduler;
 use shuttle::sync::Arc;
@@ -268,7 +268,7 @@ fn meddle(host: &Host<Actor, Town>, threads: &[ThreadId], gate: ObjectId, plan: 
 }
 
 /// 仮想の時刻を進める。誰かが期限を待っている間だけ、その期限までのどこかへ進めて、ホストに知らせる。
-fn tick(host: &Host<Actor, Town>, clock: &AtomicU64) {
+fn tick(host: &Host<Actor, Town>, hand: &Hand) {
     loop {
         host.wait_until(|state| state.personality.process_exited || state.kernel.next_deadline().is_some()).unwrap();
         let (exited, due, now) =
@@ -282,7 +282,7 @@ fn tick(host: &Host<Actor, Town>, clock: &AtomicU64) {
             let gap = due.nanos().saturating_sub(now.nanos()).max(1);
             // 半分は期限ちょうどまで、半分は期限の手前のどこかまで進める。
             let step = if thread_rng().gen_bool(0.5) { gap } else { thread_rng().gen_range(1..=gap) };
-            clock.fetch_max(now.nanos() + step, Ordering::SeqCst);
+            hand.advance_to(Instant::from_nanos(now.nanos() + step));
             host.with(|_| ()).unwrap();
         }
     }
@@ -369,12 +369,9 @@ fn storm() -> Told {
         })
         .collect();
 
-    let clock = Arc::new(AtomicU64::new(0));
+    let (clock, hand) = Clock::manual(Instant::from_nanos(0));
     let town = Town { gate, never, bell, calls, exited: Vec::new(), process_exited: false, stops: BTreeMap::new(), trace: Vec::new(), seen: BTreeSet::new() };
-    let host = {
-        let clock = Arc::clone(&clock);
-        Host::new(kernel, town, WORKERS, move || Instant::from_nanos(clock.load(Ordering::SeqCst)))
-    };
+    let host = Host::new(kernel, town, WORKERS, clock);
     host.with(|state| {
         for (thread, script) in threads.iter().zip(&scripts) {
             state.contexts.insert(*thread, Actor { script: script.clone(), at: 0, runs: 0 }).unwrap();
@@ -390,8 +387,8 @@ fn storm() -> Told {
         })
         .collect();
     let ticker = {
-        let (host, clock) = (host.clone(), Arc::clone(&clock));
-        thread::spawn(move || tick(&host, &clock))
+        let host = host.clone();
+        thread::spawn(move || tick(&host, &hand))
     };
     let warden = {
         let (host, threads) = (host.clone(), threads.clone());

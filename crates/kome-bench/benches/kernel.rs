@@ -9,7 +9,7 @@ use kome::{
     WorkerId, guest_read, run_once,
 };
 use kome_bench::{Allocations, Bench, must, some};
-use kome_host_std::{FlatStore, Host, Personality};
+use kome_host_std::{Clock, FlatStore, Host, Personality};
 
 const PAGE: u64 = 4096;
 const W0: WorkerId = WorkerId::new(0);
@@ -213,7 +213,7 @@ impl Personality<u64> for Quiet {
 fn host_run(workers: u32, threads: u64, yields: u64) {
     let (mut k, p) = kernel();
     let made: Vec<ThreadId> = (0..threads).map(|_| must(k.create_thread(p, Start::Ready)).0).collect();
-    let host: Host<u64, Quiet> = Host::new(k, Quiet::default(), workers, || Instant::from_nanos(0));
+    let host: Host<u64, Quiet> = Host::new(k, Quiet::default(), workers, Clock::manual(Instant::from_nanos(0)).0);
     must(host.with(|state| {
         for thread in &made {
             must(state.contexts.insert(*thread, yields / threads));

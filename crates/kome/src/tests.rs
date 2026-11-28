@@ -4112,18 +4112,18 @@ fn every_accepted_space_change_is_told_once_and_drops_the_code_it_must() {
     let mut code = CodeWatch::new(Seen::default());
     let exec = Prot::READ_EXECUTE;
     let both = range(0x1000, 2 * PAGE);
-    let first = ok!(k, map_observed(&mut k, &mut (&mut seen, &mut code), p, both, backed(b, 0), exec));
+    let first = ok!(k, map_observed(&mut k, &mut Both::new(&mut seen, &mut code), p, both, backed(b, 0), exec));
     // 予約だけのマッピングは、求めた権限に関係なく権限なしと知らされる。
     let hole = range(0x8000, PAGE);
-    let second = ok!(k, map_observed(&mut k, &mut (&mut seen, &mut code), p, hole, MapSource::Reserved, Prot::READ));
+    let second = ok!(k, map_observed(&mut k, &mut Both::new(&mut seen, &mut code), p, hole, MapSource::Reserved, Prot::READ));
     // 拒否された変更と、何も変えない変更は知らされない。
-    assert_eq!(map_observed(&mut k, &mut (&mut seen, &mut code), p, both, backed(b, 0), exec), Err(Error::Refused(Refusal::Overlap)));
-    assert_eq!(ok!(k, protect_observed(&mut k, &mut (&mut seen, &mut code), p, both, exec)), first.max(second));
-    assert_eq!(ok!(k, unmap_observed(&mut k, &mut (&mut seen, &mut code), p, range(0x20000, PAGE))), 0);
+    assert_eq!(map_observed(&mut k, &mut Both::new(&mut seen, &mut code), p, both, backed(b, 0), exec), Err(Error::Refused(Refusal::Overlap)));
+    assert_eq!(ok!(k, protect_observed(&mut k, &mut Both::new(&mut seen, &mut code), p, both, exec)), first.max(second));
+    assert_eq!(ok!(k, unmap_observed(&mut k, &mut Both::new(&mut seen, &mut code), p, range(0x20000, PAGE))), 0);
     let writable = Prot::READ_WRITE;
     let page = range(0x2000, PAGE);
-    let third = ok!(k, protect_observed(&mut k, &mut (&mut seen, &mut code), p, page, writable));
-    assert_eq!(ok!(k, unmap_observed(&mut k, &mut (&mut seen, &mut code), p, range(0x1000, PAGE))), PAGE);
+    let third = ok!(k, protect_observed(&mut k, &mut Both::new(&mut seen, &mut code), p, page, writable));
+    assert_eq!(ok!(k, unmap_observed(&mut k, &mut Both::new(&mut seen, &mut code), p, range(0x1000, PAGE))), PAGE);
     let fourth = k.map_generation(p).unwrap();
     assert_eq!(
         seen.changes,
@@ -4153,6 +4153,6 @@ fn every_accepted_space_change_is_told_once_and_drops_the_code_it_must() {
     assert!(matches!(fault, Err(AccessError::Fault(_))));
     assert_eq!(code.cache().dropped.len(), 1);
     // プロセスのアドレス空間が無くなったことは、ホストが両方へ伝える。
-    (&mut seen, &mut code).cleared(p);
+    Both::new(&mut seen, &mut code).cleared(p);
     assert_eq!((seen.gone, &code.cache().gone), (vec![p], &vec![p]));
 }

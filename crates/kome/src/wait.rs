@@ -219,7 +219,7 @@ impl Kernel {
         let chosen = match outcome {
             WaitOutcome::Signaled { index } => {
                 let at = usize::try_from(index).map_err(|_| Error::Broken(Invariant::WaitOnce))?;
-                targets.get(at..=at).ok_or(Error::Broken(Invariant::WaitOnce))?
+                targets.get(at).map(core::slice::from_ref).ok_or(Error::Broken(Invariant::WaitOnce))?
             }
             WaitOutcome::AllSignaled => targets,
             WaitOutcome::TimedOut | WaitOutcome::Interrupted => &[],

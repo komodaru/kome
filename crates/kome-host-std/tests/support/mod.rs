@@ -2,10 +2,10 @@
 //! 実スレッドの試験と Loom の検査が同じ筋書きを使う。
 
 use kome::{
-    AddrWidth, Contexts, Effect, Error, Executor, ExitCode, Instant, Kernel, Limits, PageSize, ProcessId, Ran,
+    AddrWidth, Contexts, Effect, Error, Executor, ExitCode, Kernel, Limits, PageSize, ProcessId, Ran,
     RunPermit, Start, Stop, Stopped, ThreadFate, ThreadId, InstanceId,
 };
-use kome_host_std::{Host, Interrupt, Personality};
+use kome_host_std::{Clock, Host, Interrupt, Personality};
 
 /// ゲストの文脈: あと何回譲るかと、これまでに実行した回数。
 #[derive(Debug)]
@@ -66,7 +66,7 @@ pub fn host(
     workers: u32,
     threads: usize,
     yields: u64,
-    clock: impl Fn() -> Instant + Send + Sync + 'static,
+    clock: Clock,
 ) -> (Host<Guest, Watch>, ProcessId, Vec<ThreadId>) {
     let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
@@ -122,7 +122,7 @@ impl Personality<Guest> for UntilExit {
 }
 
 /// 仕事が最初から終わっているホスト (スレッドもプロセスも無い)。誰も閉じない。
-pub fn finished_host(workers: u32, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Host<Guest, UntilExit> {
+pub fn finished_host(workers: u32, clock: Clock) -> Host<Guest, UntilExit> {
     let kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
     let personality = UntilExit { watch: Watch { process_exited: true, ..Watch::default() } };
     Host::new(kernel, personality, workers, clock)
@@ -159,7 +159,7 @@ impl Executor for Spinner {
 /// 一つの worker が二本のスレッドを続けて実行する。一本目への中断の求めは、同じ worker が次に
 /// 実行する二本目を止めない。`spawn` は worker を別の実スレッドで動かし、終わりを待つ関数を返す。
 pub fn interrupt_names_one_run(
-    clock: impl Fn() -> Instant + Send + Sync + 'static,
+    clock: Clock,
     pause: fn(),
     spawn: impl FnOnce(Box<dyn FnOnce() -> Result<(), kome_host_std::HostFault> + Send>) -> Box<dyn FnOnce() -> Result<(), kome_host_std::HostFault>>,
 ) {

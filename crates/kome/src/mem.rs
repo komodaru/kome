@@ -352,10 +352,13 @@ impl Space {
     /// - 前: なし
     /// - 後: 実体つきのマッピングの長さを表から数え直した合計 @test(audit_names_every_violation_it_can_report)
     pub(crate) fn count_mapped_bytes(&self) -> u64 {
-        let backed = self.maps.iter().filter(|mapping| matches!(mapping.source, MapSource::Backing { .. }));
-        backed.fold(0u64, |total, mapping| {
-            total.saturating_add(mapping.last.saturating_sub(mapping.start)).saturating_add(1)
-        })
+        let mut total = 0u64;
+        for mapping in self.maps.iter() {
+            if let MapSource::Backing { .. } = mapping.source {
+                total = total.saturating_add(mapping.last.saturating_sub(mapping.start)).saturating_add(1);
+            }
+        }
+        total
     }
 
     /// 範囲が粒度に揃い、幅に収まるか。

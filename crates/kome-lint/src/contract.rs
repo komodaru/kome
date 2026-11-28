@@ -709,7 +709,9 @@ const STD_UNIQUE: [&str; 52] = [
 const STD_LENDS: [&str; 10] = ["get_mut", "iter_mut", "values_mut", "last_mut", "first_mut", "as_mut", "as_mut_slice", "chunks_mut", "split_at_mut", "borrow_mut"];
 
 /// `&self` のままで中身を変えるメソッド (内側の可変性)。
-const INTERIOR: [&str; 9] = ["set", "replace", "take", "borrow_mut", "swap", "fetch_add", "fetch_sub", "store", "compare_exchange"];
+const INTERIOR: [&str; 13] = [
+    "set", "replace", "take", "borrow_mut", "swap", "fetch_add", "fetch_sub", "fetch_max", "fetch_min", "fetch_or", "fetch_and", "store", "compare_exchange",
+];
 
 /// `Broken` の他の失敗を表す語 (`Lineage::missing` は `Stale` か `Foreign` を作る)。
 const OTHER_FAILURES: [&str; 6] = ["Exhausted", "Refused", "Stale", "Foreign", "missing", "NotRun"];

@@ -90,6 +90,76 @@ impl From<Error> for HostFault {
     }
 }
 
+/// ホストの時計。単調に進む。
+///
+/// 作ってからの実時間 ([`Clock::elapsed`]) か、手で進める時刻 ([`Clock::manual`]) のどちらかである。
+#[derive(Clone, Debug)]
+pub struct Clock {
+    source: Source,
+}
+
+#[derive(Clone, Debug)]
+enum Source {
+    /// この時からの経過時間。
+    Elapsed(std::time::Instant),
+    /// [`Hand`] が進める時刻 (ナノ秒)。
+    Manual(Arc<AtomicU64>),
+}
+
+impl Clock {
+    /// 今を 0 として、実時間で進む時計。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 0 から実時間で進む時計 @test(an_idle_worker_wakes_for_the_next_deadline)
+    #[must_use]
+    pub fn elapsed() -> Clock {
+        Clock { source: Source::Elapsed(std::time::Instant::now()) }
+    }
+
+    /// `start` から、返した [`Hand`] で進めたときだけ進む時計。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 今の時刻が `start` の時計と、それを進める針 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving)
+    #[must_use]
+    pub fn manual(start: Instant) -> (Clock, Hand) {
+        let nanos = Arc::new(AtomicU64::new(start.nanos()));
+        (Clock { source: Source::Manual(Arc::clone(&nanos)) }, Hand { nanos })
+    }
+
+    /// 今の時刻。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 前に返した時刻より前ではない @test(an_idle_worker_wakes_for_the_next_deadline) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
+    #[must_use]
+    pub fn now(&self) -> Instant {
+        match &self.source {
+            Source::Elapsed(origin) => Instant::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)),
+            Source::Manual(nanos) => Instant::from_nanos(nanos.load(Ordering::SeqCst)),
+        }
+    }
+}
+
+/// [`Clock::manual`] の時計を進める針。
+#[derive(Debug)]
+pub struct Hand {
+    nanos: Arc<AtomicU64>,
+}
+
+impl Hand {
+    /// 時計を `to` まで進める。時計が既に `to` より先なら、何もしない (戻さない)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 時計の時刻が、前の時刻と `to` の遅くない方になる @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
+    /// - 変える: self.nanos
+    pub fn advance_to(&self, to: Instant) {
+        self.nanos.fetch_max(to.nanos(), Ordering::SeqCst);
+    }
+}
+
 /// 錠の中にあるもの。
 #[derive(Debug)]
 pub struct State<C, P> {
@@ -182,7 +252,7 @@ struct Inner<C, P> {
     /// [`Host::wait_until`] で待っている者を起こす。
     watch: Condvar,
     interrupts: Vec<InterruptSlot>,
-    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    clock: Clock,
 }
 
 /// 参照ホスト。複製は同じホストを指す。
@@ -199,20 +269,20 @@ impl<C, P> Clone for Host<C, P> {
 type Guard<'a, C, P> = MutexGuard<'a, State<C, P>>;
 
 impl<C, P: Personality<C>> Host<C, P> {
-    /// `workers` 個の worker を持つホストを作る。`clock` は、単調に進む今の時刻を返す。
+    /// `workers` 個の worker を持つホストを作る。時刻は `clock` から読む。
     ///
     /// # 契約
-    /// - 前: `clock` は単調に進む @caller
+    /// - 前: なし
     /// - 後: 閉じていない、`workers` 個の割り込みの置き場を持つホスト @test(workers_run_every_thread_to_its_end)
     pub fn new(
         kernel: Kernel,
         personality: P,
         workers: u32,
-        clock: impl Fn() -> Instant + Send + Sync + 'static,
+        clock: Clock,
     ) -> Host<C, P> {
         let state = State { kernel, contexts: Contexts::new(), personality, closed: false, idle: 0, watchers: 0 };
         let interrupts = (0..workers).map(|_| InterruptSlot::new()).collect();
-        Host { inner: Arc::new(Inner { state: Mutex::new(state), work: Condvar::new(), watch: Condvar::new(), interrupts, clock: Box::new(clock) }) }
+        Host { inner: Arc::new(Inner { state: Mutex::new(state), work: Condvar::new(), watch: Condvar::new(), interrupts, clock }) }
     }
 
     /// # 契約
@@ -244,7 +314,7 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 変える: state.kernel, state.contexts, state.personality, state.closed
     /// - 失敗: 変えうる state.kernel, state.contexts, state.personality — 仕事を途中まで処理した後に失敗しうる。呼んだ worker はホストを閉じる @test(a_failing_worker_closes_the_host_for_the_others)
     fn settle(&self, state: &mut State<C, P>) -> Result<bool, HostFault> {
-        let now = (self.inner.clock)();
+        let now = self.inner.clock.now();
         let mut changed = false;
         // 時刻が進まなくても、今の時刻までの期限 (今設定された期限、区切って残った期限) は処理する。
         // 区切って返った続きは、advance が more を偽で返すまで同じ時刻で呼んで処理し終える。
@@ -369,7 +439,7 @@ impl<C, P: Personality<C>> Host<C, P> {
         guard.idle = guard.idle.saturating_add(1);
         let woken = match guard.kernel.next_deadline() {
             Some(deadline) => {
-                let left = deadline.nanos().saturating_sub((self.inner.clock)().nanos());
+                let left = deadline.nanos().saturating_sub(self.inner.clock.now().nanos());
                 let waited = self.inner.work.wait_timeout(guard, Duration::from_nanos(left));
                 waited.map(|(guard, _)| guard).map_err(|_| HostFault::Poisoned)
             }
@@ -424,20 +494,20 @@ impl<C, P: Personality<C>> Host<C, P> {
                 self.wake(&guard, before);
                 return Ok(());
             }
-            let state = &mut *guard;
-            let permit = state.kernel.grant(worker)?;
+            let permit = guard.kernel.grant(worker)?;
             // 実行中になったことも状態の変化なので、待っている者に知らせる。
             // `loom_broken` は、実行権を返したことと、頼まれた仕事を処理したことを知らせない誤りを、
             // Loom と Shuttle が行き詰まりとして見つけることを確かめるためだけにある
             // (`scripts/ci/loom.sh`、`scripts/ci/shuttle.sh`)。
             let told = if cfg!(loom_broken) { permit.is_some() } else { news || settled || permit.is_some() };
             if told {
-                self.wake(state, before);
+                self.wake(&guard, before);
             }
             let Some(permit) = permit else {
                 guard = self.sleep(guard)?;
                 continue;
             };
+            let state = &mut *guard;
             let mut run = start_run(&mut state.kernel, permit, &mut state.contexts)?;
             drop(guard);
             let (permit, context) = run.parts();
@@ -450,4 +520,10 @@ impl<C, P: Personality<C>> Host<C, P> {
             returned = Some(before);
         }
     }
+}
+
+/// Flux が kome-host-std を確かめていることを示す、わざと誤った定義 (あふれうる足し算)。`scripts/ci/flux.sh` だけが有効にする。
+#[cfg(flux_host_broken)]
+fn flux_broken_host(count: u32) -> u32 {
+    count + 1
 }

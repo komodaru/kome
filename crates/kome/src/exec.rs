@@ -234,14 +234,13 @@ impl<C> Contexts<C> {
         while self.slots.len() <= at {
             self.slots.push(None)?;
         }
-        match self.slots.get_mut(at) {
-            Some(seat @ None) => {
-                *seat = Some(Slot { thread, seat: Seat::Parked(context) });
-                self.held = self.held.saturating_add(1);
-                Ok(())
-            }
-            Some(Some(_)) | None => Err(Error::Refused(Refusal::ContextBusy)),
+        let Some(seat) = self.slots.get_mut(at) else { return Err(Error::Refused(Refusal::ContextBusy)) };
+        if seat.is_some() {
+            return Err(Error::Refused(Refusal::ContextBusy));
         }
+        *seat = Some(Slot { thread, seat: Seat::Parked(context) });
+        self.held = self.held.saturating_add(1);
+        Ok(())
     }
 
     /// 実行権のスレッドの文脈を取り出す。
