@@ -28,6 +28,9 @@ const PAGE: u64 = 0x1000;
 /// 表の項目の数。頁の数より少なくして、同じ項目を取り合う頁が出るようにする。
 const SLOTS: usize = 4;
 const PROCS: usize = 3;
+/// 表の頁の大きさを、コードの粒度 (`PAGE`) の倍にするプロセス。モデルでは `wide`。どの頁も表に載らない。
+/// 同じ実体を見せる他のプロセスがコードを変換しても、このプロセスから速い経路で書けない (レビュー K2)。
+const WIDE: usize = 2;
 /// 比べるゲストの頁の数。
 const PAGES: u64 = 10;
 /// 実体の頁の数。
@@ -79,20 +82,21 @@ impl World {
         let mut layout = LinearLayout::new(SPOTS * PAGE, page_size());
         layout.place(backing, SPOTS * PAGE).unwrap();
         let mut world =
-            World { kernel, keeper, backing, layout, code: CodePages::new(), translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new() };
-        for _ in 0..PROCS {
-            let (process, tlb) = world.fresh();
+            World { kernel, keeper, backing, layout, code: CodePages::new(page_size()), translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new() };
+        for at in 0..PROCS {
+            let (process, tlb) = world.fresh(at);
             world.processes.push(process);
             world.tlbs.push(tlb);
         }
         world
     }
 
-    /// 新しいプロセスと、その表。
-    fn fresh(&mut self) -> (ProcessId, SoftTlb<u32>) {
+    /// `at` 番めの新しいプロセスと、その表。
+    fn fresh(&mut self, at: usize) -> (ProcessId, SoftTlb<u32>) {
         let (process, _) = self.kernel.create_process(AddrWidth::Bits32, page_size()).unwrap();
         self.kernel.retain_backing(process, self.backing).unwrap();
-        (process, SoftTlb::new(process, page_size(), SLOTS).unwrap())
+        let table = if at == WIDE { PageSize::new(2 * PAGE).unwrap() } else { page_size() };
+        (process, SoftTlb::new(process, table, SLOTS).unwrap())
     }
 
     /// 全てのプロセスの全ての頁の、読み出しと書き込みの当たり方。
@@ -173,7 +177,7 @@ impl World {
                 self.kernel.exit_process(old, ExitCode::new(0)).unwrap();
                 while self.kernel.poll_effect().is_some() {}
                 Tables(&mut self.tlbs).cleared(old);
-                let (process, tlb) = self.fresh();
+                let (process, tlb) = self.fresh(p);
                 self.processes[p] = process;
                 self.tlbs[p] = tlb;
                 "done".to_owned()
@@ -275,6 +279,8 @@ fn the_lean_model_of_the_table_moves_like_the_kernel() {
         let mut world = World::new();
         writeln!(script, "world {SLOTS} {PROCS} {PAGES} {SPOTS}").unwrap();
         expected.push("world".to_owned());
+        writeln!(script, "wide {WIDE}").unwrap();
+        expected.push(format!("done ; {}", world.hits()));
         for op in ops(&noise(seed, 240)) {
             writeln!(script, "{}", op.line()).unwrap();
             let told = world.apply(&op);

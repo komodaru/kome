@@ -121,7 +121,7 @@ fn memory(bench: &Bench) {
     // 速い経路: 同じアドレス空間の一バイトを、表に当てて読む。外れた項目を埋める。
     let mut layout = LinearLayout::new(1024 * PAGE, some(PageSize::new(PAGE)));
     must(layout.place(backing, 256 * PAGE));
-    let code = CodePages::new();
+    let code = CodePages::new(some(PageSize::new(PAGE)));
     let mut tlb: SoftTlb<u32> = must(SoftTlb::new(p, some(PageSize::new(PAGE)), 1024));
     // 一回の照合は 1 ns ほどで、単独では測定の粒度に近い。別々の頁の 64 バイトをまとめて測る。
     let hits: Vec<GuestAddr> = (0..64u64).map(|page| GuestAddr::new((16 + page) * PAGE + 100 + page)).collect();

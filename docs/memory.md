@@ -91,6 +91,16 @@ Host が守ること:
 (頁の全体が一つのマッピングの中に無ければ載せない) が、載る頁が減る。
 検査: lint `fast-path`。
 
+コードの頁の粒度は `CodePages::new` が一つ決める。表に載せるのは、表の頁の大きさがその粒度と同じで、
+実体の中の位置がその粒度に揃った頁だけである (それ以外は `NotFast::Slow`)。`SoftTlb::protect_code` は、
+どの表から呼んでも、コードの頁をその粒度で区切る。だから実体の頁 (`BackingPage`) は実体を重ならずに
+分けたものになり、どのプロセスのどの別名から見ても、同じバイトを含む頁は同じ頁である。頁の大きさが
+違うプロセスどうしが同じ実体を見せても、コードの頁へ速い経路で書くことは無い (レビュー K2)。
+検査: Kani の証明 `a_code_page_is_the_one_granule_that_holds_the_byte`、試験
+`a_table_with_another_page_size_never_writes_to_translated_code`、`a_page_off_the_granule_is_not_held_by_the_table`、
+決定的シミュレーション (四つに一つのプロセスの表は粒度の倍の大きさ)、Lean のモデルとの照合
+(粒度の違う表を持つプロセスを含む)、lint `fast-path`。
+
 ### 権限の変更と実体の寿命
 
 権限を減らす変更 (実体のあるマッピングを外す、権限を狭める) では、二つの条件を別々に守る。

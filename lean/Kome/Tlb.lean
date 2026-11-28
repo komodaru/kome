@@ -10,6 +10,9 @@
 
 - `View`: 一つの頁の見え方。`spot` は実体の頁の番号で、どの別名から見ても同じ頁なら同じ番号である。
 - `State`: プロセスごとのアドレス空間と表と「書かれた頁」、全体で一つの「変換したコードの頁」。
+  `fast` は、プロセスの表の頁の大きさがコードの頁の粒度と同じか。違う表には何も載せない
+  (実装では `SoftTlb::fill` が `NotFast::Slow` を返す)。`spot` は粒度で区切った実体の頁の番号なので、
+  頁の大きさの違う表があっても、同じバイトを含む頁は同じ `spot` になる。
 - `step`: 一つの操作。実装が拒む操作 (重なる範囲へのマッピング) は、状態を変えない。
 -/
 
@@ -41,10 +44,13 @@ structure State where
   code : Nat → Bool
   /-- プロセスごとの、速い経路で書けるようにした実体の頁か。 -/
   dirty : Nat → Nat → Bool
+  /-- プロセスの表の頁の大きさが、コードの頁の粒度と同じか。 -/
+  fast : Nat → Bool
 
 /-- 何も無い状態。 -/
 def State.empty : State :=
-  { space := fun _ _ => none, table := fun _ _ => none, code := fun _ => false, dirty := fun _ _ => false }
+  { space := fun _ _ => none, table := fun _ _ => none, code := fun _ => false, dirty := fun _ _ => false,
+    fast := fun _ => true }
 
 /-- 操作。`slots` (項目の数) は `step` の引数で、操作には入らない。 -/
 inductive Op where
@@ -64,8 +70,10 @@ inductive Op where
   | take (p : Nat)
   /-- 表を空にする。 -/
   | flush (p : Nat)
-  /-- プロセスが無くなった。 -/
+  /-- プロセスが無くなった (同じ番号に、同じ頁の大きさの表を持つ新しいプロセスを置く)。 -/
   | cleared (p : Nat)
+  /-- プロセスの表を、頁の大きさがコードの粒度と違うものにする (表は空になる)。 -/
+  | wide (p : Nat)
 deriving Repr
 
 /-- `page` が `first` から `count` 頁の範囲にあるか。 -/
@@ -109,6 +117,7 @@ def fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) : State :=
   | none => s
   | some v =>
     if (if write then v.writable else v.readable) = false then s
+    else if s.fast p = false then s
     else if write = true ∧ s.code v.spot = true then s
     else
       { s with
@@ -148,7 +157,7 @@ inductive Filled where
   | filled
   /-- 基準の経路でも失敗するアクセス。 -/
   | fault
-  /-- 速い経路に載せない (コードの頁への書き込み)。 -/
+  /-- 速い経路に載せない (表の頁の大きさが粒度と違う、またはコードの頁への書き込み)。 -/
   | slow
 deriving DecidableEq, Repr
 
@@ -158,6 +167,7 @@ def fillVerdict (s : State) (p page : Nat) (write : Bool) : Filled :=
   | none => .fault
   | some v =>
     if (if write then v.writable else v.readable) = false then .fault
+    else if s.fast p = false then .slow
     else if write = true ∧ s.code v.spot = true then .slow
     else .filled
 
@@ -188,6 +198,10 @@ def step (slots : Nat) (s : State) : Op → State
       space := fun q page => if q = p then none else s.space q page
       table := fun q i => if q = p then none else s.table q i
       dirty := fun q spot => if q = p then false else s.dirty q spot }
+  | .wide p =>
+    { s with
+      fast := fun q => if q = p then false else s.fast q
+      table := fun q i => if q = p then none else s.table q i }
 
 /-- 操作の列を、何も無い状態から順に行う。 -/
 def run (slots : Nat) (ops : List Op) : State :=
@@ -290,6 +304,10 @@ theorem ok_fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) (h : Ok 
     · rw [pick_then hallowed]
       exact h
     · rw [pick_else hallowed]
+      by_cases hfast : s.fast p = false
+      · rw [pick_then hfast]
+        exact h
+      rw [pick_else hfast]
       by_cases hcode : write = true ∧ s.code v.spot = true
       · rw [pick_then hcode]
         exact h
@@ -360,10 +378,13 @@ theorem a_fill_that_reports_filled_hits (slots : Nat) (s : State) (p page : Nat)
     by_cases hallowed : (if write then v.writable else v.readable) = false
     · rw [pick_then hallowed] at h
       cases h
-    · by_cases hcode : write = true ∧ s.code v.spot = true
-      · rw [pick_else hallowed, pick_then hcode] at h
+    · by_cases hfast : s.fast p = false
+      · rw [pick_else hallowed, pick_then hfast] at h
         cases h
-      · rw [pick_else hallowed, pick_else hcode]
+      by_cases hcode : write = true ∧ s.code v.spot = true
+      · rw [pick_else hallowed, pick_else hfast, pick_then hcode] at h
+        cases h
+      · rw [pick_else hallowed, pick_else hfast, pick_else hcode]
         dsimp only
         rw [pick_then ⟨rfl, rfl⟩]
         cases write with
@@ -490,6 +511,13 @@ theorem ok_step (slots : Nat) (s : State) (op : Op) (h : Ok s) : Ok (step slots 
         show (if q = p then false else s.dirty q v.spot) = true
         rw [pick_else hq]
         exact h3
+  | wide p =>
+    intro q i e he
+    simp only [step] at he
+    by_cases hq : q = p
+    · simp [hq] at he
+    · simp only [pick_else hq] at he
+      exact h q i e he
 
 /-- 操作をどんな順に何回行っても、全ての項目は今のアドレス空間と合っている。 -/
 theorem ok_run (slots : Nat) (ops : List Op) : Ok (run slots ops) := by
@@ -530,5 +558,163 @@ theorem a_hit_is_allowed_after_any_operations (slots : Nat) (ops : List Op) (p p
         exact ⟨h1, h2, h3⟩
     · rw [pick_else hmatch] at hit
       cases hit
+
+/-- 頁の大きさが粒度と違う表には、項目が無い。 -/
+def Quiet (s : State) : Prop :=
+  ∀ p i, s.fast p = false → s.table p i = none
+
+theorem quiet_empty : Quiet State.empty := by
+  intro p i h
+  simp [State.empty] at h
+
+theorem fill_fast (slots : Nat) (s : State) (p page : Nat) (write : Bool) :
+    (fill slots s p page write).fast = s.fast := by
+  unfold fill
+  cases s.space p page with
+  | none => rfl
+  | some v =>
+    dsimp only
+    by_cases ha : (if write then v.writable else v.readable) = false
+    · rw [pick_then ha]
+    · rw [pick_else ha]
+      by_cases hf : s.fast p = false
+      · rw [pick_then hf]
+      · rw [pick_else hf]
+        by_cases hc : write = true ∧ s.code v.spot = true
+        · rw [pick_then hc]
+        · rw [pick_else hc]
+
+theorem protect_fast (s : State) (p first count : Nat) (r w x : Bool) :
+    (protect s p first count r w x).fast = s.fast := by
+  unfold protect
+  split <;> rfl
+
+theorem translate_fast (s : State) (p page : Nat) : (translate s p page).fast = s.fast := by
+  unfold translate
+  split
+  · rfl
+  · split <;> rfl
+
+theorem quiet_step (slots : Nat) (s : State) (op : Op) (h : Quiet s) : Quiet (step slots s op) := by
+  intro q i hq
+  cases op with
+  | map p first count spot r w x =>
+    have hs : s.fast q = false := by
+      simp only [step] at hq
+      split at hq <;> exact hq
+    simp only [step]
+    split <;> exact h q i hs
+  | unmap p first count =>
+    have hs : s.fast q = false := by simpa [step] using hq
+    simp only [step]
+    by_cases hp : q = p
+    · subst hp
+      simp only [ite_true]
+      unfold dropRange
+      rw [h q i hs]
+    · simp only [pick_else hp]
+      exact h q i hs
+  | protect p first count r w x =>
+    have hs : s.fast q = false := by simpa [step, protect_fast] using hq
+    simp only [step]
+    unfold protect
+    split
+    · dsimp only
+      by_cases hp : q = p
+      · subst hp
+        simp only [ite_true]
+        unfold dropRange
+        rw [h q i hs]
+      · simp only [pick_else hp]
+        exact h q i hs
+    · exact h q i hs
+  | fill p page write =>
+    have hs : s.fast q = false := by simpa [step, fill_fast] using hq
+    simp only [step]
+    unfold fill
+    cases s.space p page with
+    | none => exact h q i hs
+    | some v =>
+      dsimp only
+      by_cases ha : (if write then v.writable else v.readable) = false
+      · rw [pick_then ha]
+        exact h q i hs
+      rw [pick_else ha]
+      by_cases hf : s.fast p = false
+      · rw [pick_then hf]
+        exact h q i hs
+      rw [pick_else hf]
+      by_cases hc : write = true ∧ s.code v.spot = true
+      · rw [pick_then hc]
+        exact h q i hs
+      rw [pick_else hc]
+      dsimp only
+      by_cases hslot : q = p ∧ i = page % slots
+      · obtain ⟨hp, _⟩ := hslot
+        subst hp
+        exact absurd hs hf
+      · rw [pick_else hslot]
+        exact h q i hs
+  | translate p page =>
+    have hs : s.fast q = false := by simpa [step, translate_fast] using hq
+    simp only [step]
+    unfold translate
+    split
+    · exact h q i hs
+    · split
+      · dsimp only
+        unfold barWrites
+        rw [h q i hs]
+      · exact h q i hs
+  | release spot =>
+    have hs : s.fast q = false := by simpa [step] using hq
+    simp only [step]
+    exact h q i hs
+  | take p =>
+    have hs : s.fast q = false := by simpa [step] using hq
+    simp only [step]
+    by_cases hp : q = p
+    · subst hp
+      simp only [ite_true]
+      unfold barAll
+      rw [h q i hs]
+      rfl
+    · simp only [pick_else hp]
+      exact h q i hs
+  | flush p =>
+    have hs : s.fast q = false := by simpa [step] using hq
+    simp only [step]
+    by_cases hp : q = p
+    · simp [hp]
+    · simp only [pick_else hp]
+      exact h q i hs
+  | cleared p =>
+    have hs : s.fast q = false := by simpa [step] using hq
+    simp only [step]
+    by_cases hp : q = p
+    · simp [hp]
+    · simp only [pick_else hp]
+      exact h q i hs
+  | wide p =>
+    simp only [step]
+    by_cases hp : q = p
+    · simp [hp]
+    · have hs : s.fast q = false := by simpa [step, hp] using hq
+      simp only [pick_else hp]
+      exact h q i hs
+
+/-- 頁の大きさがコードの粒度と違う表には、操作をどんな順に何回行っても、何も当たらない
+(実装は、その表に何も載せない。レビュー K2)。 -/
+theorem a_wide_table_never_hits (slots : Nat) (ops : List Op) (p page : Nat) (write : Bool)
+    (hwide : (run slots ops).fast p = false) : probe slots (run slots ops) p page write = none := by
+  have from_quiet : ∀ (ops : List Op) (s : State), Quiet s → Quiet (ops.foldl (step slots) s) := by
+    intro ops
+    induction ops with
+    | nil => intro s h; exact h
+    | cons op rest ih => intro s h; exact ih (step slots s op) (quiet_step slots s op h)
+  have hq := from_quiet ops State.empty quiet_empty p (page % slots) hwide
+  unfold probe
+  unfold run at hwide
+  simp [run, hq]
 
 end Kome.Tlb

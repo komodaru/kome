@@ -450,3 +450,22 @@ fn a_tlb_entry_of_u32_hits_exactly_its_page() {
 fn a_tlb_entry_of_u64_hits_exactly_its_page() {
     a_tlb_entry_hits_exactly_its_page::<u64>();
 }
+
+/// コードの頁は、バイトを含む粒度の区切りちょうど一つである。
+///
+/// 粒度 `g` について、`page_base(g, o)` は `o` を含み、`g` に揃っている。二つのバイトが同じ頁に
+/// なるのは、同じ区切りの中にあるとき、そのときだけである。だから、粒度に揃った頁だけを載せる表と
+/// コードの頁は、「同じバイトを含む」と「同じ頁である」が一致する (レビュー K2、`SoftTlb::fill`)。
+#[kani::proof]
+fn a_code_page_is_the_one_granule_that_holds_the_byte() {
+    let shift: u32 = kani::any();
+    kani::assume(shift >= 1 && shift <= 63);
+    let granule = PageSize::new(1u64 << shift).unwrap();
+    let offset: u64 = kani::any();
+    let at = page_base(granule, offset);
+    assert!(at <= offset && offset - at < granule.bytes());
+    assert!(page_base(granule, at) == at);
+    let other: u64 = kani::any();
+    let same = page_base(granule, other) == at;
+    assert!(same == (other >= at && other - at < granule.bytes()));
+}

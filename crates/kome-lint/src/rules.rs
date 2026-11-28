@@ -685,6 +685,11 @@ pub const RULES: &[Rule] = &[
             Keep { path: SIM_RS, needle: "                        self.fast.restored();\n", why: "復元の後に、表を空にする", broken: "" },
             Keep { path: SIM_TESTS_RS, needle: "        \"fast:code-not-written\",\n", why: "決定的シミュレーションが、変換したコードの頁への書き込みに到達することを確かめる", broken: "" },
             Keep { path: MEMORY_MD, needle: "検査: lint `fast-path`。", why: "速い経路の約束と検査の対応が文書にある", broken: "" },
+            Keep { path: FAST_RS, needle: "        if self.page != code.granule || page_base(code.granule, origin.page.at) != origin.page.at {\n            return Err(NotFast::Slow);\n        }", why: "表の頁の大きさがコードの粒度と違う頁、粒度に揃っていない頁を載せないこと (レビュー K2)", broken: "" },
+            Keep { path: FAST_RS, needle: "        let page = code.page_of(span.backing(), span.offset());", why: "コードの頁を、表の頁の大きさではなくコードの粒度で区切ること (レビュー K2)", broken: "        let page = BackingPage { backing: span.backing(), at: span.offset().get() & !self.page.bytes().wrapping_sub(1) };" },
+            Keep { path: FAST_MODEL_RS, needle: "        let wide = self.tlbs.len() % 4 == 3;", why: "決定的シミュレーションが、頁の大きさが粒度と違う表を作ること", broken: "        let wide = false;" },
+            Keep { path: FAST_MODEL_RS, needle: "        if self.wide.contains(&process) {\n            return Err(format!(\"MEM-4: 粒度の違う", why: "粒度の違う表に当たる項目が無いことを確かめる", broken: "        if false {\n            return Err(format!(\"MEM-4: 粒度の違う" },
+            Keep { path: SIM_TESTS_RS, needle: "        \"fast:wide-table\",\n", why: "決定的シミュレーションが、粒度の違う表へのアクセスに到達することを確かめる", broken: "" },
         ],
         breaks: &[
             |repo| repo.append(FAST_RS, "impl<W: TlbWord> SoftTlb<W> {\n    fn grow(&mut self) {\n        self.entries.reserve(1).ok();\n    }\n}"),

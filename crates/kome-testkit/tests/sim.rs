@@ -233,6 +233,7 @@ fn the_generator_reaches_every_fast_path_outcome() {
         "fast:code-not-written",
         "fast:dirty-taken",
         "fast:dirty-none",
+        "fast:wide-table",
     ];
     assert_eq!(reached, BTreeSet::from(all));
 }

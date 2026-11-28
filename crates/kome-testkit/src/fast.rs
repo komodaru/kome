@@ -43,6 +43,8 @@ pub enum Reached {
     Slow,
     /// 速い経路に載せない: 変換したコードの頁への書き込み。
     Barred,
+    /// 速い経路に載せない: 表の頁の大きさが、コードの粒度と違う。
+    Wide,
 }
 
 /// 速い経路の部品と、そのモデル。
@@ -52,6 +54,8 @@ pub struct Fast {
     layout: LinearLayout,
     tlbs: BTreeMap<ProcessId, SoftTlb<u32>>,
     code: CodePages,
+    /// 頁の大きさがコードの粒度の倍の表を持つプロセス。速い経路には何も載らない (レビュー K2)。
+    wide: BTreeSet<ProcessId>,
     placed: BTreeMap<BackingId, (u64, u64)>,
     translated: BTreeMap<Spot, BackingPage>,
     writable: BTreeMap<ProcessId, BTreeSet<Spot>>,
@@ -74,7 +78,8 @@ impl Fast {
             page,
             layout: LinearLayout::new(ROOM.saturating_mul(page), align),
             tlbs: BTreeMap::new(),
-            code: CodePages::new(),
+            code: CodePages::new(align),
+            wide: BTreeSet::new(),
             placed: BTreeMap::new(),
             translated: BTreeMap::new(),
             writable: BTreeMap::new(),
@@ -86,9 +91,13 @@ impl Fast {
         (backing, offset / self.page * self.page)
     }
 
-    /// プロセスを作った。その表を作る。
+    /// プロセスを作った。その表を作る。四つに一つは、頁の大きさがコードの粒度の倍の表にする。
     pub fn process_created(&mut self, process: ProcessId) -> Result<(), String> {
-        let page = PageSize::new(self.page).ok_or("頁の大きさ")?;
+        let wide = self.tlbs.len() % 4 == 3;
+        let page = PageSize::new(if wide { self.page * 2 } else { self.page }).ok_or("頁の大きさ")?;
+        if wide {
+            self.wide.insert(process);
+        }
         let tlb = SoftTlb::new(process, page, SLOTS).map_err(|error| format!("表を作れない: {error:?}"))?;
         self.tlbs.insert(process, tlb);
         Ok(())
@@ -152,6 +161,14 @@ impl Fast {
         let access = if writing { Access::Write } else { Access::Read };
         let guest = GuestAddr::new(addr);
         let Some(tlb) = self.tlbs.get_mut(&process) else { return Err(format!("MEM-4: {process:?} の表が無い")) };
+        if self.wide.contains(&process) {
+            // 粒度の違う表には、何も載らない。失敗は基準の経路と同じ。
+            return match (tlb.fill(kernel, &self.layout, &self.code, guest, access), expected) {
+                (Err(NotFast::Fault(fault)), expected) if fault.addr() == guest && told(fault.kind()) == expected => Ok(Reached::Fault),
+                (Err(NotFast::Slow), Expect::Reaches(..)) => Ok(Reached::Wide),
+                (got, expected) => Err(format!("MEM-4: 粒度の違う表で {addr:#x} を {access:?} で埋めた結果が {got:?}、モデルは {expected:?}")),
+            };
+        }
         if tlb.probe(guest, access).is_none() {
             match (tlb.fill(kernel, &self.layout, &self.code, guest, access), expected) {
                 (Ok(entry), Expect::Reaches(backing, offset)) => {
@@ -189,6 +206,9 @@ impl Fast {
     fn hit(&self, process: ProcessId, addr: u64, writing: bool, expected: Expect) -> Result<Option<(BackingId, u64)>, String> {
         let access = if writing { Access::Write } else { Access::Read };
         let Some(position) = self.tlbs.get(&process).and_then(|tlb| tlb.probe(GuestAddr::new(addr), access)) else { return Ok(None) };
+        if self.wide.contains(&process) {
+            return Err(format!("MEM-4: 粒度の違う {process:?} の表で、{addr:#x} が {access:?} で当たる"));
+        }
         let position = position.get();
         let Expect::Reaches(backing, offset) = expected else {
             return Err(format!("MEM-4: {process:?} の {addr:#x} が {access:?} で表に当たるが、モデルは {expected:?}"));

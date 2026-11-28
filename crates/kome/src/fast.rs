@@ -11,6 +11,9 @@
 //!   外れたら [`SoftTlb::fill`] が基準の経路と同じ判定で埋める。
 //! - [`CodePages`] は、変換したコードの元になった実体の頁を持つ。そこへの書き込みは速い経路に載せず、
 //!   [`crate::guest_write_watched`] へ落とす (どの別名から書いても、コードを捨てさせるため)。
+//!   頁の大きさ (粒度) は [`CodePages`] が一つ決め、速い経路に載せるのは、表の頁の大きさがその粒度と
+//!   同じで、実体の中の位置がその粒度に揃った頁だけである。だから実体の頁 ([`BackingPage`]) は実体を
+//!   重ならずに分けたものになり、「同じバイトを含む」と「同じ頁である」が一致する。
 //!
 //! # 変換したコードが行う照合
 //!
@@ -355,6 +358,9 @@ pub(crate) fn landing<W: TlbWord>(page: PageSize, tag: W, addend: W, addr: u64) 
 }
 
 /// 実体の中の一つの頁。別名のどこから見ても同じ頁を指す。
+///
+/// 位置は、作った [`CodePages`] の粒度の倍数で、長さはその粒度である。同じ粒度の頁どうしは、
+/// 同じバイトを含むとき、そのときだけ等しい (Kani: `a_code_page_is_the_one_granule_that_holds_the_byte`)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BackingPage {
     backing: BackingId,
@@ -388,22 +394,32 @@ fn insert_sorted(list: &mut List<BackingPage>, page: BackingPage) -> Result<bool
 }
 
 /// 変換したコードの元になった実体の頁の集まり。ここにある頁へは、速い経路で書かせない。
+///
+/// 頁の大きさ (粒度) を一つ持つ。この集まりと一緒に使う表 ([`SoftTlb`]) は、頁の大きさがこの粒度と
+/// 同じでなければ何も載せない ([`SoftTlb::fill`] が [`NotFast::Slow`] を返す)。
 #[derive(Debug, PartialEq, Eq)]
 pub struct CodePages {
+    granule: PageSize,
     pages: List<BackingPage>,
 }
 
-impl Default for CodePages {
-    fn default() -> CodePages {
-        CodePages::new()
-    }
-}
-
 impl CodePages {
-    /// 空の集まり。
+    /// 粒度 `granule` の、空の集まり。
     #[must_use]
-    pub const fn new() -> CodePages {
-        CodePages { pages: List::new() }
+    pub const fn new(granule: PageSize) -> CodePages {
+        CodePages { granule, pages: List::new() }
+    }
+
+    /// 頁の大きさ (粒度)。
+    #[must_use]
+    pub const fn granule(&self) -> PageSize {
+        self.granule
+    }
+
+    /// 実体の中の位置 `offset` のバイトを含む頁。
+    #[must_use]
+    pub const fn page_of(&self, backing: BackingId, offset: BackingOffset) -> BackingPage {
+        BackingPage { backing, at: page_base(self.granule, offset.get()) }
     }
 
     /// `page` を加える。新しく加えたら `true`。加えた後、その実体を見せている全てのプロセスの表で
@@ -543,8 +559,15 @@ impl<W: TlbWord> SoftTlb<W> {
     ///
     /// 書き込みで埋めた頁は、書かれたものとして覚える ([`SoftTlb::take_dirty`])。読み出しで埋めた
     /// 項目は、その頁がまだ書かれていなければ、書き込みの側を空けておく (最初の書き込みがここへ来る)。
+    ///
+    /// 表の頁の大きさが `code` の粒度と違うとき、頁の実体の中の位置がその粒度に揃っていないときは、
+    /// 載せない ([`NotFast::Slow`])。コードの頁と表の頁が同じ区切りでなければ、同じバイトを含む頁を
+    /// 見分けられないからである。
     pub fn fill(&mut self, kernel: &Kernel, layout: &LinearLayout, code: &CodePages, addr: GuestAddr, access: Access) -> Result<TlbEntry<W>, NotFast> {
         let (origin, position) = self.resolve(kernel, layout, addr, access)?;
+        if self.page != code.granule || page_base(code.granule, origin.page.at) != origin.page.at {
+            return Err(NotFast::Slow);
+        }
         let tag = W::narrow(origin.guest).ok_or(NotFast::Slow)?;
         let last = position.checked_add(self.page.bytes().wrapping_sub(1)).ok_or(NotFast::Slow)?;
         let (Some(position), Some(_)) = (W::narrow(position), W::narrow(last)) else { return Err(NotFast::Slow) };
@@ -588,13 +611,13 @@ impl<W: TlbWord> SoftTlb<W> {
         Ok((origin, position))
     }
 
-    /// `addr` のコードを変換する前に呼ぶ。`addr` を含む実体の頁を `code` に加え、この表の書き込みの
-    /// 側を空ける。返した頁を見せている他のプロセスの表には、[`SoftTlb::bar_writes`] を呼ぶ。
+    /// `addr` のコードを変換する前に呼ぶ。`addr` を含む実体の頁 (`code` の粒度で区切ったもの) を
+    /// `code` に加え、この表の書き込みの側を空ける。返した頁を見せている他のプロセスの表には、
+    /// [`SoftTlb::bar_writes`] を呼ぶ。
     pub fn protect_code(&mut self, kernel: &Kernel, code: &mut CodePages, addr: GuestAddr) -> Result<BackingPage, NotFast> {
         let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;
         let span = kernel.translate(self.process, one, Access::Execute).map_err(NotFast::Kernel)?.map_err(NotFast::Fault)?;
-        let at = span.offset().get() & !self.page.bytes().wrapping_sub(1);
-        let page = BackingPage { backing: span.backing(), at };
+        let page = code.page_of(span.backing(), span.offset());
         code.protect(page).map_err(NotFast::Kernel)?;
         self.bar_writes(page);
         Ok(page)
@@ -759,7 +782,7 @@ mod tests {
     #[test]
     fn a_filled_page_is_hit_with_the_position_of_the_reference_path() {
         let (mut kernel, process, backing, layout) = world();
-        let code = CodePages::new();
+        let code = CodePages::new(page());
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 4).unwrap();
         assert_eq!((tlb.process(), tlb.page(), tlb.entries().len()), (process, page(), 4));
         // 実体の 2 頁めから 2 頁ぶんを、0x7000 へ読み書きできるように見せる。
@@ -790,7 +813,7 @@ mod tests {
     #[test]
     fn a_fill_fails_exactly_as_the_reference_path_does() {
         let (mut kernel, process, backing, layout) = world();
-        let code = CodePages::new();
+        let code = CodePages::new(page());
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
         map_observed(&mut kernel, &mut tlb, process, range(0x1000, PAGE), backed(backing, 0), Prot::READ).unwrap();
         map_observed(&mut kernel, &mut tlb, process, range(0x2000, PAGE), MapSource::Reserved, Prot::NONE).unwrap();
@@ -816,13 +839,13 @@ mod tests {
         kernel.exit_process(process, crate::process::ExitCode::new(0)).unwrap();
         while kernel.poll_effect().is_some() {}
         assert!(matches!(gone.fill(&kernel, &layout, &code, GuestAddr::new(0x1010), Access::Read), Err(NotFast::Kernel(Error::Stale(_)))));
-        assert!(matches!(gone.protect_code(&kernel, &mut CodePages::new(), GuestAddr::new(0x1010)), Err(NotFast::Kernel(Error::Stale(_)))));
+        assert!(matches!(gone.protect_code(&kernel, &mut CodePages::new(page()), GuestAddr::new(0x1010)), Err(NotFast::Kernel(Error::Stale(_)))));
     }
 
     #[test]
     fn what_the_table_cannot_hold_goes_to_the_slow_path() {
         let (mut kernel, process, backing, mut layout) = world();
-        let code = CodePages::new();
+        let code = CodePages::new(page());
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
         // 線形領域に置いていない実体。
         let loose = kernel.create_backing(process, PAGE).unwrap();
@@ -853,8 +876,9 @@ mod tests {
         assert_eq!(tlb.fill(&kernel, &edge, &code, GuestAddr::new(0x4000), Access::Read), Err(NotFast::Slow));
         assert!(tlb.entries().iter().filter(|entry| **entry != TlbEntry::EMPTY).count() == 1);
         // 表の頁がプロセスの頁より大きいとき、頁の全体が一つのマッピングの中に無ければ載せない
-        // (前半だけ、後半だけ)。全体が一つのマッピングの中にあれば載る。
+        // (前半だけ、後半だけ)。全体が一つのマッピングの中にあれば、同じ粒度のコードの頁と使うときに載る。
         let mut big: SoftTlb<u32> = SoftTlb::new(process, PageSize::new(2 * PAGE).unwrap(), 8).unwrap();
+        let code = CodePages::new(PageSize::new(2 * PAGE).unwrap());
         map_observed(&mut kernel, &mut big, process, range(0x10000, PAGE), backed(backing, 0), Prot::READ).unwrap();
         map_observed(&mut kernel, &mut big, process, range(0x13000, PAGE), backed(backing, PAGE), Prot::READ).unwrap();
         map_observed(&mut kernel, &mut big, process, range(0x14000, 2 * PAGE), backed(backing, 2 * PAGE), Prot::READ).unwrap();
@@ -872,7 +896,7 @@ mod tests {
     #[test]
     fn a_change_of_the_address_space_empties_exactly_the_pages_it_covers() {
         let (mut kernel, process, backing, layout) = world();
-        let code = CodePages::new();
+        let code = CodePages::new(page());
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
         map_observed(&mut kernel, &mut tlb, process, range(0x1000, 4 * PAGE), backed(backing, 0), Prot::READ_WRITE).unwrap();
         let pages = [0x1000u64, 0x2000, 0x3000, 0x4000];
@@ -915,7 +939,7 @@ mod tests {
     #[test]
     fn a_page_holding_translated_code_is_never_written_through_the_table() {
         let (mut kernel, process, backing, layout) = world();
-        let mut code = CodePages::default();
+        let mut code = CodePages::new(page());
         assert_eq!((code.len(), code.is_empty()), (0, true));
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
         // 同じ実体の頁を、実行できる範囲 (0x1000) と書ける範囲 (0x5000) の二か所に見せる。
@@ -949,5 +973,53 @@ mod tests {
         assert_eq!(code.len(), 2);
         code.forget(backing);
         assert_eq!((code.len(), code.holds(kept), code.holds(page)), (1, true, false));
+    }
+
+    /// レビュー K2 の再現例: 頁の大きさが違う二つのプロセスが、同じ実体の同じバイトを見せる。
+    /// 4 KiB の側でコードを変換した後も、8 KiB の表から速い経路で書けた (頁の区切りが違うので、
+    /// コードの頁と表の頁が一致しなかった)。表の頁の大きさがコードの粒度と違えば、何も載せない。
+    #[test]
+    fn a_table_with_another_page_size_never_writes_to_translated_code() {
+        let (mut kernel, a, backing, layout) = world();
+        let big = PageSize::new(2 * PAGE).unwrap();
+        let (b, _) = kernel.create_process(AddrWidth::Bits32, big).unwrap();
+        kernel.retain_backing(b, backing).unwrap();
+        let mut code = CodePages::new(page());
+        assert_eq!(code.granule(), page());
+        let mut small: SoftTlb<u32> = SoftTlb::new(a, page(), 8).unwrap();
+        let mut large: SoftTlb<u32> = SoftTlb::new(b, big, 8).unwrap();
+        map_observed(&mut kernel, &mut small, a, range(0x1000, PAGE), backed(backing, 2 * PAGE), Prot::READ_EXECUTE).unwrap();
+        map_observed(&mut kernel, &mut large, b, range(0x4000, 2 * PAGE), backed(backing, 2 * PAGE), Prot::READ_WRITE).unwrap();
+        // 8 KiB の表には、読み出しも書き込みも載らない。基準の経路では書ける。
+        let alias = GuestAddr::new(0x4008);
+        assert!(kernel.translate(b, range(0x4008, 1), Access::Write).unwrap().is_ok());
+        assert_eq!(large.fill(&kernel, &layout, &code, alias, Access::Write), Err(NotFast::Slow));
+        assert_eq!(large.fill(&kernel, &layout, &code, alias, Access::Read), Err(NotFast::Slow));
+        // 4 KiB の側でコードを変換する。頁は粒度で区切り、8 KiB の表へ知らせても何も変わらない。
+        let page = small.protect_code(&kernel, &mut code, GuestAddr::new(0x1004)).unwrap();
+        assert_eq!(page, code.page_of(backing, BackingOffset::new(2 * PAGE + 0x123)));
+        large.bar_writes(page);
+        assert_eq!((large.probe(alias, Access::Write), large.fill(&kernel, &layout, &code, alias, Access::Write)), (None, Err(NotFast::Slow)));
+        // 大きい側でコードを変換しても、頁はコードの粒度で区切る (位置 0x2000 の 4 KiB)。
+        let mapped = map_observed(&mut kernel, &mut large, b, range(0x8000, 2 * PAGE), backed(backing, 2 * PAGE), Prot::READ_EXECUTE);
+        mapped.unwrap();
+        assert_eq!(large.protect_code(&kernel, &mut code, GuestAddr::new(0x9004)), Ok(code.page_of(backing, BackingOffset::new(3 * PAGE))));
+        assert_eq!(code.len(), 2);
+    }
+
+    /// 表の頁の大きさが粒度と同じでも、実体の中の位置が粒度に揃っていない頁は載せない
+    /// (二つの粒度の頁にまたがり、どちらのコードの頁とも一致しない)。
+    #[test]
+    fn a_page_off_the_granule_is_not_held_by_the_table() {
+        let (mut kernel, a, backing, layout) = world();
+        let big = PageSize::new(2 * PAGE).unwrap();
+        let code = CodePages::new(big);
+        let mut tlb: SoftTlb<u32> = SoftTlb::new(a, big, 8).unwrap();
+        // ゲストの 0x8000 から 8 KiB を、実体の 0x1000 から見せる (4 KiB には揃っているが 8 KiB には揃っていない)。
+        map_observed(&mut kernel, &mut tlb, a, range(0x8000, 2 * PAGE), backed(backing, PAGE), Prot::READ_WRITE).unwrap();
+        assert_eq!(tlb.fill(&kernel, &layout, &code, GuestAddr::new(0x8010), Access::Read), Err(NotFast::Slow));
+        // 揃っていれば載る。
+        map_observed(&mut kernel, &mut tlb, a, range(0xc000, 2 * PAGE), backed(backing, 2 * PAGE), Prot::READ_WRITE).unwrap();
+        assert!(tlb.fill(&kernel, &layout, &code, GuestAddr::new(0xc010), Access::Write).is_ok());
     }
 }

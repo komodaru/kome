@@ -791,6 +791,9 @@ impl Sim {
                 (Reached::Barred, _) => {
                     self.reached.insert("fast:code-not-written");
                 }
+                (Reached::Wide, _) => {
+                    self.reached.insert("fast:wide-table");
+                }
                 (Reached::Fault, _) => {
                     self.reached.insert("fast:fault");
                     break;

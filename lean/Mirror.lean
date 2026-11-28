@@ -33,6 +33,7 @@ def parseOp : List String → Option Op
   | ["take", p] => do pure (.take (← p.toNat?))
   | ["flush", p] => do pure (.flush (← p.toNat?))
   | ["cleared", p] => do pure (.cleared (← p.toNat?))
+  | ["wide", p] => do pure (.wide (← p.toNat?))
   | _ => none
 
 def cell : Option Nat → String
@@ -60,7 +61,7 @@ def verdict (shape : Shape) (s : State) : Op → String
     | none => "fault"
   | .take p =>
     "dirty " ++ " ".intercalate (((List.range shape.spots).filter fun spot => s.dirty p spot).map toString)
-  | .unmap .. | .release .. | .flush .. | .cleared .. => "done"
+  | .unmap .. | .release .. | .flush .. | .cleared .. | .wide .. => "done"
 
 def main (args : List String) : IO UInt32 := do
   let [path] := args | do
