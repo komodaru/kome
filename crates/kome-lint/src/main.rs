@@ -34,6 +34,12 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if let (Some("facts"), Some(path)) = (args.get(1).map(String::as_str), args.get(2)) {
+        for line in kome_lint::contract_facts(&repo, path) {
+            println!("{line}");
+        }
+        return ExitCode::SUCCESS;
+    }
     if args.get(1).is_some_and(|arg| arg == "cover") {
         let Some(Ok(lcov)) = args.get(2).map(std::fs::read_to_string) else {
             eprintln!("使い方: kome-lint cover <lcov の記録>");

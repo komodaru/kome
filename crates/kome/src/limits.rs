@@ -54,7 +54,14 @@ macro_rules! limits {
 
 /// 一つの整数として書き出せる値。上限と割り当てを、名前と数の組として記録に残すのに使う。
 pub(crate) trait Word: Sized {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 値を一つの整数で表したもの。`from_word` に渡すと同じ値に戻る
     fn word(self) -> u64;
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `word` がこの型の値を表さなければ `None`
+    /// - 後: `word` を値に戻したもの。`word` へ戻すと `word` になる
     fn from_word(word: u64) -> Option<Self>;
 }
 

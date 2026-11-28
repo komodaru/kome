@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::scan::{Scan, scan};
-use crate::{Keep, Repo, Report, Rule, cover, dup};
+use crate::{Keep, Repo, Report, Rule, contract, cover, dup};
 
 const KOME_SRC: &str = "crates/kome/src/";
 const KOME_MANIFEST: &str = "crates/kome/Cargo.toml";
@@ -88,6 +88,8 @@ const CONFORM_RS: &str = "crates/kome/src/conform.rs";
 const CONFORM_MD: &str = "docs/tla-conformance.md";
 const TLA_SH: &str = "scripts/ci/tla.sh";
 const CAPACITY: &str = "docs/capacity.tsv";
+const CONTRACTS_PENDING: &str = "docs/contracts-pending.txt";
+const STORE_RS: &str = "crates/kome/src/store.rs";
 const WORDS: &str = "crates/kome-lint/src/escape-words.txt";
 
 /// すべての規則。
@@ -879,7 +881,59 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(CI, |text| text.replace("runs-on: ubuntu-latest\n    timeout-minutes: 30", "runs-on: self-hosted\n    timeout-minutes: 30")),
         ],
     },
+    Rule {
+        id: "contracts",
+        about: "全ての関数 (公開・非公開) が契約 (前・拒む・後・変える・失敗・順序・不変) を持ち、契約が本体と証拠に食い違わない",
+        check: contracts,
+        keeps: &[],
+        breaks: &[
+            // 契約が無い。
+            |repo| repo.edit(KERNEL_RS, |text| text.replacen("    /// # 契約\n    /// - 前: なし\n    /// - 後: この状態の実行インスタンス", "    /// - 前: なし\n    /// - 後: この状態の実行インスタンス", 1)),
+            // 条項が足りない。
+            |repo| repo.edit(KERNEL_RS, |text| text.replacen("    /// - 後: この状態の実行インスタンス (復元した状態なら復元先) @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)\n", "", 1)),
+            // 変える場所が「変える」に無い。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 後: 要素が無い。容量は残る\n    /// - 変える: self.items\n", "    /// - 後: 要素が無い。容量は残る\n    /// - 変える: なし\n", 1)),
+            // 変えない場所を「変える」に挙げる (契約が古い)。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 後: 確保済みの容量 (長さ以上)\n", "    /// - 後: 確保済みの容量 (長さ以上)\n    /// - 変える: self.items\n", 1)),
+            // 「何も変えない」のに、書き込んでから失敗で抜ける。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("        let extra = total.saturating_sub(self.items.len());\n", "        self.items.clear();\n        let extra = total.saturating_sub(self.items.len());\n", 1)),
+            // 呼んだ関数の「変える」が、呼んだ側の「変える」に無い。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("    pub(crate) fn len(&self) -> usize {\n        self.items.len()\n    }\n\n    /// 合計", "    pub(crate) fn len(&self) -> usize {\n        self.items.len()\n    }\n\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 空\n    /// - 変える: なし\n    pub(crate) fn emptied(&mut self) {\n        self.clear();\n    }\n\n    /// 合計", 1)),
+            // 失敗で抜けるのに「拒む: なし」。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`\n    /// - 後: あと `extra` 個", "    /// - 拒む: なし\n    /// - 後: あと `extra` 個", 1)),
+            // 実在しない試験を証拠にする。
+            |repo| repo.edit(KERNEL_RS, |text| text.replacen("@test(accessors_return_what_was_stored)", "@test(accessors_are_never_tested)", 1)),
+            // 知らない証拠の種類。
+            |repo| repo.edit(KERNEL_RS, |text| text.replacen("@test(accessors_return_what_was_stored)", "@review(accessors_return_what_was_stored)", 1)),
+            // 公開の関数の「後」に証拠が無い。
+            |repo| repo.edit(KERNEL_RS, |text| text.replacen(" (復元した状態なら復元先) @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)", " (復元した状態なら復元先)", 1)),
+            // 台帳に無い不変条件を指す。
+            |repo| repo.edit(KERNEL_RS, |text| text.replacen("@inv(TIME-1)", "@inv(TIME-9)", 1)),
+            // 書き終えたファイルを、まだの一覧に残す。
+            |repo| repo.append(CONTRACTS_PENDING, "crates/kome/src/time.rs"),
+            // 知らない条項。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 後: 要素の数\n", "    /// - 後: 要素の数\n    /// - 備考: 速い\n", 1)),
+        ],
+    },
 ];
+
+/// 契約を求める範囲: カーネルと、それを動かす参照ホストと、記録・再生。試験・検査・計測の crate は外す。
+const CONTRACT_SCOPE: [&str; 3] = ["crates/kome/src/", "crates/kome-host-std/src/", "crates/kome-trace/src/"];
+
+pub(crate) fn contract_files(repo: &Repo) -> Vec<(&str, &str)> {
+    CONTRACT_SCOPE
+        .iter()
+        .flat_map(|prefix| repo.under(prefix, ".rs"))
+        .filter(|(path, _)| !path.ends_with("/tests.rs") && !path.ends_with("/conform.rs") && !path.ends_with("/proofs.rs"))
+        .collect()
+}
+
+fn contracts(repo: &Repo, report: &mut Report) {
+    let demands = contract::Demands { invariant_owners: &["Kernel"], ordered_owners: &["Kernel"] };
+    let frames = BTreeSet::new();
+    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, pending: CONTRACTS_PENDING, demands, frames: &frames };
+    contract::check_all(repo, &contract_files(repo), &setting, report);
+}
 
 fn kernel_files(repo: &Repo) -> impl Iterator<Item = (&str, &str)> {
     repo.under(KOME_SRC, ".rs").filter(|(path, _)| !path.ends_with("/tests.rs") && !path.ends_with("/conform.rs") && !path.ends_with("/proofs.rs"))

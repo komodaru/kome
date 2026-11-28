@@ -24,12 +24,20 @@ pub struct InstanceId(u64);
 
 impl InstanceId {
     /// 数値から作る。一意に選ぶのは呼び出し側の責任である。
+    ///
+    /// # 契約
+    /// - 前: 同時に動く実行インスタンスの間で `value` が一意である @caller
+    /// - 後: `get` は `value` を返す @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn new(value: u64) -> InstanceId {
         InstanceId(value)
     }
 
     /// 識別の数値。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 作ったときの数値を返す @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
@@ -50,42 +58,70 @@ pub struct Census {
 
 impl Census {
     /// プロセスの数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数えたときに生きていたプロセスの数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn processes(&self) -> u32 {
         self.processes
     }
 
     /// スレッドの数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数えたときに生きていたスレッドの数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn threads(&self) -> u32 {
         self.threads
     }
 
     /// 待機可能な資源の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数えたときに生きていた待機可能な資源の数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn objects(&self) -> u32 {
         self.objects
     }
 
     /// メモリの実体の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数えたときに生きていたメモリの実体の数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn backings(&self) -> u32 {
         self.backings
     }
 
     /// タイマの数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数えたときに生きていたタイマの数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn timers(&self) -> u32 {
         self.timers
     }
 
     /// I/O 要求の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数えたときに生きていた I/O 要求の数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn ios(&self) -> u32 {
         self.ios
     }
 
     /// 通信路の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数えたときに生きていた通信路の数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn channels(&self) -> u32 {
         self.channels
@@ -155,6 +191,12 @@ pub struct Kernel {
 
 impl Kernel {
     /// 空の状態を作る。`Effect` のキューと実行権の表は、ここで上限ぶんを確保する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `limits` の時間片が 0 なら `Refused(BadLimits)`。実行権の表か `Effect` のキューを上限ぶん確保できなければ `Exhausted(HostMemory)` @test(limits_are_refusals)
+    /// - 後: 資源も貸し出しも無く、時刻 0 で、実行インスタンスが `instance` の状態 @test(the_census_counts_every_kind_of_resource)
+    /// - 順序: なし
     pub fn new(instance: InstanceId, limits: Limits) -> Result<Kernel, Error> {
         if limits.quantum().get() == 0 {
             return Err(Error::Refused(Refusal::BadLimits));
@@ -183,24 +225,44 @@ impl Kernel {
     }
 
     /// この状態の実行インスタンス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: この状態の実行インスタンス (復元した状態なら復元先) @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)
+    /// - 順序: なし
     #[must_use]
     pub const fn instance(&self) -> InstanceId {
         self.lineage.instance()
     }
 
     /// 上限。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 作ったときの上限。操作で変わらない @test(a_permit_of_another_kernel_never_runs_and_comes_back_whole)
+    /// - 順序: なし
     #[must_use]
     pub const fn limits(&self) -> &Limits {
         &self.limits
     }
 
     /// 現在の仮想時刻。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 最後に `advance` で進めた仮想時刻 (初めは 0) @test(advance_fully)
+    /// - 順序: 値は減らない @test(every_property_holds_for_any_operation_sequence)
     #[must_use]
     pub const fn now(&self) -> Instant {
         self.now
     }
 
     /// 生きている資源の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 種類ごとの生きている資源の数 (表の数と一致する) @test(the_census_counts_every_kind_of_resource)
+    /// - 順序: なし
     #[must_use]
     pub fn census(&self) -> Census {
         Census {
@@ -215,11 +277,22 @@ impl Kernel {
     }
 
     /// 状態の写しを取る。確保に失敗したら `Exhausted(HostMemory)` を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 写しを確保できなければ `Exhausted(HostMemory)` @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)
+    /// - 後: 元の状態と等しい写し (`kernel == snapshot`) @test(a_snapshot_differs_from_a_state_that_moved_on)
+    /// - 順序: 写しを取った後の操作は写しに入らない @test(a_snapshot_differs_from_a_state_that_moved_on)
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
         Ok(Snapshot { state: self.duplicate(self.lineage.same()?)? })
     }
 
     /// 状態を写す。`lineage` が別の実行インスタンスなら、これから作る資源の発行元もそれにする。
+    ///
+    /// # 契約
+    /// - 前: `lineage` は `self.lineage` と同じか、その後継である
+    /// - 拒む: 表を写す確保に失敗したら `Exhausted(HostMemory)`
+    /// - 後: 欄が全て等しく、これから作る資源の発行元が `lineage` の実行インスタンスである写し
     fn duplicate(&self, lineage: Lineage) -> Result<Kernel, Error> {
         let instance = lineage.instance();
         let Kernel {
@@ -271,23 +344,48 @@ impl Kernel {
     }
 
     /// 取り出されていない `Effect` の `at` 番目 (0 が次に取り出すもの) を、取り出さずに見る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` 番目が無ければ `None`
+    /// - 後: 取り出していない `Effect` の `at` 番目 (0 が次に取り出すもの)。状態は変えない @test(peeking_shows_the_queue_without_taking_from_it)
+    /// - 順序: なし
     #[must_use]
     pub fn peek_effect(&self, at: usize) -> Option<Effect> {
         self.effects.peek(at)
     }
 
     /// 外へ求める処理を、出した順に一つ取り出す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 取り出していない `Effect` が無ければ `None` で、何も変えない
+    /// - 後: 出した順で最も古い `Effect` を返し、キューから除き、席を一つ空ける @test(apply_is_the_same_as_calling_the_method)
+    /// - 変える: self.effects
+    /// - 順序: `Effect` は出した順にちょうど一度ずつ返る @test(every_property_holds_for_any_operation_sequence)
+    /// - 不変: 取り出しは予約した席を減らさない @inv(FX-1)
     pub fn poll_effect(&mut self) -> Option<Effect> {
         self.effects.poll()
     }
 
     /// 取り出されていない `Effect` の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 取り出していない `Effect` の数 @test(peeking_shows_the_queue_without_taking_from_it)
+    /// - 順序: なし
     #[must_use]
     pub fn pending_effects(&self) -> usize {
         self.effects.queued()
     }
 
     /// 次の登録順の番号。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 前に返したどの値より大きい番号を返す (上限では止まる)
+    /// - 変える: self.seq
+    /// - 不変: 期限の列の同時刻の順序を一意に決める @inv(TIME-1)
     pub(crate) fn next_seq(&mut self) -> u64 {
         let seq = self.seq;
         self.seq = self.seq.saturating_add(1);
@@ -313,6 +411,10 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// 写しを取った実行インスタンス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 写しを取った実行インスタンス @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)
     #[must_use]
     pub const fn instance(&self) -> InstanceId {
         self.state.lineage.instance()
@@ -333,6 +435,11 @@ impl Snapshot {
     /// 資源の ID は、写しの時点までに発行されたものがそのまま使える。復元した状態が新しく
     /// 作る資源の ID は `instance` を発行元に持つ。写しの後に復元元が発行した ID は、
     /// 復元した状態では資源を指さない ([`Error::Stale`]。発行元は祖先なので別インスタンスとは扱わない)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `instance` が写しか祖先と同じなら `Refused(SameInstance)`、実行権を貸していれば `Refused(PermitsLent)`、応答待ちの I/O があれば `Refused(IoInFlight)`、確保に失敗すれば `Exhausted(HostMemory)` @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)
+    /// - 後: 写しと同じ資源・時刻・取り出していない `Effect` を持ち、実行インスタンスが `instance` の状態 @test(a_restored_state_behaves_like_the_original)
     pub fn restore(&self, instance: InstanceId) -> Result<Kernel, Error> {
         // 祖先の識別も使えない。祖先が発行した ID と、これから発行する ID の見分けが付かなくなる。
         if self.state.lineage.includes(instance) {

@@ -14,6 +14,10 @@ use crate::error::{Error, Invariant, Resource};
 ///
 /// 入れ物は `Clone` を実装しない。入れ物を持つ型は、この trait でだけ複製できる。
 pub(crate) trait TryClone: Sized {
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 写しの確保に失敗したら `Exhausted(HostMemory)`
+    /// - 後: `self` と等しく、確保済みの容量も同じ以上の写し
     fn try_clone(&self) -> Result<Self, Error>;
 }
 
@@ -38,11 +42,19 @@ pub(crate) struct List<T> {
 }
 
 impl<T> List<T> {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 空で、容量 0 の列
     pub(crate) const fn new() -> List<T> {
         List { items: Vec::new() }
     }
 
     /// `count` 個の `value` を並べた列。この後に要素を足さなければ、列の番地は変わらない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `count` 個を確保できなければ `Exhausted(HostMemory)`
+    /// - 後: 長さも容量も `count` で、全ての要素が `value` の列
     pub(crate) fn filled(value: T, count: usize) -> Result<List<T>, Error>
     where
         T: Clone,
@@ -53,25 +65,49 @@ impl<T> List<T> {
         Ok(list)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 要素の数
     pub(crate) fn len(&self) -> usize {
         self.items.len()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 要素が無いときちょうど真
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
     /// あと `extra` 個を確保なしで入れられるようにする。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
+    /// - 後: あと `extra` 個を確保なしで追加できる。要素は変わらない
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない
     pub(crate) fn reserve(&mut self, extra: usize) -> Result<(), Error> {
         self.items.try_reserve(extra).map_err(|_| Error::Exhausted(Resource::HostMemory))
     }
 
     /// 合計 `total` 個を確保なしで持てるようにする。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
+    /// - 後: 容量が `total` 以上。要素は変わらない
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない
     pub(crate) fn reserve_total(&mut self, total: usize) -> Result<(), Error> {
         self.reserve(total.saturating_sub(self.items.len()))
     }
 
     /// 確保済みの容量。検査が、予約した容量が残っていることを確かめるのに使う。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 確保済みの容量 (長さ以上)
     pub(crate) fn capacity(&self) -> usize {
         self.items.capacity()
     }
@@ -82,6 +118,12 @@ impl<T> List<T> {
         self.items.shrink_to_fit();
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
+    /// - 後: `value` が末尾に一つ増える
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(list_keeps_order_and_refuses_bad_insert)
     pub(crate) fn push(&mut self, value: T) -> Result<(), Error> {
         self.reserve(1)?;
         self.items.push(value);
@@ -89,6 +131,13 @@ impl<T> List<T> {
     }
 
     /// 確保済みの容量の中でだけ追加する。容量が無ければ値を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 容量が尽きていれば `Err(value)` を返し、何も足さない
+    /// - 後: `value` が末尾に一つ増える。確保しない
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(push_within_does_not_grow)
     pub(crate) fn push_within(&mut self, value: T) -> Result<(), T> {
         if self.items.len() < self.items.capacity() {
             self.items.push(value);
@@ -99,6 +148,13 @@ impl<T> List<T> {
     }
 
     /// `at` の位置へ挿入する。`at` が長さを超えるのは呼び出し側の不変条件 `owner` の違反。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が長さを超えれば `Broken(owner)`。確保に失敗したら `Exhausted(HostMemory)`
+    /// - 後: `at` 番目が `value` で、元の `at` 番目以降が一つずつ後ろへずれる
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(list_keeps_order_and_refuses_bad_insert)
     pub(crate) fn insert(&mut self, at: usize, value: T, owner: Invariant) -> Result<(), Error> {
         if at > self.items.len() {
             return Err(Error::Broken(owner));
@@ -109,16 +165,32 @@ impl<T> List<T> {
     }
 
     /// 全ての要素を取り除く。容量は残す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 要素が無い。容量は残る
+    /// - 変える: self.items
     pub(crate) fn clear(&mut self) {
         self.items.clear();
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が長さ以上なら `None` で、何も変えない
+    /// - 後: `at` 番目を返し、後ろを一つずつ前へ詰める。確保しない
+    /// - 変える: self.items
     #[must_use = "取り除けなかったこと (None) を呼び出し側が扱う"]
     pub(crate) fn remove(&mut self, at: usize) -> Option<T> {
         if at < self.items.len() { Some(self.items.remove(at)) } else { None }
     }
 
     /// 二つの位置の要素を入れ替える。どちらかが範囲の外なら何もせず `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: どちらかが長さ以上なら `None` で、何も変えない
+    /// - 後: `a` 番目と `b` 番目が入れ替わる
+    /// - 変える: self.items
     #[must_use = "入れ替えられなかったこと (None) を呼び出し側が扱う"]
     pub(crate) fn swap(&mut self, a: usize, b: usize) -> Option<()> {
         if a < self.items.len() && b < self.items.len() {
@@ -129,35 +201,69 @@ impl<T> List<T> {
         }
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 空なら `None`
+    /// - 後: 末尾を返して取り除く
+    /// - 変える: self.items
     pub(crate) fn pop(&mut self) -> Option<T> {
         self.items.pop()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が長さ以上なら `None`
+    /// - 後: `at` 番目への参照
     pub(crate) fn get(&self, at: usize) -> Option<&T> {
         self.items.get(at)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が長さ以上なら `None`
+    /// - 後: `at` 番目への書き換えられる参照。長さは変えない
+    /// - 変える: self.items
     pub(crate) fn get_mut(&mut self, at: usize) -> Option<&mut T> {
         self.items.get_mut(at)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 先頭から順に全ての要素を返す
     pub(crate) fn iter(&self) -> core::slice::Iter<'_, T> {
         self.items.iter()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 先頭から順に全ての要素を書き換えられる参照で返す。長さは変えない
+    /// - 変える: self.items
     pub(crate) fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
         self.items.iter_mut()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 全ての要素の並び
     pub(crate) fn as_slice(&self) -> &[T] {
         &self.items
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 合う要素が無ければ `None`
+    /// - 後: `found` が真になる最初の位置
     pub(crate) fn position(&self, found: impl FnMut(&T) -> bool) -> Option<usize> {
         self.items.iter().position(found)
     }
 
     /// 条件に合う最初の要素を取り除く。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 合う要素が無ければ `None` で、何も変えない
+    /// - 後: `found` が真になる最初の要素を取り除いて返す
+    /// - 変える: self.items
     #[must_use = "取り除けなかったこと (None) を呼び出し側が扱う"]
     pub(crate) fn remove_first(&mut self, found: impl FnMut(&T) -> bool) -> Option<T> {
         let at = self.position(found)?;
@@ -183,21 +289,38 @@ pub(crate) struct Queue<T> {
 }
 
 impl<T> Queue<T> {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 空で、容量 0 の列
     pub(crate) const fn new() -> Queue<T> {
         Queue { items: VecDeque::new() }
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 要素の数
     pub(crate) fn len(&self) -> usize {
         self.items.len()
     }
 
     /// 合計 `total` 個を確保なしで持てるようにする。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
+    /// - 後: 容量が `total` 以上。要素は変わらない
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない
     pub(crate) fn reserve_total(&mut self, total: usize) -> Result<(), Error> {
         let extra = total.saturating_sub(self.items.len());
         self.items.try_reserve(extra).map_err(|_| Error::Exhausted(Resource::HostMemory))
     }
 
     /// 確保済みの容量。検査が、予約した容量が残っていることを確かめるのに使う。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 確保済みの容量 (長さ以上)
     pub(crate) fn capacity(&self) -> usize {
         self.items.capacity()
     }
@@ -209,6 +332,13 @@ impl<T> Queue<T> {
     }
 
     /// 確保済みの容量の中でだけ末尾へ追加する。容量が無ければ値を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 容量が尽きていれば `Err(value)` を返し、何も足さない
+    /// - 後: `value` が末尾に一つ増える。確保しない
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(push_within_does_not_grow)
     pub(crate) fn push_back_within(&mut self, value: T) -> Result<(), T> {
         if self.items.len() < self.items.capacity() {
             self.items.push_back(value);
@@ -218,23 +348,43 @@ impl<T> Queue<T> {
         }
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 要素が無いときちょうど真
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
     /// 全て取り除く。確保しない。容量は残る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 要素が無い。容量は残る。確保しない
+    /// - 変える: self.items
     pub(crate) fn clear(&mut self) {
         self.items.clear();
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 空なら `None`
+    /// - 後: 先頭を返して取り除く
+    /// - 変える: self.items
     pub(crate) fn pop_front(&mut self) -> Option<T> {
         self.items.pop_front()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が長さ以上なら `None`
+    /// - 後: 先頭から `at` 番目への参照
     pub(crate) fn get(&self, at: usize) -> Option<&T> {
         self.items.get(at)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 先頭から順に全ての要素を返す
     pub(crate) fn iter(&self) -> alloc::collections::vec_deque::Iter<'_, T> {
         self.items.iter()
     }
@@ -243,6 +393,13 @@ impl<T> Queue<T> {
 
 impl<T: Copy> Queue<T> {
     /// 確保済みの容量の中でだけ、末尾へ並べて追加する。入り切らなければ何も足さない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 確保済みの容量に全ては入らなければ `Err(())` で、一つも足さない
+    /// - 後: `values` が順に末尾へ並ぶ。確保しない
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(a_swap_outside_the_list_and_an_extension_past_the_capacity_change_nothing)
     pub(crate) fn extend_within(&mut self, values: &[T]) -> Result<(), ()> {
         let after = self.items.len().checked_add(values.len()).ok_or(())?;
         if after > self.items.capacity() {
@@ -253,6 +410,11 @@ impl<T: Copy> Queue<T> {
     }
 
     /// 先頭から `out` に入るぶんを写して取り除く。写した数を返す。確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 先頭の `min(len, out.len())` 個を順に `out` の先頭へ写して取り除き、その数を返す。確保しない
+    /// - 変える: out, self.items
     pub(crate) fn drain_into(&mut self, out: &mut [T]) -> usize {
         let mut moved = 0usize;
         for (slot, value) in out.iter_mut().zip(self.items.iter()) {

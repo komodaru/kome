@@ -215,6 +215,10 @@ impl Invariant {
     ];
 
     /// 台帳での識別子。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 台帳 docs/invariants.toml の識別子。変種ごとに異なる @test(codes_are_unique)
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {

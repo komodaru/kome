@@ -36,18 +36,31 @@ impl Instant {
     pub const ZERO: Instant = Instant(0);
 
     /// 起点からのナノ秒で作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `nanos` は `nanos` を返す @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn from_nanos(nanos: u64) -> Instant {
         Instant(nanos)
     }
 
     /// 起点からのナノ秒。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 起点からのナノ秒をそのまま返す @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn nanos(self) -> u64 {
         self.0
     }
 
     /// `span` だけ後の時刻。表現できなければ `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `self + span` が `u64` のナノ秒で表せなければ `None`
+    /// - 後: `self` の `span` ナノ秒後の時刻 @test(add_refuses_overflow)
     #[must_use]
     pub const fn checked_add(self, span: Duration) -> Option<Instant> {
         match self.0.checked_add(span.0) {
@@ -63,12 +76,20 @@ pub struct Duration(u64);
 
 impl Duration {
     /// ナノ秒で作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `nanos` は `nanos` を返す @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn from_nanos(nanos: u64) -> Duration {
         Duration(nanos)
     }
 
     /// ナノ秒。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: ナノ秒をそのまま返す @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn nanos(self) -> u64 {
         self.0
@@ -84,6 +105,11 @@ impl Period {
     pub const MIN: Period = Period(NonZeroU64::MIN);
 
     /// 長さから作る。長さが 0 なら `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `span` が 0 なら `None`
+    /// - 後: `get` が `span` を返す周期 @test(a_period_is_never_zero)
     #[must_use]
     pub const fn new(span: Duration) -> Option<Period> {
         match NonZeroU64::new(span.0) {
@@ -93,6 +119,10 @@ impl Period {
     }
 
     /// 周期の長さ。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 0 より長い周期の長さ @test(a_period_is_never_zero)
     #[must_use]
     pub const fn get(self) -> Duration {
         Duration(self.0.get())

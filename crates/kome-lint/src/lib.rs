@@ -7,6 +7,7 @@
 //! 型や API で防げる誤りはそちらで防ぐ。ここにあるのは、型では表せない約束である:
 //! 依存を持たないこと、OS の語彙を持ち込まないこと、台帳と実装と検証が食い違わないこと。
 
+pub mod contract;
 pub mod cover;
 pub mod dup;
 mod ran;
@@ -25,6 +26,12 @@ use std::path::Path;
 pub use cover::check_cover;
 pub use ran::check_run;
 pub use rules::RULES;
+
+/// 契約を求める範囲のファイルについて、関数ごとの事実を返す (`kome-lint facts <ファイル>`)。
+#[must_use]
+pub fn contract_facts(repo: &Repo, path: &str) -> Vec<String> {
+    contract::facts(&rules::contract_files(repo), path)
+}
 
 /// リポジトリの中の、文字として読めるファイル。パスは `/` 区切りの相対パス。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
