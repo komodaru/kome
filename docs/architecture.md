@@ -70,6 +70,9 @@ kome は、複数の OS Personality に共通する状態管理だけを持つ�
   入れ替え・書き換えを見つける。記録できるのは `Recording::apply` を通した操作だけなので、
   記録を取るホストは状態を変える入口をそれ一つにする (写しからの復元で始めた状態は記録できない)。
   検査: lint `trace-complete`。
+- 二つの実行の記録を人が見比べるときは `kome-trace-diff` が、照合値を外した内容を Myers の差分 (similar)
+  で揃え、最初に分かれた行と、増えた・抜けた入力と返答を見せる。記録の形式を読み書きする `kome-trace`
+  は kome だけに依存し、差分の計算はこの表示の道具だけが持つ。
 - 状態の更新に入る情報は、操作の引数、ホストからの `Completion`、`Kernel::advance` に渡す
   仮想時刻だけである。大域状態と内部可変性を持たない。検査: lint `no-globals`。
 - 一度の `Kernel::advance` が処理する期限の数には目安 (`Limits::advance_batch`) がある。時刻を

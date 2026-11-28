@@ -1,0 +1,22 @@
+[package]
+name = "kome-trace-diff"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "二つの記録 (kome-trace) を行の単位で揃えて比べ、人が不一致を調べるための表示を作る"
+
+# 記録の形式を読み書きする kome-trace は kome だけに依存する (kome-lint の trace-complete)。行を揃える
+# 差分の計算 (similar) は、この表示の道具の側だけが持つ。
+[dependencies]
+kome-trace = { path = "../kome-trace" }
+similar = { version = "2.7", default-features = false }
+
+[dev-dependencies]
+kome = { path = "../kome" }
+proptest = "1.12"
+
+[lints]
+workspace = true

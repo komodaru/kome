@@ -84,6 +84,7 @@ const RUNQ_RS: &str = "crates/kome/src/runq.rs";
 const TRACE_RS: &str = "crates/kome-trace/src/lib.rs";
 const TRACE_WORDS_RS: &str = "crates/kome-trace/src/words.rs";
 const TRACE_TESTS_RS: &str = "crates/kome-trace/tests/cases/mod.rs";
+const TRACE_DIFF_RS: &str = "crates/kome-trace-diff/src/lib.rs";
 const CONFORM_RS: &str = "crates/kome/src/conform.rs";
 const CONFORM_MD: &str = "docs/tla-conformance.md";
 const TLA_SH: &str = "scripts/ci/tla.sh";
@@ -428,6 +429,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: TRACE_RS, needle: "        if sum != format!(\"{expected:016x}\") {", why: "行ごとに照合値を、書いたときの綴りのまま比べる (数として読むと大文字や符号の書き換えが通る)", broken: "        if sum.len() != 16 || u64::from_str_radix(sum, 16).ok() != Some(expected) {" },
             Keep { path: TRACE_RS, needle: "        \"< effects={} ready={} running={} now={} alive={}/{}/{}/{}/{}/{}/{} {result:?}\",", why: "返答の行に、状態のあらましと返答を入れる", broken: "        \"< effects={} ready={} running={} now={} alive={}/{}/{}/{}/{}/{}/{}\"," },
             Keep { path: TRACE_RS, needle: "            None => self.out.line(&format!(\"? {input:?}\")),", why: "再生できない入力も、記録には残す", broken: "            None => {}" },
+            Keep { path: TRACE_DIFF_RS, needle: "    let old = kome_trace::contents(left).ok_or(Unreadable::Left)?;\n    let new = kome_trace::contents(right).ok_or(Unreadable::Right)?;", why: "二つの記録は照合値を外した内容で揃える (照合値は一度分かれると後の全ての行で違う)", broken: "    let old: Vec<&str> = left.lines().collect();\n    let new = kome_trace::contents(right).ok_or(Unreadable::Right)?;" },
         ],
         breaks: &[
             |repo| repo.edit(TRACE_WORDS_RS, |text| text.replace("        \"DropTimer\" => {", "        \"DropTimers\" => {")),
