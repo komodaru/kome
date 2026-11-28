@@ -191,6 +191,17 @@ pub const RULES: &[Rule] = &[
         breaks: &[|repo| repo.append(KERNEL_RS, "/// 開いた型。\npub struct Open {\n    /// 値。\n    pub value: u32,\n}")],
     },
     Rule {
+        id: "no-mixable-params",
+        about: "kome の公開された関数は、同じ素の型 (整数、真偽値) の引数を二つ以上とらない (取り違えがコンパイルで止まるように)",
+        check: no_mixable_params,
+        keeps: &[],
+        breaks: &[
+            |repo| repo.append(KERNEL_RS, "/// 二つの数。\npub fn pair(first: u64, second: u64) -> u64 { first ^ second }"),
+            |repo| repo.edit("crates/kome/src/object.rs", |text| text.replace("pub const fn new(mode: SignalMode, max: u64) -> SignalSpec {", "pub const fn new(mode: SignalMode, floor: u64, max: u64) -> SignalSpec {")),
+            |repo| repo.edit("crates/kome/src/addr.rs", |text| text.replace("    const fn new(read: bool, write: bool, execute: bool) -> Prot {", "    pub const fn new(read: bool, write: bool, execute: bool) -> Prot {")),
+        ],
+    },
+    Rule {
         id: "no-catch-all",
         about: "kome の match は `_` の腕で残りをまとめない",
         check: no_catch_all,
@@ -1131,6 +1142,15 @@ fn no_pub_fields(repo: &Repo, report: &mut Report) {
         let Some(found) = scanned(report, path, text, true) else { continue };
         for (name, line) in &found.pub_fields {
             report.add(path, *line, format!("`{name}` のフィールドを公開しない。検査する関数で作り、読み出しはメソッドにする"));
+        }
+    }
+}
+
+fn no_mixable_params(repo: &Repo, report: &mut Report) {
+    for (path, text) in kernel_files(repo) {
+        let Some(found) = scanned(report, path, text, true) else { continue };
+        for (name, plain, line) in &found.mixable {
+            report.add(path, *line, format!("公開された関数 `{name}` が `{plain}` の引数を二つ以上とる。意味ごとの型にするか、一つずつ渡す形にする"));
         }
     }
 }

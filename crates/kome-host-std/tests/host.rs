@@ -84,7 +84,7 @@ fn an_idle_worker_wakes_for_the_next_deadline() {
     let (host, process, _) = support::host(1, 0, 0, clock());
     let timer = host
         .with(|state| {
-            let object = state.kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 0, 1)).unwrap();
+            let object = state.kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
             let timer = state.kernel.create_timer(process, object).unwrap();
             let at = Instant::from_nanos(state.kernel.now().nanos().saturating_add(150_000_000));
             state.kernel.arm_timer(timer, at, None).unwrap();
@@ -241,7 +241,7 @@ impl Personality<Role> for Nap {
 fn a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one() {
     let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
-    let never = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 0, 1)).unwrap();
+    let never = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
     let (napper, _) = kernel.create_thread(process, Start::Suspended).unwrap();
     let (spinner, _) = kernel.create_thread(process, Start::Suspended).unwrap();
     let host = Host::new(kernel, Nap { never, spinner, exited: Vec::new() }, 2, clock());

@@ -310,7 +310,7 @@ impl Kernel {
         self.objects.reserve()?;
         // 終了通知の資源の破棄、プロセスの終了、プロセスの回収。
         self.effects.promise(3)?;
-        let exit_signal = self.objects.insert(Object::new(SignalSpec::new(SignalMode::Keep, 0, 1), 0, 1))?;
+        let exit_signal = self.objects.insert(Object::new(SignalSpec::new(SignalMode::Keep, 1), 0, 1))?;
         let process = self.processes.insert(Process {
             life: Life::Alive,
             quota: Quota::UNLIMITED,

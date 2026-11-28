@@ -43,7 +43,7 @@ impl Runtime {
         let range = GuestRange::new(GuestAddr::new(BUFFER), PAGE).unwrap();
         k.map(process, range, MapSource::Backing { backing: buffer, offset: BackingOffset::new(0) }, Prot::READ_WRITE)
             .unwrap();
-        let done = k.create_object(process, SignalSpec::new(SignalMode::Consume, 0, 1)).unwrap();
+        let done = k.create_object(process, SignalSpec::new(SignalMode::Consume, 1)).unwrap();
         let mut runtime = Runtime { k, host, process, thread, buffer, done, effects: Vec::new(), published: 0 };
         runtime.host.alloc(buffer, PAGE).unwrap();
         runtime.host.add_file(FILE, CONTENTS);

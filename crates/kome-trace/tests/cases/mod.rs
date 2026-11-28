@@ -89,7 +89,7 @@ fn step(r: &mut Recording, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u
             };
             Input::Relinquish(permit, stop, Budget::new(if c % 2 == 0 { 0 } else { 1_000_000 }))
         }
-        13 => Input::CreateObject(process?, SignalSpec::new(if a % 2 == 0 { SignalMode::Keep } else { SignalMode::Consume }, b % 2, 1 + c % 3)),
+        13 => Input::CreateObject(process?, SignalSpec::new(if a % 2 == 0 { SignalMode::Keep } else { SignalMode::Consume }, 1 + c % 3).starting_at(b % 2)),
         14 => Input::RetainObject(process?, object?),
         15 => Input::ReleaseObject(process?, object?),
         16 => Input::Signal(object?, if c % 2 == 0 { SignalOp::Add(1) } else { SignalOp::Set(c % 3) }),
@@ -143,7 +143,7 @@ fn step(r: &mut Recording, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u
         }
         34 => Input::Unmap(process?, range),
         35 => Input::Protect(process?, range, prot),
-        36 => Input::CreateChannel(process?, if c % 2 == 0 { ChannelSpec::messages(2, 16) } else { ChannelSpec::stream(20) }),
+        36 => Input::CreateChannel(process?, if c % 2 == 0 { ChannelSpec::messages(2).each_up_to(16) } else { ChannelSpec::stream(20) }),
         37 => Input::RetainChannel(process?, channel?, end),
         38 => Input::ReleaseChannel(process?, channel?, end),
         39 => {
@@ -361,8 +361,8 @@ fn every_operation_is_recorded_and_replayed() {
 fn received_bytes_and_parcels_are_part_of_the_record() {
     let mut r = Recording::new(INSTANCE, limits()).unwrap();
     let Ok(Reply::Process(p, _)) = r.apply(Input::CreateProcess(AddrWidth::Bits64, PageSize::new(PAGE).unwrap())) else { panic!() };
-    let Ok(Reply::Channel(made)) = r.apply(Input::CreateChannel(p, ChannelSpec::messages(2, 16))) else { panic!() };
-    let Ok(Reply::Object(carried)) = r.apply(Input::CreateObject(p, SignalSpec::new(SignalMode::Keep, 0, 1))) else { panic!() };
+    let Ok(Reply::Channel(made)) = r.apply(Input::CreateChannel(p, ChannelSpec::messages(2).each_up_to(16))) else { panic!() };
+    let Ok(Reply::Object(carried)) = r.apply(Input::CreateObject(p, SignalSpec::new(SignalMode::Keep, 1))) else { panic!() };
     r.apply(Input::Send(p, made.channel(), b"kome", Some(Parcel::Object(carried)))).unwrap();
     let mut buffer = [0u8; 16];
     r.apply(Input::Receive(p, made.channel(), &mut buffer)).unwrap();

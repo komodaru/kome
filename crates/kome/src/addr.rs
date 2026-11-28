@@ -22,6 +22,17 @@
 //! ```compile_fail
 //! let _ = kome::GuestAddr::new(0) == kome::BackingOffset::new(0);
 //! ```
+//!
+//! 権限は、アクセスの種類を名指しして作る。真偽値を三つ並べて作る関数は、外へ見せない
+//! (書く順を取り違えてもコンパイルが通るから)。下の二つは、作り方だけが違う。
+//!
+//! ```
+//! let _ = kome::Prot::NONE.with(kome::Access::Read).with(kome::Access::Execute);
+//! ```
+//!
+//! ```compile_fail
+//! let _ = kome::Prot::new(true, false, true);
+//! ```
 
 /// ゲストが見る仮想アドレス。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -209,11 +220,29 @@ impl Prot {
     pub const READ_WRITE: Prot = Prot::new(true, true, false);
     /// 読み出しと実行。
     pub const READ_EXECUTE: Prot = Prot::new(true, false, true);
+    /// 読み書きと実行。
+    pub const READ_WRITE_EXECUTE: Prot = Prot::new(true, true, true);
 
-    /// 個々の権限から作る。
-    #[must_use]
-    pub const fn new(read: bool, write: bool, execute: bool) -> Prot {
+    /// 個々の権限から作る。真偽値が三つ並ぶので、外へは見せない (書く順を取り違えても
+    /// コンパイルが通る)。外からは、定数と [`Prot::with`] で作る。
+    const fn new(read: bool, write: bool, execute: bool) -> Prot {
         Prot { read, write, execute }
+    }
+
+    /// `access` も許す権限。
+    #[must_use]
+    pub const fn with(self, access: Access) -> Prot {
+        match access {
+            Access::Read => Prot { read: true, ..self },
+            Access::Write => Prot { write: true, ..self },
+            Access::Execute => Prot { execute: true, ..self },
+        }
+    }
+
+    /// `granted` なら `access` も許す権限。ほかの形の権限の値 (ゲストの OS の旗など) から移すときに使う。
+    #[must_use]
+    pub const fn with_if(self, access: Access, granted: bool) -> Prot {
+        if granted { self.with(access) } else { self }
     }
 
     /// `other` が許すアクセスを全て許すか (`other` からこの権限への変更で、権限が減らないか)。

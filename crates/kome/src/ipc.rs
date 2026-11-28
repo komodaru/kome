@@ -53,11 +53,26 @@ pub struct ChannelSpec {
     framing: Framing,
 }
 
-impl ChannelSpec {
-    /// 境界を保つメッセージの列。`count` 個まで持ち、一つは `max_len` バイトまで。
+/// メッセージの数まで決めた、作りかけの通信路の形。[`Messages::each_up_to`] で長さの上限を決める。
+#[must_use = "each_up_to で一つのメッセージの長さの上限を決める"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Messages {
+    count: u32,
+}
+
+impl Messages {
+    /// 一つのメッセージを `max_len` バイトまでにする。
     #[must_use]
-    pub const fn messages(count: u32, max_len: u32) -> ChannelSpec {
-        ChannelSpec { framing: Framing::Messages { count, max_len } }
+    pub const fn each_up_to(self, max_len: u32) -> ChannelSpec {
+        ChannelSpec { framing: Framing::Messages { count: self.count, max_len } }
+    }
+}
+
+impl ChannelSpec {
+    /// 境界を保つメッセージの列。`count` 個まで持つ。数と長さを並べて一度に渡す形にしないのは、
+    /// 同じ型の数が二つ並ぶと、取り違えてもコンパイルが通るからである。
+    pub const fn messages(count: u32) -> Messages {
+        Messages { count }
     }
 
     /// 境界の無いバイトの流れ。`bytes` バイトまで持つ。

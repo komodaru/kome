@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::str::FromStr;
 
 use kome::{
-    AddrWidth, BackingOffset, Budget, ChannelSpec, Completion, CompletionKind, Deadline, Duration, End, Error, ExitCode,
+    Access, AddrWidth, BackingOffset, Budget, ChannelSpec, Completion, CompletionKind, Deadline, Duration, End, Error, ExitCode,
     Framing, GuestAddr, GuestRange, HostError, Input, InstanceId, Instant, Interruptible, IoLinks, IoOutcome, Kernel, Limits,
     MapSource, MemFault, MemFaultKind, ObjectId, PageSize, Parcel, Period, Priority, Prot, Quota, Reply, RunPermit,
     SignalMode, SignalOp, SignalSpec, Start, Stop, WaitMode, WorkerId,
@@ -340,7 +340,7 @@ impl<'a> Words<'a> {
         if word.len() != 3 {
             return Err(format!("権限ではない: {word}"));
         }
-        Ok(Prot::new(flag(0, b'r')?, flag(1, b'w')?, flag(2, b'x')?))
+        Ok(Prot::NONE.with_if(Access::Read, flag(0, b'r')?).with_if(Access::Write, flag(1, b'w')?).with_if(Access::Execute, flag(2, b'x')?))
     }
 
     fn optional(&mut self, tables: &Tables) -> Result<Option<kome::ObjectId>, String> {
@@ -509,7 +509,8 @@ pub(crate) fn apply_input(
                 "Consume" => SignalMode::Consume,
                 other => return Err(unknown("数の減らし方", other)),
             };
-            let spec = SignalSpec::new(mode, w.number()?, w.number()?);
+            let initial = w.number()?;
+            let spec = SignalSpec::new(mode, w.number()?).starting_at(initial);
             w.end()?;
             kernel.apply(Input::CreateObject(process, spec))
         }
@@ -677,7 +678,10 @@ pub(crate) fn apply_input(
         "CreateChannel" => {
             let process = w.named('p', &tables.processes)?;
             let spec = match w.word()? {
-                "Messages" => ChannelSpec::messages(w.number()?, w.number()?),
+                "Messages" => {
+                    let count = w.number()?;
+                    ChannelSpec::messages(count).each_up_to(w.number()?)
+                }
                 "Stream" => ChannelSpec::stream(w.number()?),
                 other => return Err(unknown("通信路の形", other)),
             };

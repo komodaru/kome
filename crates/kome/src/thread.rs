@@ -129,7 +129,7 @@ impl Kernel {
         self.ready.reserve_total(total)?;
         // 終了通知の資源の破棄と、スレッドの終了。
         self.effects.promise(2)?;
-        let exit_signal = self.objects.insert(Object::new(SignalSpec::new(SignalMode::Keep, 0, 1), 0, 1))?;
+        let exit_signal = self.objects.insert(Object::new(SignalSpec::new(SignalMode::Keep, 1), 0, 1))?;
         let suspend = match start {
             Start::Ready => 0,
             Start::Suspended => 1,

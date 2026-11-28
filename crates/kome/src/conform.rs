@@ -306,7 +306,7 @@ impl Driven for WaitRace {
         for thread in made {
             assert_eq!(trap(&mut k), thread);
         }
-        let objects = [(); 2].map(|()| k.create_object(p, SignalSpec::new(SignalMode::Consume, 0, 2)).unwrap());
+        let objects = [(); 2].map(|()| k.create_object(p, SignalSpec::new(SignalMode::Consume, 2)).unwrap());
         // 期限は待機を始めるときに決まる。どの待機の期限も、どの順でも来られるように、この列の中で
         // k 番目に期限が来るスレッドの期限を時刻 k にしておく。時刻は期限が来るときにだけ進める。
         let mut deadline = [None; 3];
@@ -469,7 +469,7 @@ impl Driven for IoLifecycle {
         let mut k = kernel(1);
         let p = process(&mut k);
         let [waiter]: [ThreadId; 1] = threads(&mut k, p);
-        let notify = k.create_object(p, SignalSpec::new(SignalMode::Keep, 0, 1)).unwrap();
+        let notify = k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
         let io = k.prepare_io(p, IoLinks::NONE.with_notify(notify)).unwrap();
         assert_eq!(trap(&mut k), waiter);
         let started = k.wait(waiter, &[notify], WaitMode::Any, Deadline::Never, Interruptible::No);
@@ -630,7 +630,7 @@ impl Driven for ProcessExit {
         let p = process(&mut k);
         let made: [ThreadId; 3] = threads(&mut k, p);
         // スレッドごとの、待つ相手。プロセスが持つ参照でもある。
-        let gates = [(); 3].map(|()| k.create_object(p, SignalSpec::new(SignalMode::Consume, 0, 1)).unwrap());
+        let gates = [(); 3].map(|()| k.create_object(p, SignalSpec::new(SignalMode::Consume, 1)).unwrap());
         drain(&mut k);
         let mut permits: [Option<RunPermit>; 3] = [None, None, None];
         let mut io: Option<IoId> = None;

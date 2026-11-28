@@ -323,7 +323,7 @@ mod tests {
             }
             let range = GuestRange::new(GuestAddr::new(PAGE), 2 * PAGE).unwrap();
             let source = MapSource::Backing { backing: self.backing, offset: BackingOffset::new(0) };
-            map_observed(&mut self.kernel, &mut self.fast, process, range, source, Prot::new(true, true, true)).unwrap();
+            map_observed(&mut self.kernel, &mut self.fast, process, range, source, Prot::READ_WRITE_EXECUTE).unwrap();
             let mut model = Pages::default();
             model.map(1, 2, Some((self.backing, 0)), Perm::from_bits(7), PAGE);
             self.spaces.insert(process, model);

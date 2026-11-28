@@ -320,7 +320,7 @@ fn an_id_from_another_issuer_never_resolves() {
 fn an_admitted_send_fits_the_channel() {
     let framed: bool = kani::any();
     let (count, max_len, bytes): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
-    let spec = if framed { ChannelSpec::messages(count, max_len) } else { ChannelSpec::stream(bytes) };
+    let spec = if framed { ChannelSpec::messages(count).each_up_to(max_len) } else { ChannelSpec::stream(bytes) };
     // 数や容量が 0 の形は作れない。
     assert!(spec.sizes().is_some() == if framed { count != 0 } else { bytes != 0 });
     let (len, queued, frames, parcel): (u32, u64, u64, bool) = (kani::any(), kani::any(), kani::any(), kani::any());

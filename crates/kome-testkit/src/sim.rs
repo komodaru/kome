@@ -235,6 +235,11 @@ fn done(result: Result<(), Error>) -> Outcome {
     }
 }
 
+/// モデルの権限を、カーネルへ渡す値にする。
+fn prot_of(perm: Perm) -> Prot {
+    Prot::NONE.with_if(Access::Read, perm.read).with_if(Access::Write, perm.write).with_if(Access::Execute, perm.execute)
+}
+
 fn pages(first: u64, count: u64) -> Option<GuestRange> {
     GuestRange::new(GuestAddr::new(first.checked_mul(PAGE)?), count.checked_mul(PAGE)?)
 }
@@ -930,7 +935,7 @@ impl Sim {
                     2 => (SignalMode::Consume, 0, 1),
                     _ => (SignalMode::Consume, r.below(3), 3),
                 };
-                match self.k.create_object(process, SignalSpec::new(mode, initial, max)) {
+                match self.k.create_object(process, SignalSpec::new(mode, max).starting_at(initial)) {
                     Ok(object) => {
                         fresh(&self.gone_objects, object)?;
                         self.objects.push(object);
@@ -1280,7 +1285,7 @@ impl Sim {
                 let Some((process, first, count)) = self.process_and_pages(r) else { return Ok(Outcome::Skipped) };
                 let source = if r.below(3) == 0 { None } else { r.prefer(&self.backings, self.backed()).map(|b| (b, r.below(3).saturating_mul(PAGE))) };
                 let perm = Perm::from_bits(r.byte() & 7);
-                let prot = Prot::new(perm.read, perm.write, perm.execute);
+                let prot = prot_of(perm);
                 let map_source = match source {
                     None => MapSource::Reserved,
                     Some((backing, offset)) => MapSource::Backing { backing, offset: BackingOffset::new(offset) },
@@ -1327,7 +1332,7 @@ impl Sim {
             48..=50 => {
                 let Some((process, first, count)) = self.process_and_pages(r) else { return Ok(Outcome::Skipped) };
                 let perm = Perm::from_bits(r.byte() & 7);
-                let prot = Prot::new(perm.read, perm.write, perm.execute);
+                let prot = prot_of(perm);
                 let range = pages(first, count).ok_or("範囲")?;
                 let coverable = self.spaces.get(&process).is_some_and(|space| space.all_backed(first, count));
                 let before = self.k.map_generation(process);
@@ -1402,7 +1407,7 @@ impl Sim {
                 } else {
                     let (count, max_len) = (r.below(4), r.below(5));
                     let shape = Shape::Messages(size(count)?, size(max_len)?);
-                    (ChannelSpec::messages(narrow(count)?, narrow(max_len)?), (count != 0).then_some(shape))
+                    (ChannelSpec::messages(narrow(count)?).each_up_to(narrow(max_len)?), (count != 0).then_some(shape))
                 };
                 match (self.k.create_channel(process, spec), shape) {
                     (Ok(created), Some(shape)) => {

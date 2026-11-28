@@ -24,6 +24,16 @@ pub enum SignalMode {
 }
 
 /// 待機可能な資源の定義。
+///
+/// 上限と最初の数は、一つずつ渡す。下の二つは、渡し方だけが違う。
+///
+/// ```
+/// let _ = kome::SignalSpec::new(kome::SignalMode::Consume, 4).starting_at(1);
+/// ```
+///
+/// ```compile_fail
+/// let _ = kome::SignalSpec::new(kome::SignalMode::Consume, 1, 4);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignalSpec {
     mode: SignalMode,
@@ -32,10 +42,17 @@ pub struct SignalSpec {
 }
 
 impl SignalSpec {
-    /// `initial` から始まり `max` を超えない数を持つ資源。
+    /// 0 から始まり `max` を超えない数を持つ資源。
     #[must_use]
-    pub const fn new(mode: SignalMode, initial: u64, max: u64) -> SignalSpec {
-        SignalSpec { mode, initial, max }
+    pub const fn new(mode: SignalMode, max: u64) -> SignalSpec {
+        SignalSpec { mode, initial: 0, max }
+    }
+
+    /// 作った直後の数を `initial` にしたもの。上限と並べて一度に渡す形にしないのは、同じ型の数が
+    /// 二つ並ぶと、取り違えてもコンパイルが通るからである。
+    #[must_use]
+    pub const fn starting_at(self, initial: u64) -> SignalSpec {
+        SignalSpec { initial, ..self }
     }
 
     /// 待機が成立したときに数を減らすか。

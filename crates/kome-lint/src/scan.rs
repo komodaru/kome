@@ -31,6 +31,8 @@ pub struct Scan {
     pub fns: Vec<(String, Vec<String>)>,
     /// 文字列リテラルの腕を持つ `match` の対応: (パターンの最後の識別子, 文字列)。
     pub string_arms: Vec<(String, String)>,
+    /// 同じ素の型 (整数、真偽値) の引数を二つ以上とる、公開された関数: (関数の名前, 型, 行)。
+    pub mixable: Vec<(String, String, usize)>,
 }
 
 /// `text` を読む。`skip_tests` なら `#[cfg(test)]` と `#[cfg(kani)]` の項目の中は見ない。
@@ -186,6 +188,7 @@ impl<'ast> Visit<'ast> for Scan {
             return;
         }
         self.note_fn(&node.sig.ident, &node.attrs);
+        self.note_params(&node.vis, &node.sig);
         visit::visit_item_fn(self, node);
     }
 
@@ -194,6 +197,7 @@ impl<'ast> Visit<'ast> for Scan {
             return;
         }
         self.note_fn(&node.sig.ident, &node.attrs);
+        self.note_params(&node.vis, &node.sig);
         visit::visit_impl_item_fn(self, node);
     }
 
@@ -331,4 +335,29 @@ impl Scan {
             .collect();
         self.fns.push((name.to_string(), paths));
     }
+
+    /// 公開された関数が、同じ素の型の引数を二つ以上とるなら記録する。
+    fn note_params(&mut self, vis: &syn::Visibility, sig: &syn::Signature) {
+        if !matches!(vis, syn::Visibility::Public(_)) {
+            return;
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for input in &sig.inputs {
+            let syn::FnArg::Typed(typed) = input else { continue };
+            let syn::Type::Path(path) = &*typed.ty else { continue };
+            let Some(name) = path.path.get_ident().map(ToString::to_string) else { continue };
+            if !PLAIN.contains(&name.as_str()) {
+                continue;
+            }
+            if seen.contains(&name) {
+                self.mixable.push((sig.ident.to_string(), name, line_of(sig.ident.span())));
+                return;
+            }
+            seen.push(name);
+        }
+    }
 }
+
+/// 意味を持たない素の型。同じものが二つ並ぶと、取り違えてもコンパイルが通る。
+const PLAIN: [&str; 14] =
+    ["bool", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "char"];

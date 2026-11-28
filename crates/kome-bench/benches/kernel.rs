@@ -71,7 +71,7 @@ fn scheduling(bench: &Bench) {
 fn waiting(bench: &Bench) {
     let (mut k, p) = kernel();
     let (thread, _) = must(k.create_thread(p, Start::Ready));
-    let object = must(k.create_object(p, SignalSpec::new(SignalMode::Consume, 0, 1)));
+    let object = must(k.create_object(p, SignalSpec::new(SignalMode::Consume, 1)));
     let permit = some(must(k.grant(W0)));
     must(k.relinquish(permit, Stop::Trap, Budget::new(0)).map_err(|refused| refused.error()));
     bench.measure("待機を始めて通知で起こす", || {
@@ -84,7 +84,7 @@ fn waiting(bench: &Bench) {
 
 fn channels(bench: &Bench) {
     let (mut k, p) = kernel();
-    let made = must(k.create_channel(p, kome::ChannelSpec::messages(16, 256)));
+    let made = must(k.create_channel(p, kome::ChannelSpec::messages(16).each_up_to(256)));
     let (message, mut buffer) = ([7u8; 64], [0u8; 256]);
     bench.measure("64 バイトのメッセージを送って受け取る", || {
         must(k.send(p, made.channel(), &message, None));
@@ -141,7 +141,7 @@ fn memory(bench: &Bench) {
 
 fn timers(bench: &Bench) {
     let (mut k, p) = kernel();
-    let object = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 0, u64::MAX)));
+    let object = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, u64::MAX)));
     let timer = must(k.create_timer(p, object));
     let mut now = 0u64;
     bench.measure("タイマを仕掛けて期限まで進める", || {

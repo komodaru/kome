@@ -320,8 +320,8 @@ fn storm() -> Told {
     let mut rng = thread_rng();
     let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(WORKERS)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
-    let gate = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 0, 1)).unwrap();
-    let never = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 0, 1)).unwrap();
+    let gate = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
+    let never = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
     let mut threads = Vec::new();
     let mut scripts = Vec::new();
     let mut calls = BTreeMap::new();

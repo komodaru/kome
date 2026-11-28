@@ -94,12 +94,12 @@ fn trap(kernel: &mut Kernel, worker: WorkerId) -> ThreadId {
 }
 
 fn event(kernel: &mut Kernel, process: ProcessId) -> ObjectId {
-    let made = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 0, 1));
+    let made = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1));
     ok!(kernel, made)
 }
 
 fn semaphore(kernel: &mut Kernel, process: ProcessId, initial: u64, max: u64) -> ObjectId {
-    let made = kernel.create_object(process, SignalSpec::new(SignalMode::Consume, initial, max));
+    let made = kernel.create_object(process, SignalSpec::new(SignalMode::Consume, max).starting_at(initial));
     ok!(kernel, made)
 }
 
@@ -318,7 +318,7 @@ fn a_restored_state_behaves_like_the_original() {
     let mut k = kernel();
     let (p, _) = process(&mut k);
     let (_t, _) = thread(&mut k, p);
-    let object = ok!(k, k.create_object(p, SignalSpec::new(SignalMode::Keep, 0, 1)));
+    let object = ok!(k, k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
     let snapshot = k.snapshot().unwrap();
     let mut restored = snapshot.restore(InstanceId::new(9)).unwrap();
     for kernel in [&mut k, &mut restored] {
@@ -558,7 +558,7 @@ fn terminating_a_blocked_thread_removes_its_wait() {
 fn spec_must_be_consistent() {
     let mut k = kernel();
     let (p, _) = process(&mut k);
-    for spec in [SignalSpec::new(SignalMode::Keep, 0, 0), SignalSpec::new(SignalMode::Consume, 3, 2)] {
+    for spec in [SignalSpec::new(SignalMode::Keep, 0), SignalSpec::new(SignalMode::Consume, 2).starting_at(3)] {
         assert_eq!(k.create_object(p, spec), Err(Error::Refused(Refusal::BadSignalSpec)));
     }
 }
@@ -813,7 +813,7 @@ fn a_full_effect_queue_refuses_before_accepting() {
     let io = ok!(k, k.prepare_io(p, IoLinks::NONE));
     let before = k.snapshot().unwrap();
     assert_eq!(k.prepare_io(p, IoLinks::NONE), Err(Error::Exhausted(Resource::Effects)));
-    assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Keep, 0, 1)), Err(Error::Exhausted(Resource::Effects)));
+    assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)), Err(Error::Exhausted(Resource::Effects)));
     assert_eq!(k.grant(W0), Err(Error::Exhausted(Resource::Effects)), "中断の席が無いのに実行権を貸した");
     assert_eq!(k, before);
     // 受理済みの操作の Effect は、満杯でも出せる。
@@ -1070,7 +1070,7 @@ fn limits_are_refusals() {
     assert_eq!(k.create_thread(p, Start::Ready), Err(Error::Exhausted(Resource::Threads)));
     let e = event(&mut k, p);
     let before = k.snapshot().unwrap();
-    assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Keep, 0, 1)), Err(Error::Exhausted(Resource::Holdings)));
+    assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)), Err(Error::Exhausted(Resource::Holdings)));
     let _timer = ok!(k, k.create_timer(p, e));
     assert_eq!(k.create_timer(p, e), Err(Error::Exhausted(Resource::Timers)));
     let _io = ok!(k, k.prepare_io(p, IoLinks::NONE));
@@ -1283,7 +1283,7 @@ fn audit_detects_a_thread_outside_its_process() {
 fn audit_detects_an_io_pointing_at_nothing() {
     let mut w = world();
     // 破棄済みの資源を通知先にする (生きている通知先の固定数は合わせておく)。
-    let gone = ok!(w.k, w.k.create_object(w.p, SignalSpec::new(SignalMode::Keep, 0, 1)));
+    let gone = ok!(w.k, w.k.create_object(w.p, SignalSpec::new(SignalMode::Keep, 1)));
     ok!(w.k, w.k.release_object(w.p, gone));
     w.k.ios.get_mut(w.io).unwrap().notify = Some(gone);
     w.k.objects.get_mut(w.event).unwrap().pins -= 1;
@@ -1854,7 +1854,7 @@ fn audit_names_every_violation_it_can_report() {
             (
                 "I/O が、存在しないプロセスまたは資源を指している",
                 bent(|w| {
-                    let gone = ok!(w.k, w.k.create_object(w.p, SignalSpec::new(SignalMode::Keep, 0, 1)));
+                    let gone = ok!(w.k, w.k.create_object(w.p, SignalSpec::new(SignalMode::Keep, 1)));
                     ok!(w.k, w.k.release_object(w.p, gone));
                     w.k.ios.get_mut(w.io).unwrap().notify = Some(gone);
                     w.k.objects.get_mut(w.event).unwrap().pins -= 1;
@@ -2056,7 +2056,7 @@ fn audit_names_every_violation_it_can_report() {
 
 /// 一つのプロセスが両端を持つ、メッセージ 2 個 (各 8 バイトまで) の通信路。
 fn pipe(k: &mut Kernel, p: ProcessId) -> ChannelCreated {
-    ok!(k, k.create_channel(p, ChannelSpec::messages(2, 8)))
+    ok!(k, k.create_channel(p, ChannelSpec::messages(2).each_up_to(8)))
 }
 
 /// 資源を運ぶメッセージが一つ入った通信路を持つ状態を作り、`change` で壊す。
@@ -2297,17 +2297,17 @@ fn process_exit_closes_its_ends() {
 fn channels_are_bounded_by_the_limits() {
     let mut k = kernel_with(Limits::DEFAULT.with_channels(2).with_channel_bytes(24));
     let (p, _) = process(&mut k);
-    for bad in [ChannelSpec::messages(0, 8), ChannelSpec::stream(0)] {
+    for bad in [ChannelSpec::messages(0).each_up_to(8), ChannelSpec::stream(0)] {
         assert_eq!(k.create_channel(p, bad), Err(Error::Refused(Refusal::BadChannelSpec)));
     }
     let before = k.snapshot().unwrap();
     assert_eq!(k.create_channel(p, ChannelSpec::stream(25)), Err(Error::Exhausted(Resource::ChannelBytes)));
-    assert_eq!(k.create_channel(p, ChannelSpec::messages(5, 5)), Err(Error::Exhausted(Resource::ChannelBytes)));
+    assert_eq!(k.create_channel(p, ChannelSpec::messages(5).each_up_to(5)), Err(Error::Exhausted(Resource::ChannelBytes)));
     assert_eq!(k, before);
-    let first = ok!(k, k.create_channel(p, ChannelSpec::messages(2, 8))).channel();
+    let first = ok!(k, k.create_channel(p, ChannelSpec::messages(2).each_up_to(8))).channel();
     ok!(k, k.create_channel(p, ChannelSpec::stream(8)));
     assert_eq!(k.create_channel(p, ChannelSpec::stream(1)), Err(Error::Exhausted(Resource::ChannelBytes)));
-    assert_eq!(k.create_channel(p, ChannelSpec::messages(1, 0)), Err(Error::Exhausted(Resource::Channels)));
+    assert_eq!(k.create_channel(p, ChannelSpec::messages(1).each_up_to(0)), Err(Error::Exhausted(Resource::Channels)));
     // 回収すると、数もバイト数も戻る。
     ok!(k, k.release_channel(p, first, End::Send));
     ok!(k, k.release_channel(p, first, End::Receive));
@@ -2416,9 +2416,9 @@ fn a_deadline_record_that_disagrees_is_an_internal_fault() {
 fn an_initial_count_may_equal_the_maximum() {
     let mut k = kernel();
     let (p, _) = process(&mut k);
-    let full = ok!(k, k.create_object(p, SignalSpec::new(SignalMode::Consume, 2, 2)));
+    let full = ok!(k, k.create_object(p, SignalSpec::new(SignalMode::Consume, 2).starting_at(2)));
     assert_eq!(k.signal_count(full), Ok(2));
-    assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Consume, 3, 2)), Err(Error::Refused(Refusal::BadSignalSpec)));
+    assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Consume, 2).starting_at(3)), Err(Error::Refused(Refusal::BadSignalSpec)));
 }
 
 #[test]
@@ -2889,7 +2889,7 @@ fn only_a_change_that_takes_a_permission_away_stops_running_threads() {
     assert!(widened > mapped);
     assert!(drain(&mut k).is_empty());
     // 書き込みを足し、読み出しを外す: 減る権限があるので中断を要求する。
-    ok!(k, k.protect(p, range(0x1000, PAGE), Prot::new(false, true, true)));
+    ok!(k, k.protect(p, range(0x1000, PAGE), Prot::NONE.with(Access::Write).with(Access::Execute)));
     assert_eq!(drain(&mut k), vec![Effect::Interrupt { worker: W0, thread: t, run: lent.run() }]);
     assert_eq!(ok!(k, k.relinquish(lent, Stop::Yielded, Budget::new(1))), ThreadFate::Ready);
 }
@@ -2914,7 +2914,7 @@ fn every_protection_allows_exactly_its_own_accesses() {
     let (p, _) = process(&mut k);
     let b = ok!(k, k.create_backing(p, PAGE));
     for ((r, w, x), expected) in TABLE {
-        let prot = Prot::new(r, w, x);
+        let prot = Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x);
         ok!(k, k.map(p, range(0x1000, PAGE), backed(b, 0), prot));
         for (access, allowed) in [Access::Read, Access::Write, Access::Execute].into_iter().zip(expected) {
             assert_eq!(prot.allows(access), allowed, "{prot:?} {access:?}");
@@ -2935,7 +2935,7 @@ fn the_input_sequence_alone_decides_the_replies() {
     let run = |polls: bool| {
         let mut k = kernel_with(Limits::DEFAULT.with_effects(4));
         let page = PageSize::new(PAGE).unwrap();
-        let spec = SignalSpec::new(SignalMode::Keep, 0, 1);
+        let spec = SignalSpec::new(SignalMode::Keep, 1);
         let Ok(Reply::Process(p, _)) = k.apply(Input::CreateProcess(AddrWidth::Bits32, page)) else { panic!() };
         let Ok(Reply::Object(object)) = k.apply(Input::CreateObject(p, spec)) else { panic!() };
         let mut replies = vec![k.apply(Input::ReleaseObject(p, object))];
@@ -3022,7 +3022,7 @@ fn pair_member(instance: u64) -> Issued {
     ok!(k, k.map(p, range(0x1000, PAGE), backed(b, 0), Prot::READ));
     let timer = ok!(k, k.create_timer(p, o));
     let io = ok!(k, k.prepare_io(p, IoLinks::NONE));
-    let c = ok!(k, k.create_channel(p, ChannelSpec::messages(2, 8))).channel();
+    let c = ok!(k, k.create_channel(p, ChannelSpec::messages(2).each_up_to(8))).channel();
     Issued { k, p, t, o, b, timer, io, c }
 }
 
@@ -3055,7 +3055,7 @@ fn a_foreign_id_is_refused_in_every_position() {
     let mut buffers = [[0u8; 8]; 2];
     let [first_buffer, second_buffer] = &mut buffers;
     let pipe = ChannelSpec::stream(8);
-    let spec = SignalSpec::new(SignalMode::Keep, 0, 1);
+    let spec = SignalSpec::new(SignalMode::Keep, 1);
     let code = ExitCode::new(1);
     let page = range(0x8000, PAGE);
     let done = Completion::new(InstanceId::new(1), CompletionKind::Io { io: fio, outcome: IoOutcome::Done { transferred: 0 } });
@@ -3698,7 +3698,7 @@ fn a_write_through_another_view_drops_the_code_of_every_executable_view() {
     ok!(k, k.retain_backing(q, b));
     let mut bytes = Bytes::default();
     bytes.0.insert(b, vec![0; 2 * SIZE]);
-    let exec = Prot::new(true, false, true);
+    let exec = Prot::READ_EXECUTE;
     // 同じ実体を、p では書ける範囲 (0x1000) と実行できる範囲 (0x8000)、q では 2 ページ目だけを実行できる範囲に見せる。
     ok!(k, k.map(p, range(0x1000, 2 * PAGE), backed(b, 0), Prot::READ_WRITE));
     ok!(k, k.map(p, range(0x8000, 2 * PAGE), backed(b, 0), exec));
@@ -3737,7 +3737,7 @@ fn a_write_that_fails_partway_still_drops_the_code_it_may_have_changed() {
     let mut flaky = Flaky { bytes: Bytes::default(), left: 3 };
     flaky.bytes.0.insert(b, vec![0; 2 * SIZE]);
     flaky.bytes.0.insert(c, vec![0; SIZE]);
-    let rwx = Prot::new(true, true, true);
+    let rwx = Prot::READ_WRITE_EXECUTE;
     ok!(k, k.map(p, range(0x1000, PAGE), backed(b, 0), rwx));
     ok!(k, k.map(p, range(0x2000, PAGE), backed(c, 0), rwx));
     let mut code = Seen::default();
@@ -3861,7 +3861,7 @@ fn a_quota_bounds_one_process_and_leaves_the_others_alone() {
     let b = ok!(k, k.create_backing(p, 4 * PAGE));
     let _c = ok!(k, k.create_backing(p, PAGE));
     assert_eq!(k.create_backing(p, PAGE), Err(Error::Exhausted(Resource::Holdings)));
-    let spec = SignalSpec::new(SignalMode::Keep, 0, 1);
+    let spec = SignalSpec::new(SignalMode::Keep, 1);
     let _o = ok!(k, k.create_object(p, spec));
     let _o = ok!(k, k.create_object(p, spec));
     assert_eq!(k.create_object(p, spec), Err(Error::Exhausted(Resource::Holdings)));
@@ -4011,7 +4011,7 @@ fn every_accepted_space_change_is_told_once_and_drops_the_code_it_must() {
     let b = ok!(k, k.create_backing(p, 2 * PAGE));
     let mut seen = Seen::default();
     let mut code = CodeWatch::new(Seen::default());
-    let exec = Prot::new(true, false, true);
+    let exec = Prot::READ_EXECUTE;
     let both = range(0x1000, 2 * PAGE);
     let first = ok!(k, map_observed(&mut k, &mut (&mut seen, &mut code), p, both, backed(b, 0), exec));
     // 予約だけのマッピングは、求めた権限に関係なく権限なしと知らされる。
@@ -4041,7 +4041,7 @@ fn every_accepted_space_change_is_told_once_and_drops_the_code_it_must() {
     // 実行できる範囲に重なる書き込みは、書いた範囲のコードを捨てさせる。実行できない範囲への書き込みは捨てない。
     let mut bytes = Bytes::default();
     bytes.0.insert(b, vec![0; 2 * SIZE]);
-    let rwx = Prot::new(true, true, true);
+    let rwx = Prot::READ_WRITE_EXECUTE;
     ok!(k, k.map(p, range(0x3000, PAGE), backed(b, 0), rwx));
     code.cache().dropped.clear();
     assert_eq!(guest_write_watched(&k, &mut bytes, code.cache(), p, GuestAddr::new(0x2010), b"data"), Ok(()));

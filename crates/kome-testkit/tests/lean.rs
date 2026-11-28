@@ -112,7 +112,7 @@ impl World {
         match *op {
             Op::Map { p, first, count, spot, prot: (r, w, x) } => {
                 let source = MapSource::Backing { backing: self.backing, offset: BackingOffset::new(spot * PAGE) };
-                match map_observed(&mut self.kernel, &mut Tables(&mut self.tlbs), self.processes[p], pages(first, count), source, Prot::new(r, w, x)) {
+                match map_observed(&mut self.kernel, &mut Tables(&mut self.tlbs), self.processes[p], pages(first, count), source, Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x)) {
                     Ok(_) => "mapped".to_owned(),
                     Err(Error::Refused(Refusal::Overlap)) => "overlap".to_owned(),
                     Err(other) => panic!("map が {other:?}"),
@@ -123,7 +123,7 @@ impl World {
                 "done".to_owned()
             }
             Op::Protect { p, first, count, prot: (r, w, x) } => {
-                match protect_observed(&mut self.kernel, &mut Tables(&mut self.tlbs), self.processes[p], pages(first, count), Prot::new(r, w, x)) {
+                match protect_observed(&mut self.kernel, &mut Tables(&mut self.tlbs), self.processes[p], pages(first, count), Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x)) {
                     Ok(_) => "protected".to_owned(),
                     Err(Error::Refused(Refusal::NotMapped | Refusal::NotBacked)) => "uncovered".to_owned(),
                     Err(other) => panic!("protect が {other:?}"),
