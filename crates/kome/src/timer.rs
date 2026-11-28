@@ -31,18 +31,30 @@ pub struct Advanced {
 
 impl Advanced {
     /// この呼び出しで処理した期限の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: この呼び出しで処理した期限の数 @test(deadlines_of_one_instant_are_never_split)
     #[must_use]
     pub const fn fired(&self) -> u32 {
         self.fired
     }
 
     /// 進んだ先の仮想時刻。[`Advanced::more`] が偽なら、渡した時刻と同じ。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 進んだ先の仮想時刻。`more` が偽なら渡した時刻 @test(catching_up_a_timer_set_in_the_past_is_split_too)
     #[must_use]
     pub const fn reached(&self) -> Instant {
         self.reached
     }
 
     /// 渡した時刻までに処理する期限が、まだ残っているか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 渡した時刻までの期限がまだ残っているときちょうど真 @test(splitting_an_advance_changes_no_outcome)
     #[must_use]
     pub const fn more(&self) -> bool {
         self.more
@@ -67,6 +79,15 @@ pub(crate) struct Timer {
 
 impl Kernel {
     /// `object` へ通知するタイマを、止まった状態で作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`object` が生きていないか kome が数を決める資源なら拒み、固定の数が溢れれば `Exhausted(Pins)`。表が尽きれば `Exhausted(..)` @test(limits_are_refusals)
+    /// - 後: `object` を固定した、止まったタイマを返す @test(periodic_timer_refires_and_stops_when_disarmed)
+    /// - 変える: self.timers, self.objects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: なし
+    /// - 不変: タイマの通知先は破棄されない @inv(OBJ-1)
     pub fn create_timer(&mut self, process: ProcessId, object: ObjectId) -> Result<TimerId, Error> {
         self.alive(process)?;
         self.can_notify(object, 1)?;
@@ -79,6 +100,15 @@ impl Kernel {
     /// タイマを `at` に設定する。`period` があれば、以後その間隔で繰り返す。
     /// 周期は 0 にできず ([`Period`])、[`crate::Limits::min_period`] より短ければ拒否する。
     /// 設定済みなら置き換える。`at` が現在以前なら、次の [`Kernel::advance`] で通知する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `timer` が生きていなければ `Stale`/`Foreign`、周期が `min_period` より短ければ `Refused(PeriodTooShort)`。期限の列の席が取れなければ `Exhausted(..)` @test(periodic_timer_refires_and_stops_when_disarmed)
+    /// - 後: 前の設定を外し、`at` と新しい登録順で期限の列へ入る。`at` が現在以前なら次の `advance` で通知する @test(a_timer_set_in_the_past_fires_at_the_current_time) @test(periodic_timer_refires_and_stops_when_disarmed)
+    /// - 変える: self.timers, self.due, self.seq
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 同じ時刻の期限は設定した順に来る @test(same_instant_deadlines_fire_in_registration_order)
+    /// - 不変: 期限の列は (時刻, 登録順) の順で、タイマと一対一 @inv(TIME-1)
     pub fn arm_timer(&mut self, timer: TimerId, at: Instant, period: Option<Period>) -> Result<(), Error> {
         let entry = self.timers.find(timer, &self.lineage)?;
         if period.is_some_and(|period| period < self.limits.min_period()) {
@@ -96,6 +126,15 @@ impl Kernel {
     }
 
     /// タイマを止める。設定されていたかを返す。既に増やした数は戻さない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `timer` が生きていなければ `Stale`/`Foreign`
+    /// - 後: 設定されていたかを返し、期限の列から外れる。増やした数は戻さない @test(periodic_timer_refires_and_stops_when_disarmed)
+    /// - 変える: self.timers, self.due
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 止めた後は通知しない @test(periodic_timer_refires_and_stops_when_disarmed)
+    /// - 不変: 期限の列はタイマと一対一 @inv(TIME-1)
     pub fn disarm_timer(&mut self, timer: TimerId) -> Result<bool, Error> {
         let entry = self.timers.find_mut(timer, &self.lineage)?;
         let Some(armed) = entry.armed.take() else { return Ok(false) };
@@ -104,6 +143,15 @@ impl Kernel {
     }
 
     /// タイマを破棄する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `timer` が生きていなければ `Stale`/`Foreign` @test(periodic_timer_refires_and_stops_when_disarmed)
+    /// - 後: タイマが消え、期限の列から外れ、通知先の固定が外れる。固定も保持も無くなった資源は破棄される @test(periodic_timer_refires_and_stops_when_disarmed)
+    /// - 変える: self.timers, self.due, self.objects, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: なし
+    /// - 不変: 期限の列はタイマと一対一で、固定は実際の固定者の数と一致する @inv(TIME-1) @inv(OBJ-1) @inv(FX-1)
     pub fn drop_timer(&mut self, timer: TimerId) -> Result<(), Error> {
         let entry = self.timers.take(timer, &self.lineage)?;
         if let Some(armed) = entry.armed {
@@ -121,6 +169,15 @@ impl Kernel {
     ///
     /// 一度の呼び出しの仕事は、目安の数に、一つの時刻に並ぶ期限の数 (待機とタイマの数以下) を
     /// 足した数を超えない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `to` が現在より前なら `Refused(TimeReversed)` @test(a_wait_times_out_exactly_once_at_its_deadline)
+    /// - 後: `to` までの期限を (時刻, 登録順) の順に処理する。待機は時間切れで確定し、タイマは通知して周期があれば次回を登録する。目安の数に達したら同じ時刻を処理し終えて `more` を真で返し、そうでなければ時刻が `to` になる @test(splitting_an_advance_changes_no_outcome) @test(a_long_jump_returns_after_a_bounded_amount_of_work) @test(a_period_that_leaves_the_time_range_stops_the_timer) @kani(a_period_moves_the_deadline_forward)
+    /// - 変える: self.now, self.due, self.seq, self.timers, self.threads, self.objects, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 時刻は減らず、同じ時刻の期限は一度の呼び出しの中で全て処理する @test(deadlines_of_one_instant_are_never_split) @test(same_instant_deadlines_fire_in_registration_order)
+    /// - 不変: 期限の列は (時刻, 登録順) の順で、成立した待機を残さない @inv(TIME-1) @inv(WAIT-1) @inv(WAIT-2) @inv(FX-1)
     pub fn advance(&mut self, to: Instant) -> Result<Advanced, Error> {
         if to < self.now {
             return Err(Error::Refused(Refusal::TimeReversed));
@@ -165,11 +222,24 @@ impl Kernel {
     }
 
     /// 最も早い期限。無ければ `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 期限が無ければ `None`
+    /// - 後: 最も早い期限の時刻 @test(same_instant_deadlines_fire_in_registration_order)
+    /// - 順序: なし
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
         self.due.get(0).map(|entry| entry.at)
     }
 
+    /// # 契約
+    /// - 前: `entry` は期限の列の先頭から外したばかりの `timer` の期限
+    /// - 拒む: `timer` が無いか設定が `entry` と食い違えば `Broken(TimeOrder)`。他は呼んだ関数の `Broken`
+    /// - 後: 周期があり次回が表せれば次回を登録し、なければ止める。通知先の数を一つ増やす @test(periodic_timer_refires_and_stops_when_disarmed) @test(a_period_that_leaves_the_time_range_stops_the_timer)
+    /// - 変える: self.timers, self.due, self.seq, self.threads, self.objects, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 期限の列はタイマと一対一 @inv(TIME-1) @inv(WAIT-2)
     fn fire(&mut self, timer: TimerId, entry: DueEntry) -> Result<(), Error> {
         let record = self.timers.get(timer).ok_or(Error::Broken(Invariant::TimeOrder))?;
         let object = record.object;
@@ -192,6 +262,14 @@ impl Kernel {
     }
 
     /// 終了するプロセスのタイマをすべて破棄する。
+    ///
+    /// # 契約
+    /// - 前: `process` は終了している
+    /// - 拒む: タイマを破棄できないか、破棄したタイマが残れば `Broken(TimeOrder)`
+    /// - 後: `process` のタイマが一つも残らない @test(process_exit_releases_holds_and_mappings)
+    /// - 変える: self.timers, self.due, self.objects, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 終了したプロセスはタイマを持たない @inv(PROC-1) @inv(TIME-1) @inv(OBJ-1)
     pub(crate) fn drop_timers_of(&mut self, process: ProcessId) -> Result<(), Error> {
         loop {
             let found = self.timers.iter().find(|(_, timer)| timer.process == process).map(|(id, _)| id);
@@ -204,12 +282,28 @@ impl Kernel {
     }
 
     /// 期限の列へ (時刻, 登録順) の位置で入れる。
+    ///
+    /// # 契約
+    /// - 前: 期限の列の席は確保してある
+    /// - 拒む: 席が無ければ `Broken(TimeOrder)`
+    /// - 後: (時刻, 登録順) の順を保つ位置に入る @test(same_instant_deadlines_fire_in_registration_order)
+    /// - 変える: self.due
+    /// - 失敗: 何も変えない
+    /// - 不変: 期限の列は (時刻, 登録順) の順 @inv(TIME-1)
     pub(crate) fn due_insert(&mut self, at: Instant, seq: u64, what: Due) -> Result<(), Error> {
         let place = self.due.as_slice().partition_point(|entry| (entry.at, entry.seq) <= (at, seq));
         self.due.insert(place, DueEntry { at, seq, what }, Invariant::TimeOrder)
     }
 
     /// 期限の列から一項目を外す。確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 一致する項目が無ければ `Broken(TimeOrder)` @test(a_deadline_record_that_disagrees_is_an_internal_fault)
+    /// - 後: 一致する最初の項目が外れる。確保しない
+    /// - 変える: self.due
+    /// - 失敗: 何も変えない
+    /// - 不変: 期限の列は (時刻, 登録順) の順 @inv(TIME-1)
     pub(crate) fn due_remove(&mut self, at: Instant, seq: u64, what: Due) -> Result<(), Error> {
         self.due
             .remove_first(|entry| entry.at == at && entry.seq == seq && entry.what == what)

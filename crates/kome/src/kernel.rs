@@ -250,7 +250,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 最後に `advance` で進めた仮想時刻 (初めは 0) @test(advance_fully)
+    /// - 後: 最後に `advance` で進めた仮想時刻 (初めは 0) @test(a_wait_times_out_exactly_once_at_its_deadline)
     /// - 順序: 値は減らない @test(every_property_holds_for_any_operation_sequence)
     #[must_use]
     pub const fn now(&self) -> Instant {

@@ -29,12 +29,20 @@ pub struct HostError(u32);
 
 impl HostError {
     /// 数値から作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 番号が `value` の失敗 @test(a_second_or_late_or_foreign_completion_changes_nothing)
     #[must_use]
     pub const fn new(value: u32) -> HostError {
         HostError(value)
     }
 
     /// 失敗の番号。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 作ったときの番号 @test(a_second_or_late_or_foreign_completion_changes_nothing)
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0
@@ -88,6 +96,9 @@ pub(crate) enum IoState {
 }
 
 impl IoState {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 中身を除いた進行状態
     pub(crate) const fn phase(self) -> IoPhase {
         match self {
             IoState::Prepared => IoPhase::Prepared,
@@ -99,6 +110,10 @@ impl IoState {
     }
 
     /// ホストの応答 (完了通知) を待っているか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 発行済みか取消要求済みのときちょうど真 @test(promises_cover_every_emission)
     pub(crate) const fn awaits_host(self) -> bool {
         match self {
             IoState::Issued | IoState::CancelRequested => true,
@@ -107,6 +122,10 @@ impl IoState {
     }
 
     /// この状態で予約している `Effect` の席 (開始と取消)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: この状態から出しうる `Effect` の数 (準備中 2、発行済み 1、他 0) @test(promises_cover_every_emission)
     pub(crate) const fn promises(self) -> u32 {
         match self {
             IoState::Prepared => 2,
@@ -134,6 +153,11 @@ pub(crate) enum IoEmit {
 }
 
 /// I/O の遷移規則。状態と出来事だけで決まる。`tla/IoLifecycle.tla` の `Next` と対応する。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 準備中への完了は `IoNotIssued`、発行後の発行は `IoAlreadyIssued`、確定前や公開後の公開は `IoNotPublishable`、確定後の発行・取消・完了は `IoSettled` @test(completion_is_accepted_only_while_in_flight)
+/// - 後: 遷移した状態と出す `Effect` の種類。終端は一度だけ確定し、状態は戻らない @test(the_tla_table_is_io_step) @test(the_lean_table_is_io_step) @lean(an_io_settles_at_most_once) @lean(an_io_never_goes_back)
 pub(crate) const fn io_step(state: IoState, event: IoEvent) -> Result<(IoState, IoEmit), Refusal> {
     match (state, event) {
         (IoState::Prepared, IoEvent::Issue) => Ok((IoState::Issued, IoEmit::Submit)),
@@ -190,6 +214,10 @@ impl IoLinks {
     pub const NONE: IoLinks = IoLinks { target: None, notify: None };
 
     /// 要求の対象 (ファイルなど) を表す資源を固定する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 対象だけを `target` にした組 @test(distinct_io_links_are_pinned_once_each)
     #[must_use]
     pub const fn with_target(mut self, target: ObjectId) -> IoLinks {
         self.target = Some(target);
@@ -197,6 +225,10 @@ impl IoLinks {
     }
 
     /// [`Kernel::publish_io`] で数を増やす通知先を固定する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 通知先だけを `notify` にした組 @test(distinct_io_links_are_pinned_once_each)
     #[must_use]
     pub const fn with_notify(mut self, notify: ObjectId) -> IoLinks {
         self.notify = Some(notify);
@@ -204,12 +236,22 @@ impl IoLinks {
     }
 
     /// 固定する、要求の対象を表す資源。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 対象が無ければ `None`
+    /// - 後: 固定する対象 @test(distinct_io_links_are_pinned_once_each)
     #[must_use]
     pub const fn target(&self) -> Option<ObjectId> {
         self.target
     }
 
     /// 固定する通知先。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 通知先が無ければ `None`
+    /// - 後: 固定する通知先 @test(distinct_io_links_are_pinned_once_each)
     #[must_use]
     pub const fn notify(&self) -> Option<ObjectId> {
         self.notify
@@ -230,6 +272,15 @@ pub(crate) struct Io {
 
 impl Kernel {
     /// I/O 要求を準備する。`links` の資源は要求が回収されるまで破棄されない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused(ProcessExiting)`。I/O の数が割り当てを超えれば `Exhausted(ProcessIos)`。資源が生きていないか通知先にできなければ拒み、固定の数が溢れれば `Exhausted(Pins)`。表か `Effect` の席が取れなければ `Exhausted(..)` @test(process_exit_drains_in_flight_io_before_reclaim) @test(limits_are_refusals)
+    /// - 後: 準備中の要求を返し、対象と通知先を一度ずつ固定し、開始と取消の席を予約する @test(io_keeps_its_target_and_notify_alive) @test(distinct_io_links_are_pinned_once_each)
+    /// - 変える: self.ios, self.objects, self.processes, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 要求は回収されるまで対象と通知先を破棄させない @test(io_keeps_its_target_and_notify_alive)
+    /// - 不変: 固定は実際の固定者の数と一致し、席は出す `Effect` と一致する @inv(OBJ-1) @inv(FX-1)
     pub fn prepare_io(&mut self, process: ProcessId, links: IoLinks) -> Result<IoId, Error> {
         let IoLinks { target, notify } = links;
         let owner = self.alive(process)?;
@@ -260,11 +311,29 @@ impl Kernel {
     }
 
     /// 準備した要求をホストへ出す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `io` が無ければ `Stale`/`Foreign`、準備中でなければ `Refused(..)` @test(completion_is_accepted_only_while_in_flight)
+    /// - 後: 発行済みになり、予約した席で `IoSubmit` を出す @test(completion_wakes_the_waiter_only_after_publication)
+    /// - 変える: self.ios, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: `IoSubmit` は一つの要求に一度だけ出る @lean(an_io_is_submitted_at_most_once)
+    /// - 不変: 終端は一度だけ確定する @inv(IO-1) @inv(FX-1)
     pub fn issue_io(&mut self, io: IoId) -> Result<(), Error> {
         self.io_event(io, IoEvent::Issue).map(|_| ())
     }
 
     /// 取消を要求する。発行前なら取消として終端を確定する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `io` が無ければ `Stale`/`Foreign`、確定済みなら `Refused(IoSettled)` @test(cancel_after_issue_is_a_request_not_an_outcome)
+    /// - 後: 準備中なら取消として確定して `Withdrawn`、発行済みなら `IoCancel` を出して `Requested`、取消要求済みなら `AlreadyRequested` @test(cancel_after_issue_is_a_request_not_an_outcome)
+    /// - 変える: self.ios, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 取消は要求で、その後に正常完了することがある。`IoCancel` は一度だけ出る @lean(a_cancel_reaches_the_host_at_most_once) @tla(IoLifecycle:SettlesOnce)
+    /// - 不変: 終端は一度だけ確定する @inv(IO-1) @inv(FX-1)
     pub fn cancel_io(&mut self, io: IoId) -> Result<CancelReply, Error> {
         let reply = match self.ios.find(io, &self.lineage)?.state {
             IoState::Prepared => CancelReply::Withdrawn,
@@ -281,6 +350,15 @@ impl Kernel {
     /// 回収済みの要求への遅い通知は [`Error::Stale`]、二度目の通知は
     /// `Refused(IoSettled)`、別インスタンスへの通知は [`Error::Foreign`] になり、
     /// いずれも状態を変えない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 別のインスタンスの通知なら `Foreign`、回収済みなら `Stale`、発行していないか確定済みなら `Refused(..)` @test(a_second_or_late_or_foreign_completion_changes_nothing)
+    /// - 後: 終端を確定する。持ち主が終端待ちなら要求を回収して `Orphaned`、そうでなければ `Held` @test(completion_wakes_the_waiter_only_after_publication) @test(process_exit_drains_in_flight_io_before_reclaim)
+    /// - 変える: self.ios, self.processes, self.objects, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(a_second_or_late_or_foreign_completion_changes_nothing)
+    /// - 順序: 完了しても通知先は変えず、公開で初めて起こす @tla(IoLifecycle:NoWakeBeforeOutput)
+    /// - 不変: 終端は一度だけ確定する @inv(IO-1) @inv(PROC-1)
     pub fn complete(&mut self, completion: Completion) -> Result<IoSettled, Error> {
         if completion.instance() != self.lineage.instance() {
             return Err(Error::Foreign);
@@ -305,6 +383,15 @@ impl Kernel {
     /// 確定した終端結果を通知先へ公開する。通知先の数を増やし、待機を解除する。
     ///
     /// Personality は、ゲストから見える出力をすべて書いた後で呼ぶ。
+    ///
+    /// # 契約
+    /// - 前: Personality はゲストから見える出力を全て書いた @caller
+    /// - 拒む: `io` が無ければ `Stale`/`Foreign`、確定していないか公開済みなら `Refused(IoNotPublishable)` @test(completion_is_accepted_only_while_in_flight)
+    /// - 後: 公開済みになり、確定した結果を返し、通知先があればその数を一つ増やして待機を確定する @test(completion_wakes_the_waiter_only_after_publication)
+    /// - 変える: self.ios, self.objects, self.threads, self.due, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 起こされたスレッドは書き終えた結果だけを読む @tla(IoLifecycle:NoWakeBeforeOutput)
+    /// - 不変: 成立した待機を残さない @inv(IO-1) @inv(WAIT-2)
     pub fn publish_io(&mut self, io: IoId) -> Result<IoOutcome, Error> {
         let IoState::Published(outcome) = self.io_event(io, IoEvent::Publish)? else {
             return Err(Error::Broken(Invariant::IoOnce));
@@ -317,6 +404,15 @@ impl Kernel {
     }
 
     /// 要求を回収する。ホストの応答を待っている間は拒否する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `io` が無ければ `Stale`/`Foreign`、ホストの応答を待っていれば `Refused(IoInFlight)` @test(process_exit_drains_in_flight_io_before_reclaim)
+    /// - 後: 要求の記録を消し、残った席と固定を返す @test(io_keeps_its_target_and_notify_alive)
+    /// - 変える: self.ios, self.processes, self.objects, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: ホストの応答を待つ間は回収しない @tla(IoLifecycle:NoReleaseInFlight)
+    /// - 不変: 回収した要求は何も固定しない @inv(IO-1) @inv(OBJ-1) @inv(FX-1)
     pub fn release_io(&mut self, io: IoId) -> Result<(), Error> {
         let entry = self.ios.find(io, &self.lineage)?;
         match entry.state {
@@ -326,11 +422,23 @@ impl Kernel {
     }
 
     /// I/O の進行状態。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `io` が無ければ `Stale`/`Foreign`
+    /// - 後: 進行状態 @test(cancel_after_issue_is_a_request_not_an_outcome)
+    /// - 順序: 状態は戻らない @lean(an_io_never_goes_back)
     pub fn io_phase(&self, io: IoId) -> Result<IoPhase, Error> {
         Ok(self.ios.find(io, &self.lineage)?.state.phase())
     }
 
     /// 確定済みの終端結果。未確定なら `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `io` が無ければ `Stale`/`Foreign`
+    /// - 後: 確定済みなら終端結果、そうでなければ `None` @test(cancel_after_issue_is_a_request_not_an_outcome)
+    /// - 順序: 一度確定した結果は変わらない @test(a_settled_outcome_never_changes)
     pub fn io_outcome(&self, io: IoId) -> Result<Option<IoOutcome>, Error> {
         Ok(match self.ios.find(io, &self.lineage)?.state {
             IoState::Settled(outcome) | IoState::Published(outcome) => Some(outcome),
@@ -338,6 +446,13 @@ impl Kernel {
         })
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `io` が無ければ `Stale`/`Foreign`、遷移の規則が拒めば `Refused(..)`。席の数が食い違えば `Broken(EffectsKept)`
+    /// - 後: `io_step` の遷移をし、その `Effect` を予約した席で出し、使わなくなった席を返す @test(promises_cover_every_emission)
+    /// - 変える: self.ios, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 予約した席は出しうる `Effect` と一致する @inv(FX-1) @inv(IO-1)
     fn io_event(&mut self, io: IoId, event: IoEvent) -> Result<IoState, Error> {
         let entry = self.ios.find_mut(io, &self.lineage)?;
         let before = entry.state;
@@ -363,6 +478,14 @@ impl Kernel {
     }
 
     /// 要求の記録を消し、席と固定を返す。確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `io` が無ければ `Broken(IoOnce)`、持ち主の記録が食い違えば `Broken(ProcessTree)`。他は呼んだ関数の `Broken`
+    /// - 後: 記録を消し、残った席と固定を返し、持ち主の I/O の数を一つ減らす。確保しない @test(io_keeps_its_target_and_notify_alive)
+    /// - 変える: self.ios, self.processes, self.objects, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 固定と席の数が一致する @inv(OBJ-1) @inv(FX-1)
     fn remove_io(&mut self, io: IoId) -> Result<(), Error> {
         let entry = self.ios.remove(io).ok_or(Error::Broken(Invariant::IoOnce))?;
         self.effects.forgo(entry.state.promises())?;
@@ -375,6 +498,14 @@ impl Kernel {
     }
 
     /// 終了するプロセスの I/O を手放す。ホストの応答を待つものは取消を要求して残す。
+    ///
+    /// # 契約
+    /// - 前: `process` は終了している
+    /// - 拒む: 回収か取消の要求ができなければ `Broken(IoOnce)`
+    /// - 後: `process` の要求のうち、応答を待たないものは回収し、発行済みのものには取消を要求して残す @test(process_exit_drains_in_flight_io_before_reclaim)
+    /// - 変える: self.ios, self.processes, self.objects, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 応答を待つ要求は回収しない @inv(IO-1) @inv(FX-1)
     pub(crate) fn abandon_ios_of(&mut self, process: ProcessId) -> Result<(), Error> {
         let mut slot = 0u32;
         loop {

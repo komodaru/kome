@@ -24,12 +24,20 @@ pub struct ExitCode(u64);
 
 impl ExitCode {
     /// 数値から作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数値が `value` の終了コード @test(process_is_created_run_exited_and_reclaimed)
     #[must_use]
     pub const fn new(value: u64) -> ExitCode {
         ExitCode(value)
     }
 
     /// 終了コードの数値。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 作ったときの数値 @test(process_is_created_run_exited_and_reclaimed)
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
@@ -66,12 +74,19 @@ struct Held<K: Kind> {
 }
 
 impl<K: Kind> TryClone for Held<K> {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 等しい写し
     fn try_clone(&self) -> Result<Held<K>, Error> {
         Ok(Held { id: self.id, count: self.count })
     }
 }
 
 impl<K: Kind> TryClone for Holdings<K> {
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 一覧を写す容量が取れなければ `Exhausted(..)`
+    /// - 後: 等しい写し @test(holdings_notice_a_zero_count_and_a_wrong_order)
     fn try_clone(&self) -> Result<Holdings<K>, Error> {
         Ok(Holdings { list: self.list.try_clone()? })
     }
@@ -84,15 +99,29 @@ pub(crate) struct Holdings<K: Kind> {
 }
 
 impl<K: Kind> Holdings<K> {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 空の一覧。確保しない @test(holdings_notice_a_zero_count_and_a_wrong_order)
     pub(crate) const fn new() -> Holdings<K> {
         Holdings { list: List::new() }
     }
 
+    /// # 契約
+    /// - 前: 一覧は ID の昇順
+    /// - 拒む: `id` が無ければ、順を保って入れる位置を `Err` で返す
+    /// - 後: `id` の位置 @test(holdings_count_and_stay_sorted)
     fn find(&self, id: Id<K>) -> Result<usize, usize> {
         self.list.as_slice().binary_search_by(|held| held.id.cmp(&id))
     }
 
     /// 新しい種類の参照を一つ追加できることを保証する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 種類数が `limit` 以上か、一つ分の容量が取れなければ `Exhausted(..)` @test(holdings_limit_counts_kinds_not_references)
+    /// - 後: 新しい種類を一つ確保なしで入れられる。中身は変えない
+    /// - 変える: self.list
+    /// - 失敗: 何も変えない
     pub(crate) fn room_for_new(&mut self, limit: u32) -> Result<(), Error> {
         if u64::try_from(self.list.len()).unwrap_or(u64::MAX) >= u64::from(limit) {
             return Err(Error::Exhausted(Resource::Holdings));
@@ -101,6 +130,13 @@ impl<K: Kind> Holdings<K> {
     }
 
     /// 参照を一つ増やす。失敗したら何も変えない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 数が `u32` を超えれば `Refused(HoldOverflow)`、新しい種類が `limit` を超えるか容量が取れなければ `Exhausted(Holdings)` @test(holdings_limit_counts_kinds_not_references)
+    /// - 後: `id` の数が一つ増え、一覧は ID の昇順のまま @test(holdings_count_and_stay_sorted)
+    /// - 変える: self.list
+    /// - 失敗: 何も変えない @test(holdings_limit_counts_kinds_not_references)
     pub(crate) fn add(&mut self, id: Id<K>, limit: u32) -> Result<(), Error> {
         match self.find(id) {
             Ok(at) => {
@@ -116,6 +152,13 @@ impl<K: Kind> Holdings<K> {
     }
 
     /// 参照を一つ減らす。持っていなければ拒否する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `id` を持っていなければ `Refused(NotHeld)` @test(holdings_count_and_stay_sorted)
+    /// - 後: `id` の数が一つ減り、0 になれば一覧から外れる @test(holdings_count_and_stay_sorted)
+    /// - 変える: self.list
+    /// - 失敗: 何も変えない @test(holdings_count_and_stay_sorted)
     pub(crate) fn sub(&mut self, id: Id<K>) -> Result<(), Error> {
         let at = self.find(id).map_err(|_| Error::Refused(Refusal::NotHeld))?;
         let held = self.list.get_mut(at).ok_or(Error::Broken(Invariant::ObjectRefs))?;
@@ -127,14 +170,22 @@ impl<K: Kind> Holdings<K> {
     }
 
     /// 参照を一つ取り出して記録から消す。終了処理で使う。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 一覧が空なら `None` で、何も変えない
+    /// - 後: 最後の項目の ID を返し、その数を一つ減らし、0 になれば外す @test(holdings_count_and_stay_sorted)
+    /// - 変える: self.list
     pub(crate) fn take_one(&mut self) -> Option<Id<K>> {
         let at = self.list.len().checked_sub(1)?;
-        let held = self.list.get_mut(at)?;
+        let held = self.list.get(at)?;
         let id = held.id;
-        held.count = held.count.saturating_sub(1);
-        if held.count == 0 {
-            // 外せなければ同じ参照を繰り返し取り出すことになるので、ここで止める。
+        if held.count <= 1 {
+            // 外せなければ同じ参照を繰り返し取り出すことになるので、ここで止める (外せないときは何も変えない)。
             self.list.remove(at)?;
+        } else {
+            let held = self.list.get_mut(at)?;
+            held.count = held.count.saturating_sub(1);
         }
         Some(id)
     }
@@ -147,15 +198,25 @@ impl<K: Kind> Holdings<K> {
         }
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `id` の数。持っていなければ 0 @test(holdings_count_and_stay_sorted)
     pub(crate) fn count_of(&self, id: Id<K>) -> u32 {
         self.find(id).ok().and_then(|at| self.list.get(at)).map_or(0, |held| held.count)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 何も持っていないときちょうど真 @test(holdings_count_and_stay_sorted)
     pub(crate) fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
 
     /// 昇順で、数が 0 の項目が無いか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: ID が狭義の昇順で、数が 0 の項目が無いときちょうど真 @test(holdings_notice_a_zero_count_and_a_wrong_order)
     pub(crate) fn well_formed(&self) -> bool {
         let list = self.list.as_slice();
         list.iter().all(|held| held.count > 0) && list.iter().zip(list.iter().skip(1)).all(|(a, b)| a.id < b.id)
@@ -163,6 +224,10 @@ impl<K: Kind> Holdings<K> {
 }
 
 impl TryClone for Process {
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 一覧やアドレス空間を写す容量が取れなければ `Exhausted(..)`
+    /// - 後: 等しい写し @test(a_restored_state_behaves_like_the_original)
     fn try_clone(&self) -> Result<Process, Error> {
         let Process { life, quota, exit_signal, threads, objects, backings, senders, receivers, space, ios, stale_runners } = self;
         Ok(Process {
@@ -264,18 +329,38 @@ quota! {
 
 impl Kernel {
     /// プロセスへの割り当てを変える。変える前の値を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`
+    /// - 後: 変える前の割り当てを返し、割り当てが `quota` になる。既にあるものは取り上げない @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
+    /// - 変える: self.processes
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 以後の操作だけが新しい割り当てで拒まれる @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
+    /// - 不変: 割り当ては使用量を変えない @inv(PROC-1)
     pub fn set_quota(&mut self, process: ProcessId, quota: Quota) -> Result<Quota, Error> {
         let entry = self.processes.find_mut(process, &self.lineage)?;
         Ok(core::mem::replace(&mut entry.quota, quota))
     }
 
     /// プロセスへの割り当て。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`
+    /// - 後: いまの割り当て @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
+    /// - 順序: なし
     pub fn quota(&self, process: ProcessId) -> Result<Quota, Error> {
         Ok(self.processes.find(process, &self.lineage)?.quota)
     }
 
     /// `process` が参照できる資源の種類数: 状態全体の上限と、プロセスへの割り当ての小さい方。
     /// 終了していないプロセス。終了を求められたプロセスには、新しい資源も操作も受け付けない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`、終了が決まっていれば `Refused(ProcessExiting)` @test(exit_process_waits_for_running_threads_to_stop)
+    /// - 後: 生きているプロセスの記録
     pub(crate) fn alive(&self, process: ProcessId) -> Result<&Process, Error> {
         let entry = self.processes.find(process, &self.lineage)?;
         if entry.life != Life::Alive {
@@ -285,17 +370,32 @@ impl Kernel {
     }
 
     /// [`Kernel::alive`] の、書き換えられる版。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `Kernel::alive` と同じ
+    /// - 後: 生きているプロセスの記録への書き換えられる参照
+    /// - 変える: self.processes
+    /// - 失敗: 何も変えない
+    /// - 不変: 貸すだけで書き込まない @inv(PROC-1)
     pub(crate) fn alive_mut(&mut self, process: ProcessId) -> Result<&mut Process, Error> {
         self.alive(process)?;
         self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 状態全体の上限と、プロセスの割り当ての小さい方 (プロセスが無ければ状態全体の上限) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
     pub(crate) fn holdings_limit(&self, process: ProcessId) -> u32 {
         let quota = self.processes.get(process).map_or(u32::MAX, |entry| entry.quota.holdings);
         self.limits.holdings().min(quota)
     }
 
     /// `process` のアドレス空間のマッピング数: 状態全体の上限と、プロセスへの割り当ての小さい方。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 状態全体の上限と、プロセスの割り当ての小さい方 (プロセスが無ければ状態全体の上限) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
     pub(crate) fn mappings_limit(&self, process: ProcessId) -> u32 {
         let quota = self.processes.get(process).map_or(u32::MAX, |entry| entry.quota.mappings);
         self.limits.mappings().min(quota)
@@ -305,6 +405,15 @@ impl Kernel {
     ///
     /// 終了通知の資源は誰にも保持されていない。待つ側のプロセスが
     /// [`Kernel::retain_object`] で保持する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 表か `Effect` の席が取れなければ `Exhausted(..)` @test(limits_are_refusals)
+    /// - 後: スレッドも保持も無い生きたプロセスと、誰も保持していない終了の資源を返す @test(process_is_created_run_exited_and_reclaimed)
+    /// - 変える: self.processes, self.objects, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 終了の資源の破棄・`ProcessExited`・`ProcessReclaimed` の席を作るときに予約する @test(a_full_effect_queue_refuses_before_accepting)
+    /// - 不変: 予約した席は出す `Effect` の数と一致する @inv(FX-1) @inv(PROC-1) @inv(OBJ-1)
     pub fn create_process(&mut self, width: AddrWidth, page: PageSize) -> Result<ProcessCreated, Error> {
         self.processes.reserve()?;
         self.objects.reserve()?;
@@ -329,6 +438,15 @@ impl Kernel {
 
     /// プロセスを終了させる。実行中でないスレッドはここで終了し、実行中のスレッドは
     /// 実行権を返した時点で終了する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`、既に終了が決まっていれば `Refused(ProcessExiting)` @test(exit_process_waits_for_running_threads_to_stop)
+    /// - 後: 終了が決まる。実行中でないスレッドはここで終わり、実行中のスレッドには終了と中断を求める。スレッドが残らなければ資源を手放して `ProcessExited` を出す @test(exit_process_waits_for_running_threads_to_stop) @test(process_exit_releases_holds_and_mappings) @test(process_exit_closes_its_ends)
+    /// - 変える: self.processes, self.threads, self.objects, self.ready, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 終了は一度だけで、未完了の I/O が終端してから回収する @tla(ProcessExit:ExitsOnce) @tla(ProcessExit:NoReclaimInFlight) @test(process_exit_drains_in_flight_io_before_reclaim)
+    /// - 不変: 終了したプロセスは資源を持たない @inv(PROC-1) @inv(OBJ-1) @inv(MEM-1) @inv(IPC-1) @inv(FX-1)
     pub fn exit_process(&mut self, process: ProcessId, code: ExitCode) -> Result<(), Error> {
         let entry = self.alive_mut(process)?;
         entry.life = Life::Exiting(code);
@@ -364,6 +482,12 @@ impl Kernel {
     }
 
     /// プロセスの寿命の段階。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: 寿命の段階 @test(process_exit_drains_in_flight_io_before_reclaim)
+    /// - 順序: 段階は 生きている → 終了待ち → 終端待ち の順にだけ進む @tla(ProcessExit:ExitFinishes)
     pub fn process_phase(&self, process: ProcessId) -> Result<ProcessPhase, Error> {
         let entry = self.processes.find(process, &self.lineage)?;
         Ok(match entry.life {
@@ -374,11 +498,25 @@ impl Kernel {
     }
 
     /// プロセスに所属するスレッドの数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: 所属するスレッドの数 @test(exit_process_waits_for_running_threads_to_stop)
+    /// - 順序: なし
     pub fn thread_count(&self, process: ProcessId) -> Result<usize, Error> {
         Ok(self.processes.find(process, &self.lineage)?.threads.len())
     }
 
     /// スレッドがすべて止まったプロセスの資源を手放し、終了を通知する。
+    ///
+    /// # 契約
+    /// - 前: `process` は終了が決まり、スレッドも古い世代の実行も残っていない
+    /// - 拒む: そうでなければ `Broken(ProcessTree)`。他は呼んだ関数の `Broken` @test(finishing_a_process_with_threads_is_an_internal_fault)
+    /// - 後: タイマ・I/O・保持・実体・通信路の端・アドレス空間を手放し、終了の資源を立て、`ProcessExited` を出して終端待ちになる。未完了の I/O が無ければ回収する @test(process_exit_releases_holds_and_mappings) @test(process_exit_closes_its_ends)
+    /// - 変える: self.processes, self.threads, self.objects, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
+    /// - 失敗: 何も変えない
+    /// - 不変: 終了したプロセスは資源を持たない @inv(PROC-1) @inv(OBJ-1) @inv(MEM-1) @inv(IPC-1) @inv(FX-1)
     pub(crate) fn finish_process(&mut self, process: ProcessId) -> Result<(), Error> {
         let entry = self.processes.get(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         let Life::Exiting(code) = entry.life else { return Err(Error::Broken(Invariant::ProcessTree)) };
@@ -418,6 +556,14 @@ impl Kernel {
     }
 
     /// 未完了 I/O が無くなった `Draining` のプロセスを回収する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Broken(ProcessTree)`
+    /// - 後: 終端待ちで I/O が無ければ記録を消して `ProcessReclaimed` を出す。そうでなければ何もしない @test(process_exit_drains_in_flight_io_before_reclaim)
+    /// - 変える: self.processes, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 回収するのは I/O が全て終端してから @inv(IO-1) @inv(FX-1)
     pub(crate) fn reclaim_process_if_drained(&mut self, process: ProcessId) -> Result<(), Error> {
         let entry = self.processes.get(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         if !matches!(entry.life, Life::Draining(_)) || entry.ios != 0 {

@@ -43,6 +43,10 @@ pub struct MapGen(u64);
 
 impl MapGen {
     /// 記録と診断のための数値。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 世代の数値 @test(the_map_generation_counts_changes)
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
@@ -74,18 +78,31 @@ pub(crate) struct Mapping {
 
 impl Mapping {
     /// 先頭のアドレス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 先頭のアドレス @verus(start)
     #[cfg_attr(verus_keep_ghost, verus_verify(external_body), verus_spec(start => ensures start == crate::lookup::start_of(*self)))]
     pub(crate) const fn start(&self) -> u64 {
         self.start
     }
 
     /// 最後のバイトのアドレス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 最後のバイトのアドレス @verus(last)
     #[cfg_attr(verus_keep_ghost, verus_verify(external_body), verus_spec(last => ensures last == crate::lookup::last_of(*self)))]
     pub(crate) const fn last(&self) -> u64 {
         self.last
     }
 
     /// `from` (このマッピングの中のアドレス) から後ろだけを残したもの。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `from` がこのマッピングの外か、実体の位置が `u64` を超えれば `None`
+    /// - 後: `from` から最後までを、同じ権限・同じ実体の対応する位置で見せるマッピング @test(unmap_splits_and_keeps_offsets)
     fn tail_from(self, from: u64) -> Option<Mapping> {
         let skipped = from.checked_sub(self.start)?;
         let source = match self.source {
@@ -98,6 +115,10 @@ impl Mapping {
     }
 
     /// `next` がすぐ後ろに並び、同じ権限で、同じ実体の続きを見せているか (一つの項目で表せるか)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `next` がすぐ後ろに並び、同じ権限で、同じ実体の続きを見せるときちょうど真 @test(protect_round_trips_do_not_fragment_a_mapping)
     fn continues_into(self, next: Mapping) -> bool {
         let adjacent = self.last.checked_add(1) == Some(next.start);
         let same_source = match (self.source, next.source) {
@@ -112,6 +133,11 @@ impl Mapping {
     }
 
     /// `range` の中に入る部分に、権限 `prot` を付けたもの。
+    ///
+    /// # 契約
+    /// - 前: `start` から `last` はこのマッピングと重なる
+    /// - 拒む: 重ならなければ `None`
+    /// - 後: 重なる部分に権限 `prot` を付けたもの @test(protect_counts_the_mappings_left_after_merging)
     fn piece_within(self, start: u64, last: u64, prot: Prot) -> Option<Mapping> {
         let mut piece = self.tail_from(self.start.max(start))?;
         piece.last = piece.last.min(last);
@@ -119,6 +145,10 @@ impl Mapping {
         Some(piece)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 予約だけなら `None`
+    /// - 後: 見せている実体
     const fn backing(self) -> Option<BackingId> {
         match self.source {
             MapSource::Reserved => None,
@@ -137,18 +167,30 @@ pub struct MappingInfo {
 
 impl MappingInfo {
     /// マッピングの範囲。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: マッピングの範囲 @test(translate_follows_mappings_and_reports_the_first_fault)
     #[must_use]
     pub const fn range(&self) -> GuestRange {
         self.range
     }
 
     /// 権限。予約だけのマッピングでは [`Prot::NONE`]。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 権限 (予約だけなら `NONE`) @test(protect_needs_full_coverage_and_splits_at_both_ends)
     #[must_use]
     pub const fn prot(&self) -> Prot {
         self.prot
     }
 
     /// 中身。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 中身 @test(unmap_splits_and_keeps_offsets)
     #[must_use]
     pub const fn source(&self) -> MapSource {
         self.source
@@ -165,18 +207,30 @@ pub struct Span {
 
 impl Span {
     /// 内容を持つ実体。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 内容を持つ実体 @test(translate_follows_mappings_and_reports_the_first_fault)
     #[must_use]
     pub const fn backing(&self) -> BackingId {
         self.backing
     }
 
     /// 要求した範囲の先頭に対応する、実体の中の位置。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 範囲の先頭に対応する実体の中の位置 @test(translate_follows_mappings_and_reports_the_first_fault)
     #[must_use]
     pub const fn offset(&self) -> BackingOffset {
         self.offset
     }
 
     /// 連続してアクセスできるバイト数 (1 以上)。要求より短ければ、続きを引き直す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 連続してアクセスできるバイト数 (1 以上) @test(translate_follows_mappings_and_reports_the_first_fault)
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.len
@@ -192,18 +246,30 @@ pub struct MemFault {
 
 impl MemFault {
     /// 実行器が自分で見つけた失敗を表す ([`crate::Stop::Fault`])。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: アドレスと種類が渡したものの失敗 @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn new(addr: GuestAddr, kind: MemFaultKind) -> MemFault {
         MemFault { addr, kind }
     }
 
     /// 失敗した最初のアドレス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 失敗した最初のアドレス @test(translate_follows_mappings_and_reports_the_first_fault)
     #[must_use]
     pub const fn addr(&self) -> GuestAddr {
         self.addr
     }
 
     /// 失敗の種類。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 失敗の種類 @test(translate_follows_mappings_and_reports_the_first_fault)
     #[must_use]
     pub const fn kind(&self) -> MemFaultKind {
         self.kind
@@ -224,6 +290,10 @@ pub enum MemFaultKind {
 plain_try_clone!(Mapping, Backing);
 
 impl TryClone for Space {
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 表を写す容量が取れなければ `Exhausted(..)`
+    /// - 後: 等しい写し @test(a_restored_state_behaves_like_the_original)
     fn try_clone(&self) -> Result<Space, Error> {
         let Space { width, page, maps, backed, generation, limbo } = self;
         Ok(Space {
@@ -253,20 +323,34 @@ pub(crate) struct Space {
 }
 
 impl Space {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 幅と粒度が渡したもので、マッピングも保留も無い世代 0 の空間。確保しない
     pub(crate) const fn new(width: AddrWidth, page: PageSize) -> Space {
         Space { width, page, maps: List::new(), backed: 0, generation: 0, limbo: List::new() }
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: いまの世代
     pub(crate) const fn generation(&self) -> MapGen {
         MapGen(self.generation)
     }
 
     /// 実体つきで対応づけているバイト数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実体つきで対応づけているバイト数の記録
     pub(crate) const fn mapped_bytes(&self) -> u64 {
         self.backed
     }
 
     /// 実体つきで対応づけているバイト数を、表から数え直す。検査が使う。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実体つきのマッピングの長さを表から数え直した合計 @test(audit_names_every_violation_it_can_report)
     pub(crate) fn count_mapped_bytes(&self) -> u64 {
         let backed = self.maps.iter().filter(|mapping| matches!(mapping.source, MapSource::Backing { .. }));
         backed.fold(0u64, |total, mapping| {
@@ -275,6 +359,11 @@ impl Space {
     }
 
     /// 範囲が粒度に揃い、幅に収まるか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 範囲の端が粒度に揃っていなければ `Refused(Misaligned)`、幅を超えれば `Refused(OutOfSpace)` @test(map_refuses_bad_placements_without_changing_state)
+    /// - 後: 範囲は粒度に揃い、幅に収まる
     fn check(&self, range: GuestRange) -> Result<(), Error> {
         if !self.page.divides(range.start().get()) || !self.page.divides(range.last().get().wrapping_add(1)) {
             return Err(Error::Refused(Refusal::Misaligned));
@@ -286,6 +375,11 @@ impl Space {
     }
 
     /// 範囲を確かめ、最初と最後のアドレスと、範囲に掛かりうる最初のマッピングの位置を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `Space::check` と同じ
+    /// - 後: 範囲の最初と最後のアドレスと、範囲に掛かりうる最初のマッピングの位置 @verus(first_ending_at_or_after)
     fn locate(&self, range: GuestRange) -> Result<(u64, u64, usize), Error> {
         self.check(range)?;
         let (start, last) = (range.start().get(), range.last().get());
@@ -293,10 +387,18 @@ impl Space {
     }
 
     /// `addr` 以降に終わる最初のマッピングの位置。
+    ///
+    /// # 契約
+    /// - 前: マッピングの表は昇順で重ならない @inv(MEM-2)
+    /// - 後: その位置より前のマッピングは全て `addr` より前に終わり、以降は全て `addr` 以降に終わる @verus(first_ending_at_or_after)
     fn first_ending_at_or_after(&self, addr: u64) -> usize {
         lookup::first_ending_at_or_after(self.maps.as_slice(), addr)
     }
 
+    /// # 契約
+    /// - 前: マッピングの表は昇順で重ならない @inv(MEM-2)
+    /// - 拒む: `addr` を含むマッピングが無ければ `None`
+    /// - 後: `addr` を含むマッピング @verus(containing)
     fn at(&self, addr: u64) -> Option<&Mapping> {
         lookup::containing(self.maps.as_slice(), addr).and_then(|at| self.maps.get(at))
     }
@@ -315,14 +417,26 @@ pub(crate) struct Backing {
     pub(crate) transit: u32,
 }
 
-/// `value` を `align` の倍数へ切り上げる。
 /// `backing` を写すマッピングが一つ減ったことを記録する。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 実体が無いか見せているマッピングが 0 なら `Broken(MemBackingAlive)`
+/// - 後: 実体を見せているマッピングの数が一つ減る
+/// - 変える: backings
+/// - 失敗: 何も変えない
 fn one_map_less(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId) -> Result<(), Error> {
     let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     entry.maps = entry.maps.checked_sub(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     Ok(())
 }
 
+/// `value` を `align` (2 の冪) の倍数へ切り上げる。
+///
+/// # 契約
+/// - 前: `align` は 2 の冪
+/// - 拒む: `align` が 0 か、切り上げが `u64` を超えれば `None`
+/// - 後: `value` 以上で最小の `align` の倍数 @test(find_free_returns_the_lowest_aligned_gap)
 fn align_up(value: u64, align: u64) -> Option<u64> {
     let mask = align.checked_sub(1)?;
     Some(value.checked_add(mask)? & !mask)
@@ -332,6 +446,15 @@ impl Kernel {
     /// 長さ `len` の実体を登録する。`process` が最初の保持者になる。
     ///
     /// 内容の確保はホスト実装の仕事である。確保できなければ保持を手放せばよい。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `len` が 0 なら `Refused(EmptyBacking)`。合計が上限を超えれば `Exhausted(BackingBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。保持の割り当て・表・`Effect` の席が取れなければ `Exhausted(..)` @test(map_refuses_bad_placements_without_changing_state) @test(limits_are_refusals)
+    /// - 後: `process` が一つ保持する長さ `len` の実体を返す @test(a_mapped_backing_outlives_its_last_hold)
+    /// - 変える: self.backings, self.backing_bytes, self.processes, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 実体は保持・マッピング・保留・運ばれている保持が全て無くなったとき一度だけ `BackingReclaimed` を出して消える @test(a_mapped_backing_outlives_its_last_hold) @tla(MemBarrier:NothingLeaks)
+    /// - 不変: 使用中の実体を解放しない @inv(MEM-1) @inv(FX-1)
     pub fn create_backing(&mut self, process: ProcessId, len: u64) -> Result<BackingId, Error> {
         if len == 0 {
             return Err(Error::Refused(Refusal::EmptyBacking));
@@ -354,6 +477,15 @@ impl Kernel {
     }
 
     /// `process` の保持を一つ増やす。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `backing` か `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。数が溢れれば `Refused(HoldOverflow)`。割り当てが尽きれば `Exhausted(..)`
+    /// - 後: `process` と実体の保持が一つずつ増える @test(a_mapped_backing_outlives_its_last_hold)
+    /// - 変える: self.backings, self.processes
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: なし
+    /// - 不変: 保持の数は保持者の数と一致する @inv(MEM-1)
     pub fn retain_backing(&mut self, process: ProcessId, backing: BackingId) -> Result<(), Error> {
         let limit = self.holdings_limit(process);
         let holds = self.backings.find(backing, &self.lineage)?.holds;
@@ -365,6 +497,15 @@ impl Kernel {
     }
 
     /// `process` の保持を一つ減らす。マッピングや保留が残る間、実体は解放されない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `backing` か `process` が生きていなければ `Stale`/`Foreign`、保持していなければ `Refused(NotHeld)`
+    /// - 後: 保持が一つ減る。保持・マッピング・保留・運ばれている保持が全て無くなれば実体を回収して `BackingReclaimed` を出す @test(a_mapped_backing_outlives_its_last_hold)
+    /// - 変える: self.processes, self.backings, self.backing_bytes, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: マッピングや保留が残る間は回収しない @test(a_mapped_backing_outlives_its_last_hold) @tla(MemBarrier:NoFreeInUse)
+    /// - 不変: 使用中の実体を解放しない @inv(MEM-1) @inv(FX-1)
     pub fn release_backing(&mut self, process: ProcessId, backing: BackingId) -> Result<(), Error> {
         self.backings.find(backing, &self.lineage)?;
         let owner = self.processes.find_mut(process, &self.lineage)?;
@@ -373,11 +514,23 @@ impl Kernel {
     }
 
     /// `process` が実体つきで対応づけているバイト数 ([`crate::Quota::mapped_bytes`] が数える量)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: 実体つきで対応づけているバイト数 @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
+    /// - 順序: なし
     pub fn mapped_bytes(&self, process: ProcessId) -> Result<u64, Error> {
         Ok(self.processes.find(process, &self.lineage)?.space.mapped_bytes())
     }
 
     /// 実体の長さ。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `backing` が無ければ `Stale`/`Foreign`
+    /// - 後: 実体の長さ @test(a_mapped_backing_outlives_its_last_hold)
+    /// - 順序: なし
     pub fn backing_len(&self, backing: BackingId) -> Result<u64, Error> {
         Ok(self.backings.find(backing, &self.lineage)?.len)
     }
@@ -385,6 +538,15 @@ impl Kernel {
     /// 空いている範囲へマッピングを置く。既存のマッピングと重なれば拒否する。
     ///
     /// 予約だけのマッピングの権限は常に [`Prot::NONE`] になる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。範囲が揃っていないか幅を超えれば `Refused(Misaligned)`/`Refused(OutOfSpace)`、重なれば `Refused(Overlap)`。実体が無ければ `Stale`/`Foreign`、位置が揃っていなければ `Refused(Misaligned)`、実体を超えれば `Refused(BeyondBacking)`。マッピングの数・実体の参照・対応づけのバイト数・世代が尽きれば `Exhausted(..)` @test(map_refuses_bad_placements_without_changing_state) @test(a_mapping_must_end_inside_its_backing)
+    /// - 後: 空いた範囲にマッピングが入り、世代が一つ進んで返る。予約だけなら権限は `NONE` @test(translate_follows_mappings_and_reports_the_first_fault) @test(the_map_generation_counts_changes)
+    /// - 変える: self.processes, self.backings
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(map_refuses_bad_placements_without_changing_state)
+    /// - 順序: 世代はマッピングが変わるたびに進む @test(the_map_generation_counts_changes)
+    /// - 不変: マッピングは揃い、重ならず、幅に収まる @inv(MEM-2) @verus(inserting_into_a_gap_keeps_the_order) @inv(MEM-1)
     pub fn map(
         &mut self,
         process: ProcessId,
@@ -436,6 +598,15 @@ impl Kernel {
     /// 範囲の中のマッピングをすべて外す。範囲の端をまたぐマッピングは分割する。
     /// 外したバイト数を返す (`u64` に収まらなければ `u64::MAX`)。何も無ければ 0 で、
     /// 状態は変わらない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。範囲が揃っていないか幅を超えれば拒む。分割でマッピングの数か実体の参照が尽きれば `Exhausted(..)` @test(a_split_may_fill_the_mapping_limit_exactly)
+    /// - 後: 範囲の中のマッピングを外し、端をまたぐものは位置を保って分割し、外したバイト数を返す。何も無ければ 0 で何も変えない。実体つきを外したなら、実行中の古い世代を数えて中断を求め、残る間は外した実体を保留する @test(unmap_splits_and_keeps_offsets) @test(unmapping_a_reservation_interrupts_nobody) @test(unmapping_the_same_backing_again_and_again_holds_it_once)
+    /// - 変える: self.processes, self.backings, self.backing_bytes, self.threads, self.ready, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 外した実体は、古い世代の実行が全て止まるまで解放しない @tla(MemBarrier:NoFreeInUse) @tla(MemBarrier:LimboOnlyBehind) @test(a_reducing_change_bars_the_process_until_old_runs_stop)
+    /// - 不変: マッピングは揃い、重ならない。古い世代の実行が残る間はそのプロセスへ貸さない @inv(MEM-2) @inv(MEM-3) @inv(MEM-1) @verus(removing_keeps_the_order) @verus(splitting_keeps_the_order) @verus(narrowing_keeps_the_order)
     pub fn unmap(&mut self, process: ProcessId, range: GuestRange) -> Result<u64, Error> {
         let owner = self.alive(process)?;
         let space = &owner.space;
@@ -539,6 +710,15 @@ impl Kernel {
     /// 範囲の全体が既に `prot` なら、何も変えずに今の世代を返す (分割も中断の要求もしない)。
     /// 権限が減る部分が無い変更 (増やすだけ) は、世代を進めるが、実行中のスレッドを止めない。
     /// 古い世代で検証したマッピングは、変更の前より狭い権限しか持たないからである。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。範囲が揃っていないか幅を超えれば拒む。範囲に隙間があれば `Refused(NotMapped)`、予約だけの部分があれば `Refused(NotBacked)`。マッピングの数・実体の参照・世代が尽きれば `Exhausted(..)` @test(protect_needs_full_coverage_and_splits_at_both_ends) @test(protect_counts_the_mappings_left_after_merging)
+    /// - 後: 全体が既に `prot` なら何も変えずに今の世代を返す。そうでなければ端を分割して権限を変え、続いている項目をまとめ、世代を一つ進めて返す。減らす変更なら実行中の古い世代に中断を求める @test(protect_needs_full_coverage_and_splits_at_both_ends) @test(protecting_to_the_same_protection_changes_nothing) @test(protect_round_trips_do_not_fragment_a_mapping) @test(only_a_change_that_takes_a_permission_away_stops_running_threads)
+    /// - 変える: self.processes, self.backings, self.threads, self.ready, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 減らす変更の後、古い世代の実行が残る間はそのプロセスへ貸さない @tla(MemBarrier:NoLendBehindBarrier) @tla(MemBarrier:StaleAreAsked)
+    /// - 不変: マッピングは揃い、重ならない @inv(MEM-2) @inv(MEM-3) @verus(splitting_keeps_the_order) @verus(joining_keeps_the_order)
     pub fn protect(&mut self, process: ProcessId, range: GuestRange, prot: Prot) -> Result<MapGen, Error> {
         let owner = self.alive(process)?;
         let space = &owner.space;
@@ -658,6 +838,12 @@ impl Kernel {
     ///
     /// 外側の失敗は kome の呼び出しの失敗、内側の失敗はゲストのアクセスの失敗である。
     /// 返す区間が範囲より短いときは、マッピングの境界をまたいでいる。続きを引き直す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: 先頭を含むマッピングが無ければ `Unmapped`、予約だけなら `Reserved`、権限が無ければ `Denied`。そうでなければ先頭から同じマッピングの中で続く実体の区間 @test(translate_follows_mappings_and_reports_the_first_fault) @test(every_protection_allows_exactly_its_own_accesses) @verus(containing)
+    /// - 順序: なし
     pub fn translate(
         &self,
         process: ProcessId,
@@ -681,11 +867,23 @@ impl Kernel {
     }
 
     /// `addr` を含むマッピング。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: `addr` を含むマッピング。無ければ `None` @test(protect_needs_full_coverage_and_splits_at_both_ends)
+    /// - 順序: なし
     pub fn mapping_at(&self, process: ProcessId, addr: GuestAddr) -> Result<Option<MappingInfo>, Error> {
         Ok(self.next_mapping(process, addr)?.filter(|mapping| mapping.range.contains(addr)))
     }
 
     /// `from` 以降で最初のマッピング (`from` を含むものを含む)。アドレス空間を順に列挙するのに使う。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: `from` 以降で最初に終わるマッピング。無ければ `None` @test(a_foreign_id_is_refused_in_every_position) @verus(first_ending_at_or_after)
+    /// - 順序: なし
     pub fn next_mapping(&self, process: ProcessId, from: GuestAddr) -> Result<Option<MappingInfo>, Error> {
         let space = &self.processes.find(process, &self.lineage)?.space;
         let Some(mapping) = space.maps.get(space.first_ending_at_or_after(from.get())) else { return Ok(None) };
@@ -700,6 +898,12 @@ impl Kernel {
     /// 同じ実体は、複数の範囲と複数のプロセスへ見せられる (別名)。書き込んだ側の範囲に実行の権限が
     /// 無くても、別の範囲から実行されるコードが変わる。変換済みのコードを捨てる側は、これで全ての
     /// 見せ方を知る。全てのプロセスのマッピングを見るので、手数はマッピングの総数に比例する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `backing` が無ければ `Stale`/`Foreign`
+    /// - 後: 実体のその部分を実行できる権限で見せている全てのマッピングについて、プロセスと重なる部分のゲストの範囲を `visit` へ一度ずつ渡す。`len` が 0 なら何も渡さない @test(a_write_through_another_view_drops_the_code_of_every_executable_view)
+    /// - 順序: なし
     pub fn executable_views(
         &self,
         backing: BackingId,
@@ -739,6 +943,12 @@ impl Kernel {
     /// `within` の中で、`len` バイトが入る最も低い空き範囲の先頭。`align` と空間の粒度の
     /// 大きい方に揃える。置く方針 (下から、上から、決まった基底) は Personality が
     /// `within` で表す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: `within` と幅の中で、`align` と粒度の大きい方に揃い、`len` バイトが入る最も低い空きの先頭。無いか `len` が 0 なら `None` @test(find_free_returns_the_lowest_aligned_gap)
+    /// - 順序: なし
     pub fn find_free(
         &self,
         process: ProcessId,
@@ -767,11 +977,23 @@ impl Kernel {
     }
 
     /// アドレス空間の世代。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: アドレス空間の世代 @test(the_map_generation_counts_changes)
+    /// - 順序: 値は減らない @test(the_map_generation_counts_changes)
     pub fn map_generation(&self, process: ProcessId) -> Result<MapGen, Error> {
         Ok(self.processes.find(process, &self.lineage)?.space.generation())
     }
 
     /// マッピングの数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: マッピングの数 @test(protect_round_trips_do_not_fragment_a_mapping)
+    /// - 順序: なし
     pub fn mapping_count(&self, process: ProcessId) -> Result<usize, Error> {
         Ok(self.processes.find(process, &self.lineage)?.space.maps.len())
     }
@@ -779,6 +1001,14 @@ impl Kernel {
 
     /// 権限を減らす変更に伴い、いま実行中のこのプロセスのスレッドを「古い世代」と数え、
     /// 中断を要求する。古い世代の実行が残っているかを返す。確保しない。
+    ///
+    /// # 契約
+    /// - 前: 権限を減らす変更を確定するところ
+    /// - 拒む: 実行中の記録とスレッドが食い違えば `Broken(RunOnePermit)`、プロセスが無ければ `Broken(ProcessTree)`。他は呼んだ関数の `Broken`
+    /// - 後: いま実行中のこのプロセスのスレッドを古い世代と数えて中断を一度ずつ求め、残っていればプロセスのスレッドを列から外す。残っているかを返す。確保しない @test(a_reducing_change_bars_the_process_until_old_runs_stop)
+    /// - 変える: self.threads, self.processes, self.ready, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 古い世代の実行が残る間はそのプロセスへ貸さない @inv(MEM-3) @inv(RUN-2) @tla(MemBarrier:StaleAreAsked)
     fn reduce(&mut self, process: ProcessId) -> Result<bool, Error> {
         let mut newly = 0u32;
         let mut at = 0usize;
@@ -810,6 +1040,14 @@ impl Kernel {
     }
 
     /// 古い世代の実行が無くなったので、保留していた参照を手放す。
+    ///
+    /// # 契約
+    /// - 前: `process` に古い世代の実行が残っていない
+    /// - 拒む: 記録が食い違えば `Broken(..)`
+    /// - 後: 保留していた実体の参照を全て手放し、使われなくなった実体を回収する @test(unmapping_the_same_backing_again_and_again_holds_it_once)
+    /// - 変える: self.processes, self.backings, self.backing_bytes, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 保留は古い世代の実行が残る間だけ @inv(MEM-1) @tla(MemBarrier:LimboOnlyBehind)
     pub(crate) fn flush_limbo(&mut self, process: ProcessId) -> Result<(), Error> {
         loop {
             let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
@@ -821,6 +1059,14 @@ impl Kernel {
     }
 
     /// 終了するプロセスのマッピングをすべて外す。スレッドはもう無いので保留は要らない。
+    ///
+    /// # 契約
+    /// - 前: `process` は終了し、スレッドも保留も無い
+    /// - 拒む: 保留が残っていれば `Broken(MemBarrier)`。他は記録の食い違いの `Broken`
+    /// - 後: マッピングが全て外れ、使われなくなった実体を回収する。確保しない @test(process_exit_releases_holds_and_mappings)
+    /// - 変える: self.processes, self.backings, self.backing_bytes, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 終了したプロセスはマッピングを持たない @inv(PROC-1) @inv(MEM-1)
     pub(crate) fn clear_space(&mut self, process: ProcessId) -> Result<(), Error> {
         loop {
             let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
@@ -838,12 +1084,27 @@ impl Kernel {
     }
 
     /// 保持を一つ外す。プロセス側の記録は呼び出し側が既に減らしている。
+    ///
+    /// # 契約
+    /// - 前: プロセス側の保持の記録は呼んだ側が減らしてある
+    /// - 拒む: 実体が無いか保持が 0 なら `Broken(MemBackingAlive)`
+    /// - 後: 保持が一つ減り、使われなくなった実体は回収される @test(a_mapped_backing_outlives_its_last_hold)
+    /// - 変える: self.backings, self.backing_bytes, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 使用中の実体を解放しない @inv(MEM-1)
     pub(crate) fn drop_backing_hold(&mut self, backing: BackingId) -> Result<(), Error> {
         let entry = self.backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
         entry.holds = entry.holds.checked_sub(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
         self.reclaim_backing_if_unused(backing)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 実体が無いか合計が食い違えば `Broken(MemBackingAlive)`
+    /// - 後: 保持・マッピング・保留・運ばれている保持が全て 0 なら記録を消して `BackingReclaimed` を出し、そうでなければ何もしない @test(a_mapped_backing_outlives_its_last_hold)
+    /// - 変える: self.backings, self.backing_bytes, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 使用中の実体を解放せず、回収の通知は一度だけ @inv(MEM-1) @inv(FX-1)
     pub(crate) fn reclaim_backing_if_unused(&mut self, backing: BackingId) -> Result<(), Error> {
         let entry = self.backings.get(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
         if entry.holds != 0 || entry.maps != 0 || entry.limbo != 0 || entry.transit != 0 {

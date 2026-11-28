@@ -29,6 +29,10 @@ pub enum Start {
 }
 
 impl TryClone for Run {
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 待機の対象の列を写す容量が取れなければ `Exhausted(..)`
+    /// - 後: 等しい実行の状態
     fn try_clone(&self) -> Result<Run, Error> {
         Ok(match self {
             Run::Ready => Run::Ready,
@@ -42,6 +46,10 @@ impl TryClone for Run {
 }
 
 impl TryClone for Thread {
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 待機の対象の列を写す容量が取れなければ `Exhausted(..)`
+    /// - 後: 使い回しの列の容量の他は等しい記録 (使い回しの列は空)
     fn try_clone(&self) -> Result<Thread, Error> {
         // 使い回すための容量は写さない (写しから復元したスレッドは、最初の待機で確保し直す)。
         let Thread { process, exit_signal, run, suspend, kill, run_gen, executed, priority, turn, queued, spare: _ } = self;
@@ -117,6 +125,15 @@ pub(crate) struct Thread {
 
 impl Kernel {
     /// スレッドと、その終了時に数が 1 になる資源を作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。プロセスのスレッドが割り当てに達していれば `Exhausted(ProcessThreads)`。表・実行待ちの列・`Effect` の席が取れなければ `Exhausted(..)` @test(limits_are_refusals) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
+    /// - 後: `process` に属する新しいスレッドと、終了時に数が 1 になる資源を返す。`Start::Ready` なら実行待ちの列に入り、`Start::Suspended` なら停止要求を一つ持つ @test(process_is_created_run_exited_and_reclaimed) @test(suspension_combines_with_every_run_state)
+    /// - 変える: self.processes, self.threads, self.objects, self.ready, self.seq, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 終了の通知 `ThreadExited` と資源の破棄の席を、作るときに予約する @test(a_full_effect_queue_refuses_before_accepting)
+    /// - 不変: プロセスとスレッドの所属は相互に一致する @inv(PROC-1) @inv(RUN-2) @inv(OBJ-1) @inv(FX-1)
     pub fn create_thread(&mut self, process: ProcessId, start: Start) -> Result<ThreadCreated, Error> {
         let owner = self.alive_mut(process)?;
         if u64::try_from(owner.threads.len()).unwrap_or(u64::MAX) >= u64::from(owner.quota.threads()) {
@@ -156,6 +173,15 @@ impl Kernel {
     }
 
     /// サービス中のスレッドを実行待ちへ戻す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、サービス中でなければ `Refused(NotServicing)` @test(continue_requires_a_servicing_thread)
+    /// - 後: スレッドが実行待ちになり、停止要求が無ければ列の末尾に入る @test(continue_requires_a_servicing_thread) @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
+    /// - 変える: self.threads, self.ready, self.seq
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 同じ優先度のスレッドは実行待ちになった順に貸す @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
+    /// - 不変: 列はいま貸せるスレッドをちょうど一度ずつ含む @inv(RUN-2)
     pub fn continue_thread(&mut self, thread: ThreadId) -> Result<(), Error> {
         let entry = self.threads.find_mut(thread, &self.lineage)?;
         if entry.run != Run::Servicing {
@@ -168,6 +194,15 @@ impl Kernel {
     /// 停止要求を一つ増やす。増やす前の数を返す。
     ///
     /// 実行中のスレッドには中断を要求する。止まるのは実行権が返った時点である。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、停止要求の数が溢れれば `Refused(SuspendOverflow)` @test(a_foreign_id_is_refused_in_every_position)
+    /// - 後: 増やす前の数を返し、停止要求が一つ増える。実行待ちなら列から外れ、実行中なら中断を一度だけ要求する @test(suspension_combines_with_every_run_state) @test(a_second_suspension_of_a_waiting_to_run_thread_only_counts)
+    /// - 変える: self.threads, self.ready, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 実行中のスレッドが止まるのは実行権が返った時点 @test(each_stop_reason_decides_where_the_thread_goes)
+    /// - 不変: 停止要求のあるスレッドは列に無い @inv(RUN-2) @inv(FX-1)
     pub fn suspend_thread(&mut self, thread: ThreadId) -> Result<u32, Error> {
         let entry = self.threads.find_mut(thread, &self.lineage)?;
         let previous = entry.suspend;
@@ -182,6 +217,15 @@ impl Kernel {
     }
 
     /// 停止要求を一つ減らす。減らす前の数を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、停止要求が無ければ `Refused(NotSuspended)` @test(suspension_combines_with_every_run_state)
+    /// - 後: 減らす前の数を返し、停止要求が一つ減る。0 になった実行待ちのスレッドは列の末尾に入る @test(suspension_combines_with_every_run_state) @test(threads_held_back_by_old_runs_return_in_their_original_order)
+    /// - 変える: self.threads, self.ready, self.seq
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: なし
+    /// - 不変: 列はいま貸せるスレッドをちょうど一度ずつ含む @inv(RUN-2)
     pub fn unsuspend_thread(&mut self, thread: ThreadId) -> Result<u32, Error> {
         let entry = self.threads.find_mut(thread, &self.lineage)?;
         let previous = entry.suspend;
@@ -195,6 +239,15 @@ impl Kernel {
     /// スレッドを終了させる。実行中なら、実行権が返った時点で終了する。
     ///
     /// プロセスの最後のスレッドが終了すると、プロセスも同じ終了コードで終了する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign` @test(a_foreign_id_is_refused_in_every_position)
+    /// - 後: 実行中でなければすぐ終わり、待機・列から外れ、終了の資源の数が 1 になり `ThreadExited` を出す。最後のスレッドならプロセスも同じ終了コードで終わる。実行中なら終了を要求し、中断を一度だけ求める @test(terminating_a_blocked_thread_removes_its_wait) @test(process_is_created_run_exited_and_reclaimed) @test(each_stop_reason_decides_where_the_thread_goes)
+    /// - 変える: self.threads, self.processes, self.objects, self.ready, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 実行中のスレッドは実行権が返った時点で終わり、終わるのは一度だけ @test(each_stop_reason_decides_where_the_thread_goes) @tla(ProcessExit:KilledAreInterrupted)
+    /// - 不変: 終了したスレッドは所属・待機・列のどこにも残らない @inv(PROC-1) @inv(WAIT-1) @inv(RUN-1) @inv(RUN-2) @inv(OBJ-1) @inv(FX-1)
     pub fn terminate_thread(&mut self, thread: ThreadId, code: ExitCode) -> Result<(), Error> {
         let entry = self.threads.find_mut(thread, &self.lineage)?;
         match entry.run {
@@ -207,6 +260,12 @@ impl Kernel {
     }
 
     /// スレッドの実行の状態。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
+    /// - 後: 実行の状態 (実行待ち・実行中・サービス中・待機中) @test(suspension_combines_with_every_run_state)
+    /// - 順序: なし
     pub fn thread_phase(&self, thread: ThreadId) -> Result<ThreadPhase, Error> {
         let entry = self.threads.find(thread, &self.lineage)?;
         Ok(match entry.run {
@@ -218,21 +277,47 @@ impl Kernel {
     }
 
     /// 停止要求の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
+    /// - 後: 停止要求の数 @test(a_second_suspension_of_a_waiting_to_run_thread_only_counts)
+    /// - 順序: なし
     pub fn suspend_count(&self, thread: ThreadId) -> Result<u32, Error> {
         Ok(self.threads.find(thread, &self.lineage)?.suspend)
     }
 
     /// スレッドが所属するプロセス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
+    /// - 後: スレッドが所属するプロセス @test(continue_requires_a_servicing_thread)
+    /// - 順序: なし
     pub fn process_of(&self, thread: ThreadId) -> Result<ProcessId, Error> {
         Ok(self.threads.find(thread, &self.lineage)?.process)
     }
 
     /// スレッドが実行した量の累計。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
+    /// - 後: 実行した量の累計 @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
+    /// - 順序: 値は減らない @test(every_property_holds_for_any_operation_sequence)
     pub fn executed(&self, thread: ThreadId) -> Result<u64, Error> {
         Ok(self.threads.find(thread, &self.lineage)?.executed)
     }
 
     /// 実行中のスレッドの worker へ中断を要求する。一度の実行につき一度だけ出す。
+    ///
+    /// # 契約
+    /// - 前: 中断の `Effect` の席は実行権を貸すときに予約してある
+    /// - 拒む: `thread` が無ければ `Broken(RunOnePermit)`
+    /// - 後: 実行中でまだ中断を求めていなければ、求めた印を付けて `Interrupt` を一度出す。他の状態なら何もしない @test(an_interrupt_reaches_the_running_worker_without_the_lock)
+    /// - 変える: self.threads, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 一度の実行につき中断は一度だけ出す @inv(RUN-1) @inv(FX-1)
     pub(crate) fn interrupt(&mut self, thread: ThreadId) -> Result<(), Error> {
         let entry = self.threads.get_mut(thread).ok_or(Error::Broken(Invariant::RunOnePermit))?;
         let run = crate::sched::RunGen::new(entry.run_gen);
@@ -248,6 +333,14 @@ impl Kernel {
     }
 
     /// 実行中でないスレッドを終了させ、記録を回収する。
+    ///
+    /// # 契約
+    /// - 前: `thread` は実行中でない
+    /// - 拒む: `thread` が無いか実行中なら `Broken(RunOnePermit)`。所属の記録が食い違えば `Broken(ProcessTree)`。他は呼んだ関数の `Broken`
+    /// - 後: スレッドの記録を消し、列・待機から外し、終了の資源を立てて固定を外し、`ThreadExited` を出す。最後のスレッドならプロセスを終わらせる @test(terminating_a_blocked_thread_removes_its_wait) @test(process_is_created_run_exited_and_reclaimed)
+    /// - 変える: self.threads, self.processes, self.objects, self.ready, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
+    /// - 失敗: 何も変えない
+    /// - 不変: 終了したスレッドは所属・待機・列のどこにも残らない @inv(PROC-1) @inv(WAIT-1) @inv(RUN-2) @inv(OBJ-1) @inv(FX-1)
     pub(crate) fn exit_thread_now(&mut self, thread: ThreadId, code: ExitCode) -> Result<(), Error> {
         if matches!(self.threads.get(thread).map(|entry| &entry.run), Some(Run::Running { .. }) | None) {
             return Err(Error::Broken(Invariant::RunOnePermit));

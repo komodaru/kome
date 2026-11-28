@@ -925,6 +925,16 @@ pub const RULES: &[Rule] = &[
             |repo| repo.append(CONTRACTS_PENDING, "crates/kome/src/time.rs"),
             // 知らない条項。
             |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 後: 要素の数\n", "    /// - 後: 要素の数\n    /// - 備考: 速い\n", 1)),
+            // 貸す関数 (`&mut` を返す) が、それ自身でも書き込む。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("        self.items.get_mut(at)\n", "        self.items.truncate(at.saturating_add(1));\n        self.items.get_mut(at)\n", 1)),
+            // `get_mut(..).ok_or(..)?.欄 = ..` の書き込みを「変える」から落とす。
+            |repo| repo.edit("crates/kome/src/timer.rs", |text| text.replacen("    /// - 変える: self.timers, self.due, self.seq\n", "    /// - 変える: self.due, self.seq\n", 1)),
+            // `match` の枝が貸した引数 (`buffer.get_mut(..)`) への書き込みを「変える」から落とす。
+            |repo| repo.edit("crates/kome/src/ipc.rs", |text| text.replacen("    /// - 変える: buffer, self.channels,", "    /// - 変える: self.channels,", 1)),
+            // 試験の中の補助の関数 (`#[test]` の無い関数) を証拠にする。
+            |repo| repo.edit("crates/kome/src/object.rs", |text| text.replacen("最初の数の新しい資源を返す @test(a_satisfied_wait_does_not_register)", "最初の数の新しい資源を返す @test(semaphore)", 1)),
+            // 別名 (`let owner = self.alive_mut(..)?`) の型から呼んだ関数を見つけ、その失敗の約束を使う。
+            |repo| repo.edit("crates/kome/src/process.rs", |text| text.replacen("    /// - 失敗: 何も変えない @test(holdings_limit_counts_kinds_not_references)\n", "    /// - 失敗: 変えうる self.list — 試験のための誤り\n", 1)),
         ],
     },
 ];

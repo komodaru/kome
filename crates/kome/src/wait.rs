@@ -62,6 +62,10 @@ pub enum WaitStart {
 }
 
 impl TryClone for Wait {
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 対象の列を写す容量が取れなければ `Exhausted(..)`
+    /// - 後: 対象・成立条件・期限・割り込みの扱いが等しい写し
     fn try_clone(&self) -> Result<Wait, Error> {
         let Wait { targets, mode, due, interruptible } = self;
         Ok(Wait { targets: targets.try_clone()?, mode: *mode, due: *due, interruptible: *interruptible })
@@ -82,6 +86,15 @@ impl Kernel {
     ///
     /// 既に成立していれば消費して結果を返す。期限が現在以前なら時間切れを返す。
     /// どちらでもなければ登録し、スレッドは待機中になる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、サービス中でなければ `Refused(NotServicing)`。対象が上限より多ければ `Exhausted(WaitTargets)`、対象が生きていなければ `Stale`/`Foreign`、固定の数が溢れれば `Exhausted(Pins)`、同じ対象が二度あれば `Refused(DuplicateTarget)`。列・期限・`Effect` の席が取れなければ `Exhausted(..)` @test(wait_validates_before_changing_anything) @test(limits_are_refusals)
+    /// - 後: 成立していれば対象を消費して `Done` を返す。期限が過ぎていれば `Done(TimedOut)`。どちらでもなければ対象と期限に登録して `Blocked` を返し、結果は `WaitDone` で一度だけ届く @test(a_satisfied_wait_does_not_register) @test(wait_all_takes_everything_at_once_or_nothing) @test(a_wait_times_out_exactly_once_at_its_deadline)
+    /// - 変える: self.threads, self.objects, self.due, self.seq, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(wait_validates_before_changing_anything)
+    /// - 順序: 同じ資源を待つ待機は登録順に起き、同じ時刻の期限は登録順に来る @test(waiters_are_woken_in_registration_order) @test(same_instant_deadlines_fire_in_registration_order)
+    /// - 不変: 登録は対象・期限と一対一で、成立した待機を登録したまま残さない @inv(WAIT-1) @inv(WAIT-2) @inv(TIME-1) @inv(OBJ-1) @inv(FX-1)
     pub fn wait(
         &mut self,
         thread: ThreadId,
@@ -146,6 +159,15 @@ impl Kernel {
     /// 割り込みを受け付ける待機を中断する。スレッドはサービス中に戻る。
     ///
     /// 結果 ([`WaitOutcome::Interrupted`]) はこの呼び出しの成功で確定し、`Effect` は出さない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、待機中でなければ `Refused(NotWaiting)`、割り込みを受け付けない待機なら `Refused(NotInterruptible)` @test(only_interruptible_waits_are_interrupted)
+    /// - 後: 待機の登録が対象・期限・固定から外れ、スレッドはサービス中に戻り、`WaitDone` の席を返す @test(only_interruptible_waits_are_interrupted) @test(a_closed_object_lives_until_its_waiters_leave)
+    /// - 変える: self.threads, self.objects, self.due, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 中断した待機に `WaitDone` は届かない @test(every_property_holds_for_any_operation_sequence)
+    /// - 不変: 待機の結果は一つだけ確定する @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1) @inv(FX-1)
     pub fn interrupt_wait(&mut self, thread: ThreadId) -> Result<(), Error> {
         let entry = self.threads.find_mut(thread, &self.lineage)?;
         match &entry.run {
@@ -162,6 +184,11 @@ impl Kernel {
     }
 
     /// いま成立しているなら、その結果。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 対象が無ければ `Broken(WaitOnce)`
+    /// - 後: 「どれか一つ」なら数が 1 以上の最初の対象の位置、「すべて」なら対象が一つ以上あり全ての数が 1 以上のとき `AllSignaled`。成立していなければ `None` @test(wait_all_takes_everything_at_once_or_nothing) @test(a_pure_sleep_ends_only_by_time)
     pub(crate) fn evaluate(&self, targets: &[ObjectId], mode: WaitMode) -> Result<Option<WaitOutcome>, Error> {
         let mut first = None;
         let mut all = !targets.is_empty();
@@ -180,6 +207,14 @@ impl Kernel {
     }
 
     /// 成立した待機が対象の数を消費する。
+    ///
+    /// # 契約
+    /// - 前: `outcome` は `targets` について `evaluate` が返した結果
+    /// - 拒む: 対象が無いか、消費する対象の数が 0 なら `Broken(WaitOnce)`
+    /// - 後: 成立に使った対象のうち、消費する資源の数が一つずつ減る @test(wait_all_takes_everything_at_once_or_nothing) @test(a_satisfied_wait_does_not_register)
+    /// - 変える: self.objects
+    /// - 失敗: 何も変えない
+    /// - 不変: 消費は成立に使った対象だけに及ぶ @inv(WAIT-1)
     fn consume(&mut self, targets: &[ObjectId], outcome: WaitOutcome) -> Result<(), Error> {
         let chosen = match outcome {
             WaitOutcome::Signaled { index } => {
@@ -202,6 +237,14 @@ impl Kernel {
     }
 
     /// 待機の登録を、対象の待機列・期限の列・固定から外す。確保しない。
+    ///
+    /// # 契約
+    /// - 前: `wait` は `thread` の登録済みの待機
+    /// - 拒む: 対象の待機列や期限の列に登録が無ければ `Broken(WaitOnce)` か `Broken(DueList)`、固定が食い違えば `Broken(..)`
+    /// - 後: 待機が対象の待機列・期限の列・固定のどこにも残らない。確保しない @test(terminating_a_blocked_thread_removes_its_wait) @test(a_closed_object_lives_until_its_waiters_leave)
+    /// - 変える: self.objects, self.due, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 登録は対象・期限と一対一 @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1)
     pub(crate) fn detach_wait(&mut self, thread: ThreadId, wait: &Wait) -> Result<(), Error> {
         for target in wait.targets.iter() {
             let object = self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?;
@@ -217,6 +260,14 @@ impl Kernel {
     }
 
     /// 登録済みの待機の結果を確定する。スレッドはサービス中に戻る。
+    ///
+    /// # 契約
+    /// - 前: `outcome` は `thread` の待機について成立した結果か時間切れ
+    /// - 拒む: `thread` が待機中でなければ `Broken(WaitOnce)`。他は呼んだ関数の `Broken`
+    /// - 後: 対象を消費し、`WaitDone` を予約した席で出し、登録を外して、スレッドがサービス中に戻る @test(waiters_are_woken_in_registration_order) @test(a_wait_times_out_exactly_once_at_its_deadline)
+    /// - 変える: self.threads, self.objects, self.due, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 待機の結果は一つだけ確定し、その通知は対象の破棄の通知より先に出る @inv(WAIT-1) @inv(FX-1)
     pub(crate) fn finish_wait(&mut self, thread: ThreadId, outcome: WaitOutcome) -> Result<(), Error> {
         let entry = self.threads.get_mut(thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
         if !matches!(entry.run, Run::Blocked(_)) {
@@ -233,6 +284,14 @@ impl Kernel {
     }
 
     /// 終わった待機の対象の列を空にして、スレッドに残す。次の待機が、その容量を使い回す。
+    ///
+    /// # 契約
+    /// - 前: `wait` は `thread` が終えた待機
+    /// - 拒む: `thread` が無ければ `Broken(WaitOnce)`
+    /// - 後: 待機の対象の列を空にして、その容量を `thread` の使い回しの列にする @test(a_thread_reuses_the_room_of_its_earlier_wait)
+    /// - 変える: self.threads
+    /// - 失敗: 何も変えない
+    /// - 不変: 使い回しの列は空 @inv(WAIT-1)
     fn keep_spare(&mut self, thread: ThreadId, wait: Wait) -> Result<(), Error> {
         let Wait { mut targets, mode: _, due: _, interruptible: _ } = wait;
         targets.clear();
@@ -241,6 +300,14 @@ impl Kernel {
     }
 
     /// 資源の数が変わった後、その資源を待つ待機を登録順に評価して確定する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 待機列のスレッドが無いか待機中でなければ `Broken(WaitOnce)`。他は呼んだ関数の `Broken`
+    /// - 後: `object` が残っていれば、その数が 0 になるか待機列の終わりまで、成立した待機を登録順に確定する @test(waiters_are_woken_in_registration_order) @test(a_closed_object_lives_until_its_waiters_leave)
+    /// - 変える: self.threads, self.objects, self.due, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2) @inv(WAIT-1)
     pub(crate) fn settle(&mut self, object: ObjectId) -> Result<(), Error> {
         let mut at = 0usize;
         loop {

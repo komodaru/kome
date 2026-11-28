@@ -43,6 +43,10 @@ pub struct SignalSpec {
 
 impl SignalSpec {
     /// 0 から始まり `max` を超えない数を持つ資源。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 待機の扱いが `mode`、最初の数が 0、上限が `max` の定義 @test(spec_must_be_consistent)
     #[must_use]
     pub const fn new(mode: SignalMode, max: u64) -> SignalSpec {
         SignalSpec { mode, initial: 0, max }
@@ -50,24 +54,40 @@ impl SignalSpec {
 
     /// 作った直後の数を `initial` にしたもの。上限と並べて一度に渡す形にしないのは、同じ型の数が
     /// 二つ並ぶと、取り違えてもコンパイルが通るからである。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 最初の数だけを `initial` にした定義 @test(an_initial_count_may_equal_the_maximum)
     #[must_use]
     pub const fn starting_at(self, initial: u64) -> SignalSpec {
         SignalSpec { initial, ..self }
     }
 
     /// 待機が成立したときに数を減らすか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 待機が成立したときの扱い @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn mode(&self) -> SignalMode {
         self.mode
     }
 
     /// 作った直後の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 作った直後の数 @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn initial(&self) -> u64 {
         self.initial
     }
 
     /// 数の上限。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数の上限 @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn max(&self) -> u64 {
         self.max
@@ -112,11 +132,18 @@ pub(crate) struct Object {
 }
 
 impl Object {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数が `spec` の最初の数で、保持が `handles`、固定が `pins`、待機者の無い資源
     pub(crate) const fn new(spec: SignalSpec, handles: u32, pins: u32) -> Object {
         Object { mode: spec.mode, count: spec.initial, max: spec.max, handles, pins, driven: false, waiters: List::new() }
     }
 
     /// 通信路の通知。数は 0 か 1 で、待機が成立しても変わらない。通信路が一つ固定する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数が `on` なら 1、でなければ 0 で、上限 1、固定 1 の、kome が数を決める資源
     pub(crate) const fn driven(on: bool) -> Object {
         Object { mode: SignalMode::Keep, count: if on { 1 } else { 0 }, max: 1, handles: 0, pins: 1, driven: true, waiters: List::new() }
     }
@@ -124,6 +151,15 @@ impl Object {
 
 impl Kernel {
     /// 待機可能な資源を作る。`process` が最初の保持者になる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 上限が 0 か最初の数が上限を超えれば `Refused(BadSignalSpec)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。保持の割り当て・資源の表・`Effect` の席が尽きれば `Exhausted(..)` @test(spec_must_be_consistent) @test(limits_are_refusals)
+    /// - 後: `process` が一つ保持する、数が最初の数の新しい資源を返す @test(a_satisfied_wait_does_not_register)
+    /// - 変える: self.objects, self.processes, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(a_full_effect_queue_refuses_before_accepting)
+    /// - 順序: 資源は保持と固定が全て外れたときに一度だけ `ObjectReclaimed` を出して消える @test(a_closed_object_lives_until_its_waiters_leave)
+    /// - 不変: 保持の数と保持者の数が一致する @inv(OBJ-1) @inv(FX-1)
     pub fn create_object(&mut self, process: ProcessId, spec: SignalSpec) -> Result<ObjectId, Error> {
         if spec.max == 0 || spec.initial > spec.max {
             return Err(Error::Refused(Refusal::BadSignalSpec));
@@ -140,6 +176,15 @@ impl Kernel {
     }
 
     /// `process` の保持を一つ増やす。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `object` か `process` が生きていなければ `Stale`/`Foreign`。保持の数が `u32` を超えれば `Refused(HoldOverflow)`。`process` の割り当てが尽きれば `Exhausted(..)`
+    /// - 後: `process` の保持と資源の保持の数が一つずつ増える @test(exit_signal_outlives_the_thread_while_someone_holds_it)
+    /// - 変える: self.objects, self.processes
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: なし
+    /// - 不変: 保持の数と保持者の数が一致する @inv(OBJ-1)
     pub fn retain_object(&mut self, process: ProcessId, object: ObjectId) -> Result<(), Error> {
         let limit = self.holdings_limit(process);
         let handles = self.objects.find(object, &self.lineage)?.handles;
@@ -151,6 +196,15 @@ impl Kernel {
     }
 
     /// `process` の保持を一つ減らす。保持も固定も無くなれば破棄する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `object` か `process` が生きていなければ `Stale`/`Foreign`。`process` が `object` を保持していなければ `Refused`
+    /// - 後: 保持が一つ減る。保持も固定も無くなれば資源を破棄し、`ObjectReclaimed` を出す @test(a_closed_object_lives_until_its_waiters_leave)
+    /// - 変える: self.objects, self.processes, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 待機者がいる間は固定が残るので、破棄は待機者が去った後になる @test(a_closed_object_lives_until_its_waiters_leave)
+    /// - 不変: 使用中の資源を破棄しない @inv(OBJ-1) @inv(FX-1)
     pub fn release_object(&mut self, process: ProcessId, object: ObjectId) -> Result<(), Error> {
         self.objects.find(object, &self.lineage)?;
         let owner = self.processes.find_mut(process, &self.lineage)?;
@@ -159,6 +213,15 @@ impl Kernel {
     }
 
     /// 数を変更し、成立した待機を登録順に確定する。変更前の数を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`。kome が数を決める資源なら `Refused(DrivenObject)`。新しい数が上限を超えれば `Refused(SignalOverflow)` @test(limits_are_refusals)
+    /// - 後: 変更前の数を返し、数を変え、成立した待機を登録順に確定する @test(waiters_are_woken_in_registration_order) @test(wait_all_takes_everything_at_once_or_nothing)
+    /// - 変える: self.objects, self.threads, self.due, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 成立した待機は登録順に起きる @test(waiters_are_woken_in_registration_order)
+    /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2) @inv(WAIT-1)
     pub fn signal(&mut self, object: ObjectId, op: SignalOp) -> Result<u64, Error> {
         let entry = self.objects.find_mut(object, &self.lineage)?;
         if entry.driven {
@@ -175,11 +238,25 @@ impl Kernel {
     }
 
     /// 現在の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`
+    /// - 後: 現在の数 @test(a_satisfied_wait_does_not_register)
+    /// - 順序: なし
     pub fn signal_count(&self, object: ObjectId) -> Result<u64, Error> {
         Ok(self.objects.find(object, &self.lineage)?.count)
     }
 
     /// 数を 1 増やす (上限で止まる)。kome 自身の通知 (タイマ、I/O、終了) に使う。
+    ///
+    /// # 契約
+    /// - 前: `object` は生きている (kome 自身の通知先として固定してある)
+    /// - 拒む: `object` が無ければ `Broken(ObjectRefs)`。待機の確定で内部の食い違いがあれば `Broken(..)`
+    /// - 後: 数が 1 増え (上限で止まる)、成立した待機を登録順に確定する
+    /// - 変える: self.objects, self.threads, self.due, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2)
     pub(crate) fn raise(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         entry.count = entry.count.saturating_add(1).min(entry.max);
@@ -187,6 +264,11 @@ impl Kernel {
     }
 
     /// `extra` 個の固定を追加できるか。受理前の検査。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`。固定の数が `u32` を超えるなら `Exhausted(Pins)`
+    /// - 後: `extra` 個の固定を足せる
     pub(crate) fn can_pin(&self, object: ObjectId, extra: u32) -> Result<(), Error> {
         let entry = self.objects.find(object, &self.lineage)?;
         entry.pins.checked_add(extra).map(|_| ()).ok_or(Error::Exhausted(Resource::Pins))
@@ -194,6 +276,11 @@ impl Kernel {
 
     /// kome が数を増やす通知先 (タイマ、I/O) として、`extra` 個の固定を追加できるか。
     /// 数を kome が中身から決める資源 (通信路の通知) は、通知先にできない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`。kome が数を決める資源なら `Refused(DrivenObject)`。固定の数が `u32` を超えるなら `Exhausted(Pins)`
+    /// - 後: `object` を kome が数を増やす通知先にでき、`extra` 個の固定を足せる
     pub(crate) fn can_notify(&self, object: ObjectId, extra: u32) -> Result<(), Error> {
         if self.objects.find(object, &self.lineage)?.driven {
             return Err(Error::Refused(Refusal::DrivenObject));
@@ -202,6 +289,14 @@ impl Kernel {
     }
 
     /// 固定を一つ追加する。[`Kernel::can_pin`] で確かめた後に呼ぶ。
+    ///
+    /// # 契約
+    /// - 前: `can_pin(object, 1)` が成功した
+    /// - 拒む: `object` が無いか固定の数が `u32` を超えれば `Broken(ObjectRefs)`
+    /// - 後: 固定が一つ増える
+    /// - 変える: self.objects
+    /// - 失敗: 何も変えない
+    /// - 不変: 固定の数と固定している者の数が一致する @inv(OBJ-1)
     pub(crate) fn pin(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         entry.pins = entry.pins.checked_add(1).ok_or(Error::Broken(Invariant::ObjectRefs))?;
@@ -209,6 +304,14 @@ impl Kernel {
     }
 
     /// 固定を一つ外す。保持も固定も無くなれば破棄する。
+    ///
+    /// # 契約
+    /// - 前: `object` を固定している者が一つ外す
+    /// - 拒む: `object` が無いか固定が無ければ `Broken(ObjectRefs)`。破棄で内部の食い違いがあれば `Broken(..)`
+    /// - 後: 固定が一つ減る。保持も固定も無くなれば破棄し、`ObjectReclaimed` を出す
+    /// - 変える: self.objects, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 固定の数と固定している者の数が一致する @inv(OBJ-1)
     pub(crate) fn unpin(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         entry.pins = entry.pins.checked_sub(1).ok_or(Error::Broken(Invariant::ObjectRefs))?;
@@ -216,12 +319,27 @@ impl Kernel {
     }
 
     /// 保持を一つ外す。プロセス側の記録は呼び出し側が既に減らしている。
+    ///
+    /// # 契約
+    /// - 前: プロセス側の保持の記録は呼ぶ側が既に減らしてある
+    /// - 拒む: `object` が無いか保持が無ければ `Broken(ObjectRefs)`。破棄で内部の食い違いがあれば `Broken(..)`
+    /// - 後: 保持が一つ減る。保持も固定も無くなれば破棄し、`ObjectReclaimed` を出す
+    /// - 変える: self.objects, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 保持の数と保持者の数が一致する @inv(OBJ-1)
     pub(crate) fn drop_handle(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         entry.handles = entry.handles.checked_sub(1).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         self.reclaim_object_if_unused(object)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `object` が無ければ `Broken(ObjectRefs)`。保持も固定も無いのに待機者が残っていれば `Broken(WaitOnce)`。`Effect` の席が予約されていなければ `Broken(EffectsKept)`
+    /// - 後: 保持も固定も無ければ資源を破棄して `ObjectReclaimed` を出す。あれば何もしない
+    /// - 変える: self.objects, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 使用中の資源を破棄しない @inv(OBJ-1) @inv(FX-1)
     fn reclaim_object_if_unused(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         if entry.handles != 0 || entry.pins != 0 {

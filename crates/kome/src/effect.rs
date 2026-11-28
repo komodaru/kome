@@ -87,18 +87,30 @@ pub struct Completion {
 
 impl Completion {
     /// `instance` の `Kernel` が出した要求への応答を作る。
+    ///
+    /// # 契約
+    /// - 前: `instance` は応答する要求を出した `Kernel` の実行インスタンス @caller
+    /// - 後: `instance` と `kind` がそれぞれの値を返す応答 @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn new(instance: InstanceId, kind: CompletionKind) -> Completion {
         Completion { instance, kind }
     }
 
     /// 応答先の実行インスタンス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 応答先の実行インスタンス @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn instance(&self) -> InstanceId {
         self.instance
     }
 
     /// 応答の内容。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 応答の内容 @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn kind(&self) -> CompletionKind {
         self.kind
@@ -144,6 +156,10 @@ pub(crate) struct Seats {
 /// `u32` を `u64` に広げる。値は変わらない。
 ///
 /// Flux は `u64::from` の結果を知らないので、ここだけは確かめずに信じる (`docs/flux.md`)。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 同じ値の `u64` @flux
 #[cfg_attr(flux, flux::trusted)]
 #[cfg_attr(flux, flux::spec(fn(value: u32) -> u64[value]))]
 fn wide(value: u32) -> u64 {
@@ -151,18 +167,30 @@ fn wide(value: u32) -> u64 {
 }
 
 impl Seats {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 予約が 0 で上限が `limit` の勘定 @flux
     #[cfg_attr(flux, flux::spec(fn(limit: u32) -> Seats[0, limit]))]
     pub(crate) const fn new(limit: u32) -> Seats {
         Seats { promised: 0, limit }
     }
 
     /// キューに `queued` 個あるときに使っている席の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `queued + promised` (`u64` を超えるなら `u64::MAX`) @flux
     #[cfg_attr(flux, flux::spec(fn(&Seats[@seats], queued: u64) -> u64{used: (queued + seats.promised <= u64::MAX => used == queued + seats.promised) && (queued + seats.promised > u64::MAX => used == u64::MAX)}))]
     fn used(&self, queued: u64) -> u64 {
         queued.saturating_add(wide(self.promised))
     }
 
     /// キューに `queued` 個あるとき、あと `count` 個を予約できるか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `queued + promised + count` が上限を超えれば `Exhausted(Effects)`
+    /// - 後: あと `count` 個を予約できる @flux @kani(seats_never_promise_beyond_the_limit)
     #[cfg_attr(flux, flux::spec(fn(&Seats[@seats], queued: u64, count: u32) -> Result<(), Error>[queued + seats.promised + count <= seats.limit]))]
     pub(crate) fn room_for(&self, queued: u64, count: u32) -> Result<(), Error> {
         if self.used(queued).saturating_add(wide(count)) > wide(self.limit) {
@@ -172,6 +200,13 @@ impl Seats {
     }
 
     /// `count` 個の席を予約する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `room_for` と同じ条件で `Exhausted(Effects)`。予約数が `u32` を超えれば `Broken(EffectsKept)`
+    /// - 後: 予約が `count` 増える。上限は超えない @flux @kani(seats_never_promise_beyond_the_limit)
+    /// - 変える: self.promised
+    /// - 失敗: 何も変えない @flux
     #[cfg_attr(flux, flux::spec(fn(self: &strg Seats[@seats], queued: u64, count: u32) -> Result<(), Error>[queued + seats.promised + count <= seats.limit] ensures self: Seats[if queued + seats.promised + count <= seats.limit { seats.promised + count } else { seats.promised }, seats.limit]))]
     pub(crate) fn promise(&mut self, queued: u64, count: u32) -> Result<(), Error> {
         self.room_for(queued, count)?;
@@ -180,6 +215,13 @@ impl Seats {
     }
 
     /// 使わなかった予約を返す。予約した `Effect` を出すときも、その一席をここで返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `count` が予約数より多ければ `Broken(EffectsKept)`
+    /// - 後: 予約が `count` 減る @flux @kani(seats_return_only_what_was_promised)
+    /// - 変える: self.promised
+    /// - 失敗: 何も変えない @flux
     #[cfg_attr(flux, flux::spec(fn(self: &strg Seats[@seats], count: u32) -> Result<(), Error>[count <= seats.promised] ensures self: Seats[if count <= seats.promised { seats.promised - count } else { seats.promised }, seats.limit]))]
     pub(crate) fn forgo(&mut self, count: u32) -> Result<(), Error> {
         self.promised = self.promised.checked_sub(count).ok_or(Error::Broken(Invariant::EffectsKept))?;
@@ -193,16 +235,25 @@ impl Seats {
         self.room_for(0, count)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 予約数 @flux
     #[cfg_attr(flux, flux::spec(fn(&Seats[@seats]) -> u32[seats.promised]))]
     pub(crate) const fn promised(&self) -> u32 {
         self.promised
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 上限 @flux
     #[cfg_attr(flux, flux::spec(fn(&Seats[@seats]) -> u32[seats.limit]))]
     pub(crate) const fn limit(&self) -> u32 {
         self.limit
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `queued + promised <= limit` のときちょうど真 @flux
     #[cfg_attr(flux, flux::spec(fn(&Seats[@seats], queued: u64) -> bool[queued + seats.promised <= seats.limit]))]
     pub(crate) fn within_limit(&self, queued: u64) -> bool {
         self.used(queued) <= wide(self.limit)
@@ -218,6 +269,11 @@ pub(crate) struct Effects {
 
 impl Effects {
     /// 上限ぶんの容量を先に確保して作る。以後の `emit` は確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 上限ぶんのキューを確保できなければ `Exhausted(HostMemory)`
+    /// - 後: 空で予約も無く、上限ぶんの容量を確保したキュー。以後の `emit` は確保しない
     pub(crate) fn new(limit: u32) -> Result<Effects, Error> {
         let mut queue = Queue::new();
         let total = usize::try_from(limit).map_err(|_| Error::Exhausted(Resource::HostMemory))?;
@@ -225,47 +281,95 @@ impl Effects {
         Ok(Effects { queue, seats: Seats::new(limit) })
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: キューの中の数 (`u64` に収まらなければ `u64::MAX`)
     fn in_queue(&self) -> u64 {
         u64::try_from(self.queue.len()).unwrap_or(u64::MAX)
     }
 
     /// `count` 個の席を予約する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: キューの数と予約と `count` の和が上限を超えれば `Exhausted(Effects)`
+    /// - 後: 予約が `count` 増える @kani(effects_emit_exactly_what_was_promised)
+    /// - 変える: self.seats
+    /// - 失敗: 何も変えない
+    /// - 不変: 予約とキューの数の和は上限以下 @inv(FX-1)
     pub(crate) fn promise(&mut self, count: u32) -> Result<(), Error> {
         self.seats.promise(self.in_queue(), count)
     }
 
     /// 使わなかった予約を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `count` が予約数より多ければ `Broken(EffectsKept)`
+    /// - 後: 予約が `count` 減る
+    /// - 変える: self.seats
+    /// - 失敗: 何も変えない
     pub(crate) fn forgo(&mut self, count: u32) -> Result<(), Error> {
         self.seats.forgo(count)
     }
 
     /// 予約済みの `Effect` を出す。
+    ///
+    /// # 契約
+    /// - 前: `effect` の席を前もって `promise` で予約してある
+    /// - 拒む: 予約が無ければ `Broken(EffectsKept)`。容量が予約と食い違えば `Broken(EffectsKept)`
+    /// - 後: `effect` がキューの末尾に入り、予約が一つ減る。確保しない @kani(effects_emit_exactly_what_was_promised)
+    /// - 変える: self.seats, self.queue
+    /// - 失敗: 変えうる self.seats — 容量が予約と食い違う `Broken` のときだけ、予約を一つ失う
+    /// - 不変: 受理済みの操作の `Effect` を失わない @inv(FX-1)
     pub(crate) fn emit(&mut self, effect: Effect) -> Result<(), Error> {
         self.seats.forgo(1)?;
         self.queue.push_back_within(effect).map_err(|_| Error::Broken(Invariant::EffectsKept))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` 番目が無ければ `None`
+    /// - 後: 取り出していない `at` 番目の `Effect`
     pub(crate) fn peek(&self, at: usize) -> Option<Effect> {
         self.queue.get(at).copied()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: キューが空なら `None`
+    /// - 後: 最も古い `Effect` を取り除いて返す
+    /// - 変える: self.queue
     pub(crate) fn poll(&mut self) -> Option<Effect> {
         self.queue.pop_front()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 予約数
     pub(crate) fn promised(&self) -> u32 {
         self.seats.promised()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: キューの中の数
     pub(crate) fn queued(&self) -> usize {
         self.queue.len()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: キューの数と予約の和が上限以下のときちょうど真
     pub(crate) fn within_limit(&self) -> bool {
         self.seats.within_limit(self.in_queue())
     }
 
     /// 上限ぶんの `Effect` を確保なしで出せる容量があるか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: キューの容量が上限以上のときちょうど真 @test(audit_names_every_violation_it_can_report)
     pub(crate) fn reserved(&self) -> bool {
         usize::try_from(self.seats.limit()).is_ok_and(|limit| self.queue.capacity() >= limit)
     }
