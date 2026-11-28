@@ -2188,6 +2188,54 @@ fn readers_and_writers_wait_on_the_channel() {
     ok!(k, k.release_io(io));
 }
 
+/// 通信路を一つ作り、スレッドが「読める」と「書ける」の両方を待っている状態。
+fn waiting_for_both_ends(spec: ChannelSpec) -> (Kernel, ProcessId, ThreadId, ChannelCreated) {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (both, _) = thread(&mut k, p);
+    let made = ok!(k, k.create_channel(p, spec));
+    assert_eq!(trap(&mut k, W0), both);
+    assert_eq!(wait_for_both_ends(&mut k, both, &made), WaitStart::Blocked);
+    (k, p, both, made)
+}
+
+fn wait_for_both_ends(k: &mut Kernel, thread: ThreadId, made: &ChannelCreated) -> WaitStart {
+    let started = k.wait(thread, &[made.readable(), made.writable()], WaitMode::All, Deadline::Never, Interruptible::No);
+    ok!(k, started)
+}
+
+/// 読める通知と書ける通知の両方を待つ。二つの通知は、通信路の中身が変わった後の値を揃えてから判定する。
+/// 片方だけ新しい値で判定すると、どの時点でも成り立っていない「両方」が成立してしまう。
+#[test]
+fn waiting_for_both_ends_never_mixes_old_and_new_levels() {
+    let one = b"x".as_slice();
+    for (tight, roomy) in [
+        (ChannelSpec::stream(1), ChannelSpec::stream(2)),
+        (ChannelSpec::messages(1).each_up_to(8), ChannelSpec::messages(2).each_up_to(8)),
+    ] {
+        // 容量 1: 空なら書けるだけ、満杯なら読めるだけ。両方が成り立つ時点は無い。
+        let (mut k, p, _, made) = waiting_for_both_ends(tight);
+        let c = made.channel();
+        let levels = |k: &Kernel| (k.signal_count(made.readable()), k.signal_count(made.writable()));
+        assert_eq!(ok!(k, k.send(p, c, one, None)), Sent::Accepted(1));
+        assert_eq!((levels(&k), drain(&mut k)), ((Ok(1), Ok(0)), vec![]));
+        assert_eq!(take(&mut k, p, c, 8), Ok((one.to_vec(), None)));
+        assert_eq!((levels(&k), drain(&mut k)), ((Ok(0), Ok(1)), vec![]));
+
+        // 容量 2 に一つ入れば、読めて書ける。このときは成立する。
+        let (mut k, p, both, made) = waiting_for_both_ends(roomy);
+        let c = made.channel();
+        let done = vec![Effect::WaitDone { thread: both, outcome: WaitOutcome::AllSignaled }];
+        assert_eq!(ok!(k, k.send(p, c, one, None)), Sent::Accepted(1));
+        assert_eq!(drain(&mut k), done);
+        // 満杯から一つ取り出して、読めて書ける状態へ戻るときも成立する。
+        assert_eq!(ok!(k, k.send(p, c, one, None)), Sent::Accepted(1));
+        assert_eq!(wait_for_both_ends(&mut k, both, &made), WaitStart::Blocked);
+        assert_eq!(take(&mut k, p, c, 1), Ok((one.to_vec(), None)));
+        assert_eq!(drain(&mut k), done);
+    }
+}
+
 #[test]
 fn a_closed_end_is_seen_by_the_other_side() {
     let mut k = kernel();

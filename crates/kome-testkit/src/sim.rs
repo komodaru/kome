@@ -163,6 +163,14 @@ impl Probe {
     pub const NONE: Probe = Probe { enter: || {}, leave: || {} };
 }
 
+/// 登録した待機の、対象・成立の条件・期限。確定した結果が成り立ち得たかを確かめるのに使う。
+#[derive(Debug)]
+struct Waiting {
+    targets: Vec<ObjectId>,
+    mode: WaitMode,
+    deadline: Deadline,
+}
+
 struct Sim {
     k: Kernel,
     probe: Probe,
@@ -190,8 +198,8 @@ struct Sim {
     quotas: BTreeMap<ProcessId, (u32, u32, u64)>,
     /// I/O 要求を作ったプロセス。
     io_owner: BTreeMap<IoId, ProcessId>,
-    /// 登録中の待機と、その対象。
-    blocked: BTreeMap<ThreadId, Vec<ObjectId>>,
+    /// 登録中の待機。
+    blocked: BTreeMap<ThreadId, Waiting>,
     /// 増減を数えている「消費する資源」と、あるはずの数。タイマや I/O の通知先にしたものは外す。
     counted: BTreeMap<ObjectId, u64>,
     settled: BTreeSet<IoId>,
@@ -342,16 +350,54 @@ impl Sim {
         move |io| self.k.io_phase(*io).is_ok_and(|phase| phases.contains(&phase))
     }
 
-    /// 成立した待機が、数えている資源を消費したことを記録する。
-    fn consumed(&mut self, targets: &[ObjectId], outcome: WaitOutcome) -> Result<(), String> {
-        let chosen: &[ObjectId] = match outcome {
-            WaitOutcome::Signaled { index } => {
+    /// カーネルの数を読まずに分かる、資源が成立しているかどうか。数えている「消費する資源」は増減の
+    /// 合計から、通信路の通知は通信路のモデルから決まる。それ以外 (タイマや I/O が動かすもの) は分からない。
+    fn level(&self, object: ObjectId) -> Option<bool> {
+        if let Some(count) = self.counted.get(&object) {
+            return Some(*count > 0);
+        }
+        self.pipes.values().filter(|(pipe, ..)| !pipe.gone()).find_map(|(pipe, readable, writable)| {
+            if *readable == object {
+                Some(pipe.readable())
+            } else if *writable == object {
+                Some(pipe.writable())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// 待機 `wait` が `outcome` で確定してよいかを、操作が済んだ後のモデルで確かめ、数えている資源を
+    /// 消費したことを記録する。カーネルの最後の状態が正しくても、途中で出した結果が誤っていることが
+    /// あるので、結果そのものを見る。
+    fn consumed(&mut self, wait: &Waiting, outcome: WaitOutcome) -> Result<(), String> {
+        let targets = wait.targets.as_slice();
+        let chosen: &[ObjectId] = match (outcome, wait.mode) {
+            (WaitOutcome::Signaled { index }, WaitMode::Any) => {
                 let at = usize::try_from(index).map_err(|error| error.to_string())?;
                 targets.get(at..=at).ok_or("WAIT-1: 成立した対象の位置が対象の列の外にある")?
             }
-            WaitOutcome::AllSignaled => targets,
-            WaitOutcome::TimedOut | WaitOutcome::Interrupted => &[],
+            (WaitOutcome::AllSignaled, WaitMode::All) => targets,
+            (WaitOutcome::Signaled { .. }, WaitMode::All) | (WaitOutcome::AllSignaled, WaitMode::Any) => {
+                return Err(format!("WAIT-1: {:?} の待機が {outcome:?} で確定した", wait.mode));
+            }
+            (WaitOutcome::TimedOut, WaitMode::Any | WaitMode::All) => {
+                let now = self.k.now();
+                match wait.deadline {
+                    Deadline::At(at) if at <= now => &[],
+                    Deadline::At(_) | Deadline::Never => {
+                        return Err(format!("WAIT-1: 期限 {:?} の待機が、時刻 {now:?} に期限切れで確定した", wait.deadline));
+                    }
+                }
+            }
+            (WaitOutcome::Interrupted, WaitMode::Any | WaitMode::All) => &[],
         };
+        if let Some(low) = chosen.iter().find(|target| self.level(**target) == Some(false)) {
+            return Err(format!("WAIT-1: 成立していない {low:?} を対象に、待機が {outcome:?} で確定した (対象 {targets:?})"));
+        }
+        if chosen.len() > 1 && chosen.iter().any(|target| self.pipes.values().any(|(_, readable, writable)| readable == target || writable == target)) {
+            self.reached.insert("wait:all-on-channel");
+        }
         for target in chosen {
             if let Some(count) = self.counted.get_mut(target) {
                 *count = count.checked_sub(1).ok_or(format!("数が 0 の {target:?} で待機が成立した"))?;
@@ -377,12 +423,12 @@ impl Sim {
                 self.asked.insert(worker, thread);
             }
             Effect::WaitDone { thread, outcome } => {
-                let targets =
+                let wait =
                     self.blocked.remove(&thread).ok_or(format!("WAIT-1: 登録の無い待機が確定した: {effect:?}"))?;
                 if outcome == WaitOutcome::Interrupted {
                     return Err("WAIT-1: 中断の結果が Effect で届いた".into());
                 }
-                self.consumed(&targets, outcome)?;
+                self.consumed(&wait, outcome)?;
             }
             Effect::ThreadExited { thread, .. } => {
                 retire(&mut self.gone_threads, thread)?;
@@ -420,7 +466,7 @@ impl Sim {
                 }
                 // 終了したスレッドの待機は、終了の通知より先に外れている。
                 let waits = |thread: &ThreadId| self.k.thread_phase(*thread).is_ok();
-                if self.blocked.iter().any(|(thread, targets)| waits(thread) && targets.contains(&object)) {
+                if self.blocked.iter().any(|(thread, wait)| waits(thread) && wait.targets.contains(&object)) {
                     return Err(format!("OBJ-1: 待機の対象を破棄した: {object:?}"));
                 }
                 if self.k.signal_count(object) != Err(Error::Stale(Tag::Object)) {
@@ -477,6 +523,26 @@ impl Sim {
             self.on_effect(effect)?;
             self.effects.push(effect);
             at = at.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// 登録したままの待機は、操作が済んだ後のモデルで成立していない。成立しているのに確定して
+    /// いなければ、通知を取りこぼしている。対象のどれかの状態が分からない待機と、同じ対象を二度
+    /// 挙げた待機は見ない。
+    fn check_waits(&self) -> Result<(), String> {
+        for (thread, wait) in &self.blocked {
+            let mut seen = BTreeSet::new();
+            let plain = !wait.targets.is_empty() && wait.targets.iter().all(|target| seen.insert(*target));
+            let levels: Option<Vec<bool>> = wait.targets.iter().map(|target| self.level(*target)).collect();
+            let (Some(levels), true, true) = (levels, plain, self.k.thread_phase(*thread).is_ok()) else { continue };
+            let met = match wait.mode {
+                WaitMode::Any => levels.contains(&true),
+                WaitMode::All => !levels.contains(&false),
+            };
+            if met {
+                return Err(format!("WAIT-1: 成立している待機が確定していない: {thread:?} {wait:?} {levels:?}"));
+            }
         }
         Ok(())
     }
@@ -987,14 +1053,14 @@ impl Sim {
                 let interruptible = if r.flag() { Interruptible::Yes } else { Interruptible::No };
                 match self.k.wait(thread, &targets, mode, deadline, interruptible) {
                     Ok(WaitStart::Done(outcome)) => {
-                        self.consumed(&targets, outcome)?;
+                        self.consumed(&Waiting { targets, mode, deadline }, outcome)?;
                         Outcome::Accepted
                     }
                     Ok(WaitStart::Blocked) => {
                         if self.blocked.contains_key(&thread) {
                             return Err(format!("WAIT-1: 待機中のスレッドがもう一つ待機を登録した: {thread:?}"));
                         }
-                        self.blocked.insert(thread, targets);
+                        self.blocked.insert(thread, Waiting { targets, mode, deadline });
                         Outcome::Accepted
                     }
                     Err(error) => Outcome::Refused(error),
@@ -1674,6 +1740,7 @@ impl Sim {
         self.observe(seen)?;
         self.check_interrupts()?;
         self.check_pipes()?;
+        self.check_waits()?;
         self.fast.check(&self.spaces, PAGES.saturating_add(4))?;
         self.note_ready();
         self.steps = self.steps.saturating_add(1);

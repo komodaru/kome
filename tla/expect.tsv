@@ -42,3 +42,9 @@ ObjectLifeForgetReclaim.cfg	ObjectLife	NothingLeaks
 ObjectLifeUseAfterReclaim.cfg	ObjectLife	GoneStaysGone
 ObjectLifeNotifyAgain.cfg	ObjectLife	ReclaimsOnce
 ObjectLifeReach.cfg	ObjectLife	ReachHeldByWaiter
+ChannelWait.cfg	ChannelWait	ok
+ChannelWaitSplitLevels.cfg	ChannelWait	Truthful
+ChannelWaitNoSettle.cfg	ChannelWait	NoLostWake
+ChannelWaitKeepWritable.cfg	ChannelWait	LevelsMatch
+ChannelWaitReach.cfg	ChannelWait	ReachAllWoken
+ChannelWaitReachFlip.cfg	ChannelWait	ReachBothFlip

@@ -185,6 +185,15 @@ fn a_failure_reports_the_step() {
     assert_eq!((summary.steps, summary.accepted), (1, 0));
 }
 
+/// 待機の結果の判定が空回りしていないこと: 通信路の通知を含む「すべて」の待機が成立する所へ到達する。
+/// 通信路の二つの通知を別々に更新していたときは、ここで使う種 289 が、成立していない待機の確定を
+/// 見つけた (`Sim::consumed`)。
+#[test]
+fn the_generator_reaches_a_wait_for_all_on_a_channel() {
+    let reached = (0..300).any(|seed| drive(&noise(seed, 6000)).unwrap().reached.contains("wait:all-on-channel"));
+    assert!(reached, "通信路の通知を含む「すべて」の待機が、一度も成立していない");
+}
+
 /// 保存してある入力 (fuzz や property test が見つけたもの、種) を毎回再生する。
 #[test]
 fn saved_inputs_still_pass() {

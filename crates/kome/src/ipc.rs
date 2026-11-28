@@ -472,14 +472,22 @@ impl Kernel {
     }
 
     /// 通知の資源の数を中身に合わせ、成立した待機を確定する。
+    ///
+    /// 読める通知と書ける通知は、中身の一つの変化で同時に変わる。だから、二つの数を両方とも
+    /// 新しい値にしてから、待機を判定する。片方を書いた所で判定すると、両方を待つ待機が、新しい
+    /// 「読める」と古い「書ける」の組で成立してしまう。
     fn sync_channel(&mut self, channel: ChannelId) -> Result<(), Error> {
         let entry = self.channels.get(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;
         let levels = [(entry.readable, entry.readable_now()), (entry.writable, entry.writable_now())];
-        for (object, on) in levels {
+        let mut changed = [false; 2];
+        for ((object, on), changed) in levels.into_iter().zip(&mut changed) {
             let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ChannelKept))?;
             let next = u64::from(on);
-            if entry.count != next {
-                entry.count = next;
+            *changed = entry.count != next;
+            entry.count = next;
+        }
+        for ((object, _), changed) in levels.into_iter().zip(changed) {
+            if changed {
                 self.settle(object)?;
             }
         }

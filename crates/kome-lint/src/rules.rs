@@ -359,6 +359,9 @@ pub const RULES: &[Rule] = &[
             Keep { path: SIM_RS, needle: "if levels != (Ok(u64::from(pipe.readable())), Ok(u64::from(pipe.writable()))) {", why: "読める・書けるの通知をモデルと比べる", broken: "if false {" },
             Keep { path: SIM_RS, needle: "if queued != Ok(wide(pipe.queued())?) || self.k.next_message_len(*channel) != Ok(next) {", why: "中身の量と次の長さをモデルと比べる", broken: "if false {" },
             Keep { path: SIM_RS, needle: "pipe.forget(process);", why: "プロセスの終了で、モデルの端を外す", broken: "" },
+            Keep { path: SIM_RS, needle: "if let Some(low) = chosen.iter().find(|target| self.level(**target) == Some(false)) {", why: "確定した待機の対象が、モデルで成立していたことを確かめる (最後の状態ではなく結果を見る)", broken: "if let Some(low) = None::<&ObjectId> {" },
+            Keep { path: SIM_RS, needle: "        self.check_waits()?;\n", why: "操作のたびに、成立している待機が残っていないことを確かめる", broken: "" },
+            Keep { path: "crates/kome/src/ipc.rs", needle: "        for ((object, _), changed) in levels.into_iter().zip(changed) {\n            if changed {\n                self.settle(object)?;", why: "通信路の二つの通知は、両方の数を書いてから待機を判定する", broken: "        for ((object, _), changed) in levels.into_iter().zip(changed) {\n            if changed {\n                self.settle_early(object)?;" },
         ],
         breaks: &[
             |repo| repo.append(PIPES_RS, "fn sized(spec: kome::ChannelSpec) -> kome::ChannelSpec { spec }"),
@@ -754,7 +757,7 @@ pub const RULES: &[Rule] = &[
         keeps: &[],
         breaks: &[
             |repo| repo.edit("crates/kome-testkit/src/host.rs", |text| text.replace("match self.memory.entry(backing) {", "match self.memory.insert(backing, vec![0; len]) {")),
-            |repo| repo.edit(SIM_RS, |text| text.replace("self.blocked.insert(thread, targets);", "if self.blocked.insert(thread, targets).is_some() { return Err(String::new()); }")),
+            |repo| repo.edit(SIM_RS, |text| text.replace("self.blocked.insert(thread, Waiting { targets, mode, deadline });", "if self.blocked.insert(thread, Waiting { targets, mode, deadline }).is_some() { return Err(String::new()); }")),
         ],
     },
     Rule {

@@ -1171,6 +1171,134 @@ fn the_object_model_and_the_kernel_take_the_same_steps() {
     conform::<ObjectLife>();
 }
 
+// ---- ChannelWait ----
+
+/// tla/ChannelWait.cfg の Cap (バイト)。
+const CAP: u32 = 2;
+const ENDS: [&str; 2] = ["r", "w"];
+
+#[derive(Clone, Copy, Debug)]
+enum ChannelOp {
+    /// スレッドが、`ORDERS` の一つ (0 は読める通知、1 は書ける通知) を対象の列として待機を始める。
+    Wait(usize, usize, WaitMode),
+    /// 1 か 2 バイトを送る。
+    Send(usize),
+    /// 1 か 2 バイトを受け取る。
+    Receive(usize),
+}
+
+struct ChannelWait;
+
+impl Driven for ChannelWait {
+    type Op = ChannelOp;
+    const NAME: &'static str = "ChannelWait";
+
+    fn ops() -> Vec<ChannelOp> {
+        let mut ops = Vec::new();
+        for thread in 0..2 {
+            for order in 0..ORDERS.len() {
+                ops.push(ChannelOp::Wait(thread, order, WaitMode::Any));
+                ops.push(ChannelOp::Wait(thread, order, WaitMode::All));
+            }
+        }
+        ops.extend([ChannelOp::Send(1), ChannelOp::Send(2), ChannelOp::Receive(1), ChannelOp::Receive(2)]);
+        ops
+    }
+
+    fn run(path: &[ChannelOp]) -> Option<String> {
+        let mut k = kernel(1);
+        let p = process(&mut k);
+        let ts: [ThreadId; 2] = threads(&mut k, p);
+        for thread in ts {
+            assert_eq!(trap(&mut k), thread);
+        }
+        let made = k.create_channel(p, ChannelSpec::stream(CAP)).unwrap();
+        let (c, ends) = (made.channel(), [made.readable(), made.writable()]);
+        let levels = |k: &Kernel| ends.map(|end| k.signal_count(end).unwrap());
+        let mut want: [Option<(usize, WaitMode)>; 2] = [None; 2];
+        let mut result: [Option<(WaitOutcome, [u64; 2])>; 2] = [None; 2];
+        for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
+            let accepted = match *op {
+                ChannelOp::Wait(at, order, mode) => {
+                    let targets: Vec<ObjectId> = ORDERS[order].iter().map(|end| ends[*end]).collect();
+                    let idle = !matches!(k.threads.get(ts[at]).map(|thread| &thread.run), Some(Run::Blocked(_)));
+                    idle && match k.wait(ts[at], &targets, mode, Deadline::Never, Interruptible::No) {
+                        Ok(started) => {
+                            want[at] = Some((order, mode));
+                            result[at] = match started {
+                                WaitStart::Done(outcome) => Some((outcome, levels(&k))),
+                                WaitStart::Blocked => None,
+                            };
+                            true
+                        }
+                        Err(Error::Refused(_) | Error::Stale(_)) => false,
+                        Err(other) => panic!("待機が {other:?} で失敗した"),
+                    }
+                }
+                ChannelOp::Send(bytes) => {
+                    k.channel_queued(c).unwrap() < u64::from(CAP)
+                        && matches!(k.send(p, c, &b"xy"[..bytes], None).unwrap(), Sent::Accepted(_))
+                }
+                ChannelOp::Receive(room) => {
+                    matches!(k.receive(p, c, &mut [0u8; 2][..room]).unwrap(), Received::Data { .. })
+                }
+            };
+            if !accepted {
+                assert!(last, "受け付けたはずの操作を、やり直したら受け付けなかった: {path:?}");
+                return None;
+            }
+            let after = levels(&k);
+            for effect in drain(&mut k) {
+                let Effect::WaitDone { thread, outcome } = effect else { panic!("思いがけない Effect: {effect:?}") };
+                let at = ts.iter().position(|t| *t == thread).unwrap();
+                result[at] = Some((outcome, after));
+            }
+        }
+        k.audit().unwrap();
+        let [readable, writable] = levels(&k);
+        let phase: Vec<bool> = ts.iter().map(|t| matches!(k.threads.get(*t).map(|thread| &thread.run), Some(Run::Blocked(_)))).collect();
+        let show_want = |want: &Option<(usize, WaitMode)>| match want {
+            None => "<<<<>>, \"Any\">>".to_owned(),
+            Some((order, mode)) => {
+                let list: Vec<String> = ORDERS[*order].iter().map(|end| quoted(ENDS[*end])).collect();
+                let mode = match mode {
+                    WaitMode::Any => "Any",
+                    WaitMode::All => "All",
+                };
+                format!("<<<<{}>>, {}>>", list.join(", "), quoted(mode))
+            }
+        };
+        let show_result = |result: &Option<(WaitOutcome, [u64; 2])>| {
+            quoted(match result {
+                None => "none",
+                Some((WaitOutcome::Signaled { index: 0 }, _)) => "s0",
+                Some((WaitOutcome::Signaled { index: 1 }, _)) => "s1",
+                Some((WaitOutcome::AllSignaled, _)) => "all",
+                Some((other, _)) => panic!("思いがけない結果: {other:?}"),
+            })
+        };
+        let show_seen = |result: &Option<(WaitOutcome, [u64; 2])>| match result {
+            None => "<<>>".to_owned(),
+            Some((_, [r, w])) => format!("<<{r}, {w}>>"),
+        };
+        Some(state_text(vec![
+            format!("queued = {}", k.channel_queued(c).unwrap()),
+            format!("readable = {readable}"),
+            format!("writable = {writable}"),
+            format!("phase = {}", per_thread(&phase, |waiting| quoted(if *waiting { "waiting" } else { "idle" }))),
+            format!("want = {}", per_thread(&want, show_want)),
+            format!("result = {}", per_thread(&result, show_result)),
+            format!("seen = {}", per_thread(&result, show_seen)),
+        ]))
+    }
+}
+
+/// tla/ChannelWait.tla の状態と遷移は、`Kernel` の通信路の通知と待機の動きそのものである。
+#[test]
+fn the_channel_model_and_the_kernel_take_the_same_steps() {
+    conform::<ChannelWait>();
+}
+
 #[test]
 fn a_dumped_graph_is_read_with_its_variables_in_name_order() {
     let text = "strict digraph DiskGraph {\n\
