@@ -425,6 +425,7 @@ impl Kernel {
                 }
             }
         }
+        ensure(space.backed == space.count_mapped_bytes(), Invariant::MemLayout, "実体つきで対応づけているバイト数が、表と合わない")?;
         ensure(
             count(space.maps.iter()) <= u64::from(self.limits.mappings()),
             Invariant::MemLayout,

@@ -1233,6 +1233,14 @@ fn audit_detects_overlapping_mappings() {
 }
 
 #[test]
+fn audit_detects_a_wrong_mapped_byte_count() {
+    let mut w = world();
+    let space = &mut w.k.processes.get_mut(w.p).unwrap().space;
+    space.backed = space.backed.checked_add(PAGE).unwrap();
+    assert_eq!(broken(&w.k), Invariant::MemLayout);
+}
+
+#[test]
 fn audit_detects_limbo_without_old_runs() {
     let mut w = world();
     let backing = w.backing;
@@ -1922,6 +1930,13 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             ("マッピングが昇順でない、または重なっている", bent(|w| mapping_mut(&mut w.k, w.p, 1).start = 2 * PAGE - 1)),
+            (
+                "実体つきで対応づけているバイト数が、表と合わない",
+                bent(|w| {
+                    let space = &mut process_mut(&mut w.k, w.p).space;
+                    space.backed = space.backed.checked_add(PAGE).unwrap();
+                }),
+            ),
             ("マッピングが粒度に揃っていない", bent(|w| mapping_mut(&mut w.k, w.p, 1).last = 3 * PAGE - 2)),
             ("マッピングが粒度に揃っていない", bent(|w| mapping_mut(&mut w.k, w.p, 0).start = PAGE + 1)),
             ("マッピングが幅を超えている", bent(|w| mapping_mut(&mut w.k, w.p, 1).last = 0x1_0000_0fff)),

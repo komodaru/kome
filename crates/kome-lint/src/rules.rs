@@ -406,6 +406,7 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome/src/thread.rs", |text| text.replace(">= u64::from(owner.quota.threads()) {", ">= u64::MAX {")),
             |repo| repo.edit(IO_RS, |text| text.replace("if ios > owner.quota.ios() {", "if false {")),
             |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("total <= owner.quota.mapped_bytes()", "total <= u64::MAX")),
+            |repo| repo.edit("crates/kome/src/audit.rs", |text| text.replace("space.backed == space.count_mapped_bytes()", "space.backed == space.backed")),
             |repo| repo.edit("crates/kome/src/process.rs", |text| text.replace("self.limits.holdings().min(quota)", "self.limits.holdings()")),
         ],
     },
@@ -2479,6 +2480,7 @@ fn process_quota(repo: &Repo, report: &mut Report) {
         ("crates/kome/src/thread.rs", ">= u64::from(owner.quota.threads()) {", "create_thread が、スレッドの数の割り当てを見ていない"),
         (IO_RS, "if ios > owner.quota.ios() {", "prepare_io が、I/O 要求の数の割り当てを見ていない"),
         ("crates/kome/src/mem.rs", "total <= owner.quota.mapped_bytes()", "map が、実体つきのバイト数の割り当てを見ていない"),
+        ("crates/kome/src/audit.rs", "space.backed == space.count_mapped_bytes()", "監査が、空間の持つ実体つきのバイト数を、表から数え直した値と比べていない"),
     ];
     for (path, needed, message) in sites {
         if !repo.text(path).contains(needed) {

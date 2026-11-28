@@ -225,11 +225,12 @@ plain_try_clone!(Mapping, Backing);
 
 impl TryClone for Space {
     fn try_clone(&self) -> Result<Space, Error> {
-        let Space { width, page, maps, generation, limbo } = self;
+        let Space { width, page, maps, backed, generation, limbo } = self;
         Ok(Space {
             width: *width,
             page: *page,
             maps: maps.try_clone()?,
+            backed: *backed,
             generation: *generation,
             limbo: limbo.try_clone()?,
         })
@@ -242,6 +243,10 @@ pub(crate) struct Space {
     pub(crate) page: PageSize,
     /// 先頭アドレスの昇順で、重ならない。
     pub(crate) maps: List<Mapping>,
+    /// 実体つきで対応づけているバイト数。`maps` を数え直した値と一致する (台帳 MEM-2)。
+    /// 対応づけのたびに表の全体を数えないために持つ。割り当て ([`crate::Quota::mapped_bytes`]) が
+    /// 上限なので、`u64` に収まる。
+    pub(crate) backed: u64,
     pub(crate) generation: u64,
     /// 外したが、古い世代の実行が残るので参照を持ち続けている実体。一つの実体は一度だけ入る。
     pub(crate) limbo: List<BackingId>,
@@ -249,7 +254,7 @@ pub(crate) struct Space {
 
 impl Space {
     pub(crate) const fn new(width: AddrWidth, page: PageSize) -> Space {
-        Space { width, page, maps: List::new(), generation: 0, limbo: List::new() }
+        Space { width, page, maps: List::new(), backed: 0, generation: 0, limbo: List::new() }
     }
 
     pub(crate) const fn generation(&self) -> MapGen {
@@ -257,7 +262,12 @@ impl Space {
     }
 
     /// 実体つきで対応づけているバイト数。
-    pub(crate) fn mapped_bytes(&self) -> u64 {
+    pub(crate) const fn mapped_bytes(&self) -> u64 {
+        self.backed
+    }
+
+    /// 実体つきで対応づけているバイト数を、表から数え直す。検査が使う。
+    pub(crate) fn count_mapped_bytes(&self) -> u64 {
         let backed = self.maps.iter().filter(|mapping| matches!(mapping.source, MapSource::Backing { .. }));
         backed.fold(0u64, |total, mapping| {
             total.saturating_add(mapping.last.saturating_sub(mapping.start)).saturating_add(1)
@@ -404,17 +414,20 @@ impl Kernel {
                     return Err(Error::Refused(Refusal::BeyondBacking));
                 }
                 let maps = entry.maps.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
-                let total = space.mapped_bytes().checked_add(span).and_then(|total| total.checked_add(1));
-                if !total.is_some_and(|total| total <= owner.quota.mapped_bytes()) {
-                    return Err(Error::Exhausted(Resource::MappedBytes));
-                }
-                (prot, Some((backing, maps)))
+                let total = space
+                    .mapped_bytes()
+                    .checked_add(span)
+                    .and_then(|total| total.checked_add(1))
+                    .filter(|total| *total <= owner.quota.mapped_bytes())
+                    .ok_or(Error::Exhausted(Resource::MappedBytes))?;
+                (prot, Some((backing, maps, total)))
             }
         };
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.space.maps.insert(place, Mapping { start, last, prot, source }, Invariant::MemLayout)?;
         owner.space.generation = generation;
-        if let Some((backing, maps)) = mapped {
+        if let Some((backing, maps, total)) = mapped {
+            owner.space.backed = total;
             self.backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?.maps = maps;
         }
         Ok(MapGen(generation))
@@ -429,6 +442,7 @@ impl Kernel {
         let (start, last, first) = space.locate(range)?;
         // 計画: 何を外し、いくつ増え、いくつ保留が要るか。
         let mut bytes = 0u64;
+        let mut cut_bytes = 0u64;
         let mut cut_backed = 0u32;
         let mut split = false;
         for mapping in space.maps.iter().skip(first).take_while(|mapping| mapping.start <= last) {
@@ -440,6 +454,10 @@ impl Kernel {
                 split = true;
             }
             if let Some(backing) = mapping.backing() {
+                cut_bytes = cut_bytes
+                    .checked_add(piece)
+                    .and_then(|cut| cut.checked_add(1))
+                    .ok_or(Error::Broken(Invariant::MemLayout))?;
                 cut_backed = cut_backed.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
                 let entry = self.backings.get(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
                 // 分割で増えるマッピングと、保留の最大数を先に確かめる。
@@ -452,6 +470,7 @@ impl Kernel {
             return Ok(0);
         }
         let generation = space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
+        let backed = space.backed.checked_sub(cut_bytes).ok_or(Error::Broken(Invariant::MemLayout))?;
         if split && u64::try_from(space.maps.len()).unwrap_or(u64::MAX) >= u64::from(self.mappings_limit(process)) {
             return Err(Error::Exhausted(Resource::Mappings));
         }
@@ -509,6 +528,7 @@ impl Kernel {
         }
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.space.generation = generation;
+        owner.space.backed = backed;
         Ok(bytes)
     }
 
@@ -807,7 +827,10 @@ impl Kernel {
             if !owner.space.limbo.is_empty() {
                 return Err(Error::Broken(Invariant::MemBarrier));
             }
-            let Some(mapping) = owner.space.maps.pop() else { return Ok(()) };
+            let Some(mapping) = owner.space.maps.pop() else {
+                owner.space.backed = 0;
+                return Ok(());
+            };
             let Some(backing) = mapping.backing() else { continue };
             one_map_less(&mut self.backings, backing)?;
             self.reclaim_backing_if_unused(backing)?;
