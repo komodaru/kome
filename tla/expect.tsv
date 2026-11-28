@@ -34,3 +34,11 @@ MemBarrierNoAsk.cfg	MemBarrier	StaleAreAsked
 MemBarrierKeepLimbo.cfg	MemBarrier	LimboOnlyBehind
 MemBarrierForgetReclaim.cfg	MemBarrier	NothingLeaks
 MemBarrierReach.cfg	MemBarrier	ReachOthersRun
+ObjectLife.cfg	ObjectLife	ok
+ObjectLifeExitKeepsHolds.cfg	ObjectLife	CountsMatch
+ObjectLifeWakeKeepsPin.cfg	ObjectLife	CountsMatch
+ObjectLifeReclaimPinned.cfg	ObjectLife	NoReclaimInUse
+ObjectLifeForgetReclaim.cfg	ObjectLife	NothingLeaks
+ObjectLifeUseAfterReclaim.cfg	ObjectLife	GoneStaysGone
+ObjectLifeNotifyAgain.cfg	ObjectLife	ReclaimsOnce
+ObjectLifeReach.cfg	ObjectLife	ReachHeldByWaiter

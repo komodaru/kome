@@ -344,7 +344,16 @@ tests = [
     "crates/kome-testkit/tests/sim.rs::every_property_holds_for_any_operation_sequence",
 ]
 proofs = []
-models = []
+models = [
+    "ObjectLife:CountsMatch",
+    "ObjectLife:NoReclaimInUse",
+    "ObjectLife:NothingLeaks",
+    "ObjectLife:ReclaimsOnce",
+    "ObjectLife:GoneStaysGone",
+]
+modelled = "ObjectLife は、資源一つ・プロセス二つ (それぞれ保持 2 つまで)・待機一つ・I/O 要求一つについて、保持の増減、待機と通知、I/O 要求の作成と回収、プロセスの終了の全ての順序を調べる。調べるのは設計であり、Rust のコードではない。"
+tied = "生成した表は使わない。状態と遷移の全体を、scripts/ci/tla.sh が TLC の状態グラフと実際の Kernel の動きを突き合わせて、過不足なく一致することを確かめる (crates/kome/src/conform.rs、docs/tla-conformance.md)。突き合わせは、資源が数えている保持と固定 (Object::handles、Object::pins) を、プロセスの記録・待機・I/O 要求の有無と並べて比べる。タイマ、終了通知、通信路による固定はこのモデルに無い。"
+tested = "タイマ、終了通知、通信路で運ばれる資源の固定と、数の上限は、audit の数え直し、tests の試験、決定的シミュレーションが見る。"
 scope = "保持はプロセスごとに数え、固定は待機・タイマ・I/O・終了通知が持つ。名前空間と継承は Personality が上に作る。"
 
 [[invariant]]

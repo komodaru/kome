@@ -1064,6 +1064,113 @@ fn the_barrier_model_and_the_kernel_take_the_same_steps() {
     conform::<MemBarrier>();
 }
 
+// ---- ObjectLife ----
+
+/// tla/ObjectLife.cfg の MaxHolds。モデルが探索を有限にするための上限で、実装の上限ではない。
+const MAX_HOLDS: u32 = 2;
+
+#[derive(Clone, Copy, Debug)]
+enum LifeOp {
+    /// プロセス (0 は P、1 は Q) の保持を一つ増やす。
+    Retain(usize),
+    Release(usize),
+    Exit(usize),
+    Wait,
+    Signal,
+    IoPrepare,
+    IoRelease,
+}
+
+struct ObjectLife;
+
+impl Driven for ObjectLife {
+    type Op = LifeOp;
+    const NAME: &'static str = "ObjectLife";
+
+    fn ops() -> Vec<LifeOp> {
+        use LifeOp::*;
+        vec![Retain(0), Retain(1), Release(0), Release(1), Exit(0), Exit(1), Wait, Signal, IoPrepare, IoRelease]
+    }
+
+    fn run(path: &[LifeOp]) -> Option<String> {
+        let mut k = kernel(1);
+        // 資源を作る P (スレッドは無い) と、サービス中のスレッドを一つ持つ Q。
+        let owners = [process(&mut k), process(&mut k)];
+        let [waiter]: [ThreadId; 1] = threads(&mut k, owners[1]);
+        assert_eq!(trap(&mut k), waiter);
+        let object = k.create_object(owners[0], SignalSpec::new(SignalMode::Consume, 1)).unwrap();
+        drain(&mut k);
+        let mut io: Option<IoId> = None;
+        let mut count = 0u64;
+        let mut reclaims = 0u32;
+        for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
+            let holds = |k: &Kernel, at: usize| k.processes.get(owners[at]).map_or(0, |owner| owner.objects.count_of(object));
+            let accepted = match *op {
+                LifeOp::Retain(at) => holds(&k, at) < MAX_HOLDS && taken(k.retain_object(owners[at], object)),
+                LifeOp::Release(at) => taken(k.release_object(owners[at], object)),
+                LifeOp::Exit(at) => taken(k.exit_process(owners[at], CODE)),
+                LifeOp::Wait => {
+                    taken(k.wait(waiter, &[object], WaitMode::Any, Deadline::Never, Interruptible::No).map(|_| ()))
+                }
+                LifeOp::Signal => taken(k.signal(object, SignalOp::Add(1)).map(|_| ())),
+                LifeOp::IoPrepare => {
+                    io.is_none() && {
+                        match k.prepare_io(owners[1], IoLinks::NONE.with_notify(object)) {
+                            Ok(made) => {
+                                io = Some(made);
+                                true
+                            }
+                            Err(Error::Refused(_) | Error::Stale(_)) => false,
+                            Err(other) => panic!("I/O の準備が {other:?} で失敗した"),
+                        }
+                    }
+                }
+                LifeOp::IoRelease => {
+                    let released = io.is_some_and(|io| taken(k.release_io(io)));
+                    if released {
+                        io = None;
+                    }
+                    released
+                }
+            };
+            if !accepted {
+                assert!(last, "受け付けたはずの操作を、やり直したら受け付けなかった: {path:?}");
+                return None;
+            }
+            for effect in drain(&mut k) {
+                if effect == (Effect::ObjectReclaimed { object }) {
+                    reclaims = reclaims.checked_add(1).unwrap();
+                }
+            }
+            // 資源が無くなった後は、最後に見た数を持ち続ける。
+            count = k.signal_count(object).unwrap_or(count);
+        }
+        k.audit().unwrap();
+        let holds: Vec<u32> = owners.iter().map(|owner| k.processes.get(*owner).map_or(0, |owner| owner.objects.count_of(object))).collect();
+        let alive: Vec<bool> = owners.iter().map(|owner| k.processes.get(*owner).is_some()).collect();
+        let waiting = k.threads.get(waiter).is_some_and(|thread| matches!(thread.run, Run::Blocked(_)));
+        let entry = k.objects.get(object);
+        let per_process = |cells: Vec<String>| format!("(P :> {} @@ Q :> {})", cells[0], cells[1]);
+        Some(state_text(vec![
+            format!("holds = {}", per_process(holds.iter().map(u32::to_string).collect())),
+            format!("alive = {}", per_process(alive.iter().map(|on| truth(*on).to_owned()).collect())),
+            format!("waiting = {}", truth(waiting)),
+            format!("io = {}", truth(io.is_some_and(|io| k.ios.get(io).is_some()))),
+            format!("count = {count}"),
+            format!("handles = {}", entry.map_or(0, |object| object.handles)),
+            format!("pins = {}", entry.map_or(0, |object| object.pins)),
+            format!("object = {}", quoted(if entry.is_some() { "Live" } else { "Gone" })),
+            format!("reclaims = {reclaims}"),
+        ]))
+    }
+}
+
+/// tla/ObjectLife.tla の状態と遷移は、`Kernel` の資源の保持・固定・破棄の動きそのものである。
+#[test]
+fn the_object_model_and_the_kernel_take_the_same_steps() {
+    conform::<ObjectLife>();
+}
+
 #[test]
 fn a_dumped_graph_is_read_with_its_variables_in_name_order() {
     let text = "strict digraph DiskGraph {\n\
