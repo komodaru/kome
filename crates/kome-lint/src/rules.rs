@@ -530,6 +530,11 @@ pub const RULES: &[Rule] = &[
             Keep { path: SHUTTLE_RS, needle: "                assert!(*code == whole || *code == KILLED,", why: "スレッドが台本を飛ばさず、繰り返さずに終わることを確かめる", broken: "                assert!(*code != 0," },
             Keep { path: SHUTTLE_RS, needle: "            state.kernel.audit().unwrap();\n", why: "筋書きの後に、Kernel の検査を通す", broken: "" },
             Keep { path: HOST_TESTS_RS, needle: "fn a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one() {", why: "実スレッド: 実行権を返した worker が作った期限で、眠っている worker が起きる", broken: "fn a_deadline()" },
+            Keep { path: HOST_RS, needle: "        if now >= state.kernel.now() {\n            loop {\n                let advanced = state.kernel.advance(now)?;\n", why: "時刻が進まなくても、今の時刻までの期限と区切って残った期限を処理する (Advanced::more に従う)", broken: "        if now >= state.kernel.now() {\n            while now > state.kernel.now() {\n                let advanced = state.kernel.advance(now)?;\n" },
+            Keep { path: HOST_TESTS_RS, needle: "fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {", why: "実スレッド: 時計と kome の時刻が同じでも、今の時刻の期限と区切って残った期限を一度ずつ処理する", broken: "fn a_deadline_now()" },
+            Keep { path: SHUTTLE_RS, needle: "        assert!(due.is_none_or(|due| due > now), ", why: "Shuttle: 錠を放した後に、今の時刻までの期限が残っていないことを確かめる", broken: "" },
+            Keep { path: SHUTTLE_RS, needle: "                kernel.arm_timer(self.bell, kernel.now(), None)?;\n", why: "Shuttle: 台本が今の時刻にタイマを設定する", broken: "" },
+            Keep { path: SHUTTLE_RS, needle: "        \"call:ring\",\n", why: "Shuttle: 今の時刻のタイマを設定する出来事を通る", broken: "" },
         ],
         breaks: &[
             |repo| repo.edit(HOST_RS, |text| text.replace("            drop(guard);\n            let (permit, context) = run.parts();\n", "            let (permit, context) = run.parts();\n")),

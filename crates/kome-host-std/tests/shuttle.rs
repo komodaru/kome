@@ -14,7 +14,7 @@
 use kome::{
     AddrWidth, Contexts, Deadline, Effect, Error, Executor, ExitCode, InstanceId, Instant, Interruptible, Kernel,
     Limits, ObjectId, PageSize, Ran, RunPermit, SignalMode, SignalOp, SignalSpec, Start, Stop, Stopped, ThreadFate,
-    ThreadId, ThreadPhase, WaitMode, WaitOutcome, WaitStart, WorkerId,
+    ThreadId, ThreadPhase, TimerId, WaitMode, WaitOutcome, WaitStart, WorkerId,
 };
 use kome_host_std::{Host, HostFault, Interrupt, Personality, State};
 use shuttle::rand::{Rng, thread_rng};
@@ -55,6 +55,8 @@ enum Call {
     Enter,
     /// 門を開ける。
     Open,
+    /// 鈴のタイマを今の時刻に設定する。時刻が進まなくても、ホストはこの期限を処理する。
+    Ring,
 }
 
 /// ゲストの文脈: 台本と、今の位置と、実行した回数。
@@ -100,6 +102,8 @@ struct Town {
     gate: ObjectId,
     /// 決して成立しない資源。
     never: ObjectId,
+    /// 今の時刻に設定するタイマ。
+    bell: TimerId,
     /// スレッドごとの、これから来る呼び出し。
     calls: BTreeMap<ThreadId, VecDeque<Call>>,
     exited: Vec<(ThreadId, u64)>,
@@ -124,6 +128,11 @@ impl Town {
             Some(Call::Open) => {
                 kernel.signal(self.gate, SignalOp::Set(1))?;
                 self.seen.insert("call:open");
+                return kernel.continue_thread(thread);
+            }
+            Some(Call::Ring) => {
+                kernel.arm_timer(self.bell, kernel.now(), None)?;
+                self.seen.insert("call:ring");
                 return kernel.continue_thread(thread);
             }
             None => return Err(Error::Refused(kome::Refusal::NotServicing)),
@@ -264,6 +273,8 @@ fn tick(host: &Host<Actor, Town>, clock: &AtomicU64) {
         host.wait_until(|state| state.personality.process_exited || state.kernel.next_deadline().is_some()).unwrap();
         let (exited, due, now) =
             host.with(|state| (state.personality.process_exited, state.kernel.next_deadline(), state.kernel.now())).unwrap();
+        // 錠を放した後に、今の時刻までの期限が残っていない (時刻が進まない呼び出しでも処理している)。
+        assert!(due.is_none_or(|due| due > now), "時刻 {now:?} までの期限 {due:?} が残っている");
         if exited {
             return;
         }
@@ -322,18 +333,21 @@ fn storm() -> Told {
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let gate = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
     let never = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
+    let rung = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
+    let bell = kernel.create_timer(process, rung).unwrap();
     let mut threads = Vec::new();
     let mut scripts = Vec::new();
     let mut calls = BTreeMap::new();
     for _ in 0..THREADS {
         let (thread, _) = kernel.create_thread(process, Start::Ready).unwrap();
         let script: Vec<Step> = (0..rng.gen_range(0..=STEPS))
-            .map(|_| match rng.gen_range(0..7u32) {
+            .map(|_| match rng.gen_range(0..8u32) {
                 0 | 1 => Step::Yield,
                 2 => Step::Budget,
                 3 => Step::Spin,
                 4 => Step::Call(Call::Nap(rng.gen_range(1..=50))),
                 5 => Step::Call(Call::Enter),
+                6 => Step::Call(Call::Ring),
                 _ => Step::Call(Call::Open),
             })
             .collect();
@@ -356,7 +370,7 @@ fn storm() -> Told {
         .collect();
 
     let clock = Arc::new(AtomicU64::new(0));
-    let town = Town { gate, never, calls, exited: Vec::new(), process_exited: false, stops: BTreeMap::new(), trace: Vec::new(), seen: BTreeSet::new() };
+    let town = Town { gate, never, bell, calls, exited: Vec::new(), process_exited: false, stops: BTreeMap::new(), trace: Vec::new(), seen: BTreeSet::new() };
     let host = {
         let clock = Arc::clone(&clock);
         Host::new(kernel, town, WORKERS, move || Instant::from_nanos(clock.load(Ordering::SeqCst)))
@@ -441,6 +455,7 @@ fn any_schedule_of_the_storm_runs_every_thread_to_its_end() {
     let seen: BTreeSet<&str> = runs.iter().flat_map(|run| run.seen.iter().copied()).collect();
     let all = [
         "call:open",
+        "call:ring",
         "meddle:kill",
         "meddle:nudge",
         "meddle:pause",

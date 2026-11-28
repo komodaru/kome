@@ -191,11 +191,16 @@ impl<C, P: Personality<C>> Host<C, P> {
     fn settle(&self, state: &mut State<C, P>) -> Result<bool, HostFault> {
         let now = (self.inner.clock)();
         let mut changed = false;
-        while now > state.kernel.now() {
-            let advanced = state.kernel.advance(now)?;
-            changed |= advanced.fired() != 0;
-            if !advanced.more() {
-                break;
+        // 時刻が進まなくても、今の時刻までの期限 (今設定された期限、区切って残った期限) は処理する。
+        // 区切って返った続きは、advance が more を偽で返すまで同じ時刻で呼んで処理し終える。
+        // 時計が kome の時刻より遅れているときは、追いつくまで進めない。
+        if now >= state.kernel.now() {
+            loop {
+                let advanced = state.kernel.advance(now)?;
+                changed |= advanced.fired() != 0;
+                if !advanced.more() {
+                    break;
+                }
             }
         }
         while let Some(effect) = state.kernel.poll_effect() {

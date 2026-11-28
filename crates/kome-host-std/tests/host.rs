@@ -346,3 +346,36 @@ fn the_flat_store_keeps_contents_within_each_backing() {
     assert_eq!(store.write(a, BackingOffset::new(0), b"z"), Err(fault::NO_BACKING));
     assert_eq!(store.create(b, u64::MAX), Err(fault::DUPLICATE));
 }
+
+/// 時計と kome の時刻が同じでも、その時刻までの期限は全て処理する。区切って返った
+/// (`Advanced::more`) 続きも、時刻が進まないまま処理し終える。
+#[test]
+fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {
+    let at = Instant::from_nanos(10);
+    let limits = Limits::DEFAULT.with_workers(1).with_advance_batch(std::num::NonZeroU32::MIN);
+    let mut kernel = Kernel::new(InstanceId::new(1), limits).unwrap();
+    let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
+    let host: Host<support::Guest, support::Watch> = Host::new(kernel, support::Watch::default(), 1, move || at);
+    // 一度錠を取ると、kome の時刻が時計の 10 に揃う。
+    host.with(|state| assert_eq!(state.kernel.now(), Instant::ZERO)).unwrap();
+    let object = host
+        .with(|state| {
+            assert_eq!(state.kernel.now(), at);
+            let object = state.kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 4)).unwrap();
+            // 今と同じ時刻と過去の時刻に一つずつ。目安が 1 なので、advance は一つ処理して区切る。
+            for due in [at, Instant::from_nanos(5)] {
+                let timer = state.kernel.create_timer(process, object).unwrap();
+                state.kernel.arm_timer(timer, due, None).unwrap();
+            }
+            object
+        })
+        .unwrap();
+    for _ in 0..3 {
+        host.with(|state| {
+            assert_eq!(state.kernel.now(), at);
+            assert_eq!(state.kernel.next_deadline(), None);
+            assert_eq!(state.kernel.signal_count(object), Ok(2));
+        })
+        .unwrap();
+    }
+}
