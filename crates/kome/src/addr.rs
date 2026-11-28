@@ -41,6 +41,10 @@ pub struct GuestAddr(#[cfg_attr(flux, flux::field(u64[addr]))] u64);
 
 impl GuestAddr {
     /// 数値から作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `get` は `value` を返す @flux
     #[must_use]
     #[cfg_attr(flux, flux::spec(fn(value: u64) -> GuestAddr[value]))]
     pub const fn new(value: u64) -> GuestAddr {
@@ -48,6 +52,10 @@ impl GuestAddr {
     }
 
     /// ゲストのアドレスとしての数値。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 作ったときの数値 @flux
     #[must_use]
     #[cfg_attr(flux, flux::spec(fn(GuestAddr[@addr]) -> u64[addr]))]
     pub const fn get(self) -> u64 {
@@ -57,17 +65,28 @@ impl GuestAddr {
 
 /// メモリの実体の先頭からの位置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BackingOffset(u64);
+#[cfg_attr(flux, flux::refined_by(offset: int))]
+pub struct BackingOffset(#[cfg_attr(flux, flux::field(u64[offset]))] u64);
 
 impl BackingOffset {
     /// 数値から作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `get` は `value` を返す @flux
     #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(value: u64) -> BackingOffset[value]))]
     pub const fn new(value: u64) -> BackingOffset {
         BackingOffset(value)
     }
 
     /// 実体の先頭からのバイト数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 作ったときの数値 @flux
     #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(BackingOffset[@offset]) -> u64[offset]))]
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -87,6 +106,11 @@ pub struct GuestRange {
 
 impl GuestRange {
     /// `start` から `len` バイト。`len` が 0、または末尾が `u64` を超えるなら `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `len` が 0 か、末尾が `u64` に収まらなければ `None`
+    /// - 後: 先頭が `start`、末尾が `start + len - 1` の範囲 @flux @kani(range_new_never_wraps) @test(range_refuses_empty_and_wrapping)
     #[must_use]
     #[cfg_attr(flux, flux::spec(fn(GuestAddr[@start], len: u64) -> Option<GuestRange[start, start + len - 1]>[len > 0 && start + len - 1 <= u64::MAX]))]
     pub const fn new(start: GuestAddr, len: u64) -> Option<GuestRange> {
@@ -98,6 +122,11 @@ impl GuestRange {
     }
 
     /// 最初と最後のバイトのアドレスから作る。`last < first` なら `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `last < first` なら `None`
+    /// - 後: 先頭が `first`、末尾が `last` の範囲 @flux @test(range_refuses_empty_and_wrapping)
     #[must_use]
     #[cfg_attr(flux, flux::spec(fn(GuestAddr[@first], GuestAddr[@last]) -> Option<GuestRange[first, last]>[first <= last]))]
     pub const fn spanning(first: GuestAddr, last: GuestAddr) -> Option<GuestRange> {
@@ -105,6 +134,10 @@ impl GuestRange {
     }
 
     /// 先頭のアドレス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 先頭のアドレス。末尾以下 @flux
     #[must_use]
     #[cfg_attr(flux, flux::spec(fn(GuestRange[@range]) -> GuestAddr[range.start]))]
     pub const fn start(self) -> GuestAddr {
@@ -112,6 +145,10 @@ impl GuestRange {
     }
 
     /// 最後のバイトのアドレス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 最後のバイトのアドレス。先頭以上 @flux
     #[must_use]
     #[cfg_attr(flux, flux::spec(fn(GuestRange[@range]) -> GuestAddr[range.last]))]
     pub const fn last(self) -> GuestAddr {
@@ -119,6 +156,11 @@ impl GuestRange {
     }
 
     /// バイト数。範囲が `u64` 全体のときだけ `None` (2^64 は表現できない)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 範囲が `u64` の全体で長さを `u64` で表せなければ `None`
+    /// - 後: `last - start + 1` @flux @kani(range_len_is_none_only_for_everything) @test(range_refuses_empty_and_wrapping)
     #[must_use]
     #[cfg_attr(flux, flux::spec(fn(GuestRange[@range]) -> Option<u64[range.last - range.start + 1]>[range.last - range.start < u64::MAX]))]
     pub const fn byte_len(self) -> Option<u64> {
@@ -126,6 +168,10 @@ impl GuestRange {
     }
 
     /// `addr` を含むか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `start <= addr <= last` のときちょうど真 (両端を含む) @flux @test(overlap_is_inclusive_of_both_ends)
     #[must_use]
     #[cfg_attr(flux, flux::spec(fn(GuestRange[@range], GuestAddr[@addr]) -> bool[range.start <= addr && addr <= range.last]))]
     pub const fn contains(self, addr: GuestAddr) -> bool {
@@ -133,6 +179,10 @@ impl GuestRange {
     }
 
     /// 一バイトでも重なるか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 二つの範囲が一バイトでも共有するときちょうど真 @flux @kani(range_overlap_is_a_shared_byte) @test(overlap_is_inclusive_of_both_ends)
     #[must_use]
     #[cfg_attr(flux, flux::spec(fn(GuestRange[@range], GuestRange[@other]) -> bool[range.start <= other.last && other.start <= range.last]))]
     pub const fn overlaps(self, other: GuestRange) -> bool {
@@ -158,7 +208,12 @@ pub enum AddrWidth {
 
 impl AddrWidth {
     /// 表現できる最後のアドレス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 幅で表せる最後のアドレス (32 ビットなら 0xFFFF_FFFF、64 ビットなら u64::MAX) @flux @test(accessors_return_what_was_stored)
     #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(AddrWidth) -> GuestAddr{last: 4294967295 <= last}))]
     pub const fn last(self) -> GuestAddr {
         match self {
             AddrWidth::Bits32 => GuestAddr(0xFFFF_FFFF),
@@ -170,22 +225,38 @@ impl AddrWidth {
 /// マッピングの粒度 (2 の冪)。ホストの確保粒度ではなく、ゲスト OS が見せる粒度を
 /// Personality が選ぶ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageSize(u64);
+#[cfg_attr(flux, flux::refined_by(bytes: int))]
+pub struct PageSize(#[cfg_attr(flux, flux::field(u64[bytes]))] u64);
 
 impl PageSize {
     /// `bytes` が 2 の冪なら作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `bytes` が 2 の冪でなければ `None`
+    /// - 後: `bytes` が `bytes` を返す粒度 @flux @test(page_size_is_a_power_of_two)
     #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(bytes: u64) -> Option<PageSize[bytes]>))]
     pub const fn new(bytes: u64) -> Option<PageSize> {
         if bytes.is_power_of_two() { Some(PageSize(bytes)) } else { None }
     }
 
     /// バイト数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 粒度のバイト数 (2 の冪) @flux
     #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(PageSize[@bytes]) -> u64[bytes]))]
     pub const fn bytes(self) -> u64 {
         self.0
     }
 
     /// `value` が粒度の倍数か。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `value` が粒度の倍数のときちょうど真 @kani(page_size_divides_is_remainder_zero) @test(page_size_is_a_power_of_two)
     #[must_use]
     pub const fn divides(self, value: u64) -> bool {
         value & self.0.wrapping_sub(1) == 0
@@ -205,9 +276,13 @@ pub enum Access {
 
 /// マッピングの権限。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(flux, flux::refined_by(read: bool, write: bool, execute: bool))]
 pub struct Prot {
+    #[cfg_attr(flux, flux::field(bool[read]))]
     read: bool,
+    #[cfg_attr(flux, flux::field(bool[write]))]
     write: bool,
+    #[cfg_attr(flux, flux::field(bool[execute]))]
     execute: bool,
 }
 
@@ -225,12 +300,22 @@ impl Prot {
 
     /// 個々の権限から作る。真偽値が三つ並ぶので、外へは見せない (書く順を取り違えても
     /// コンパイルが通る)。外からは、定数と [`Prot::with`] で作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 読み・書き・実行がそれぞれ `read`・`write`・`execute` の権限 @flux
+    #[cfg_attr(flux, flux::spec(fn(read: bool, write: bool, execute: bool) -> Prot[read, write, execute]))]
     const fn new(read: bool, write: bool, execute: bool) -> Prot {
         Prot { read, write, execute }
     }
 
     /// `access` も許す権限。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `self` に `access` を足した権限。`self` の権限は全て残る @flux @test(prot_answers_each_access)
     #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p], Access) -> Prot{q: (p.read => q.read) && (p.write => q.write) && (p.execute => q.execute)}))]
     pub const fn with(self, access: Access) -> Prot {
         match access {
             Access::Read => Prot { read: true, ..self },
@@ -240,18 +325,31 @@ impl Prot {
     }
 
     /// `granted` なら `access` も許す権限。ほかの形の権限の値 (ゲストの OS の旗など) から移すときに使う。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `granted` なら `self.with(access)`、そうでなければ `self` @test(every_protection_allows_exactly_its_own_accesses)
     #[must_use]
     pub const fn with_if(self, access: Access, granted: bool) -> Prot {
         if granted { self.with(access) } else { self }
     }
 
     /// `other` が許すアクセスを全て許すか (`other` からこの権限への変更で、権限が減らないか)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `other` の権限が全て `self` にもあるときちょうど真 @flux @test(a_protection_covers_exactly_its_subsets)
     #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@have], Prot[@want]) -> bool[(have.read || !want.read) && (have.write || !want.write) && (have.execute || !want.execute)]))]
     pub const fn covers(self, other: Prot) -> bool {
         (self.read || !other.read) && (self.write || !other.write) && (self.execute || !other.execute)
     }
 
     /// `access` を許すか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `access` の権限があるときちょうど真 @test(prot_answers_each_access)
     #[must_use]
     pub const fn allows(self, access: Access) -> bool {
         match access {
