@@ -25,28 +25,49 @@ pub struct Violation {
 
 impl Violation {
     /// 破れていた条件。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 破れていた条件 @test(audit_names_every_violation_it_can_report)
     #[must_use]
     pub const fn invariant(&self) -> Invariant {
         self.invariant
     }
 
     /// 何が一致しなかったか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 何が一致しなかったかの説明 @test(audit_names_every_violation_it_can_report)
     #[must_use]
     pub const fn detail(&self) -> &'static str {
         self.detail
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 拒む: `holds` が偽なら、その条件と説明の `Violation`
+/// - 後: `holds` が真
 const fn ensure(holds: bool, invariant: Invariant, detail: &'static str) -> Result<(), Violation> {
     if holds { Ok(()) } else { Err(Violation { invariant, detail }) }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: 要素の数 (`u64` に収まらなければ `u64::MAX`)
 fn count(items: impl Iterator) -> u64 {
     u64::try_from(items.count()).unwrap_or(u64::MAX)
 }
 
 impl Kernel {
     /// すべての不変条件を検査する。最初に見つかった違反を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: どれかの不変条件が破れていれば、最初に見つけた違反 @test(audit_names_every_violation_it_can_report)
+    /// - 後: 台帳の全ての不変条件が成り立つ。状態は変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: なし
     pub fn audit(&self) -> Result<(), Violation> {
         self.audit_ids()?;
         self.audit_capacity()?;
@@ -61,6 +82,10 @@ impl Kernel {
         self.audit_effects()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 表の空き一覧が壊れていれば `IdFresh` の違反 @test(audit_detects_a_corrupt_free_list)
+    /// - 後: どの表も、解放済みと別インスタンスの ID が資源を指さない形をしている @inv(ID-1)
     fn audit_ids(&self) -> Result<(), Violation> {
         let consistent = self.processes.consistent()
             && self.threads.consistent()
@@ -74,6 +99,11 @@ impl Kernel {
 
     /// 確保しない操作 (解放、終了、起床、実行権の貸し出し、`Effect` の発行) が使う容量が、
     /// 予約した数だけ残っているか。どの操作が予約し、どの操作が使うかは `docs/capacity.tsv` にある。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 確保しない操作が使う容量が予約した数だけ残っていなければ、その違反 @test(audit_names_every_violation_it_can_report)
+    /// - 後: 解放・終了・起床・貸し出し・`Effect` の発行が使う容量が残っている
     fn audit_capacity(&self) -> Result<(), Violation> {
         let arenas = self.processes.reserved()
             && self.threads.reserved()
@@ -106,6 +136,10 @@ impl Kernel {
         ensure(self.effects.reserved(), Invariant::EffectsKept, "Effect のキューが、上限ぶんの容量を持っていない")
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 実行権・実行待ちの列が食い違えば `RunOnePermit` か `RunQueue` の違反 @test(audit_detects_two_permits_for_one_thread) @test(audit_detects_a_runnable_thread_missing_from_the_queue)
+    /// - 後: 一つのスレッドと一つの worker に実行権は一つで、列はいま貸せるスレッドをちょうど一度ずつ含む @inv(RUN-1) @inv(RUN-2)
     fn audit_runs(&self) -> Result<(), Violation> {
         let lent = self.running.as_slice();
         ensure(
@@ -185,6 +219,10 @@ impl Kernel {
         Ok(())
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 所属・保持・終了の記録が食い違えば `ProcessTree` などの違反 @test(audit_detects_a_thread_outside_its_process)
+    /// - 後: プロセスとスレッドの所属は相互に一致し、終了したプロセスは資源を持たない @inv(PROC-1)
     fn audit_processes(&self) -> Result<(), Violation> {
         for (id, thread) in self.threads.iter() {
             let listed = self
@@ -261,6 +299,9 @@ impl Kernel {
         Ok(())
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 待機・終了の資源・タイマ・I/O・通信路が `object` を固定している数の合計
     fn pins_of(&self, object: ObjectId) -> u64 {
         let waits = count(self.threads.iter().filter(
             |(_, thread)| matches!(&thread.run, Run::Blocked(wait) if wait.targets.iter().any(|t| *t == object)),
@@ -293,6 +334,10 @@ impl Kernel {
             .saturating_add(channels)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 保持か固定の数が保持者の数と食い違えば `ObjectRefs` の違反 @test(audit_detects_a_wrong_reference_count)
+    /// - 後: 資源の参照数と固定数は実際の保持者の数と一致する @inv(OBJ-1)
     fn audit_objects(&self) -> Result<(), Violation> {
         for (id, object) in self.objects.iter() {
             let handles: u64 = self
@@ -308,6 +353,10 @@ impl Kernel {
         Ok(())
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 待機の登録が対象と食い違うか、成立した待機が残っていれば `WaitOnce` か `WaitNoLostWake` の違反 @test(audit_detects_a_lost_wakeup) @test(audit_detects_a_wait_missing_from_its_target) @test(audit_detects_a_wait_resolved_twice)
+    /// - 後: 待機の登録は対象・期限と一対一で、成立した待機は残っていない @inv(WAIT-1) @inv(WAIT-2)
     fn audit_waits(&self) -> Result<(), Violation> {
         for (id, thread) in self.threads.iter() {
             let Run::Blocked(wait) = &thread.run else { continue };
@@ -342,6 +391,10 @@ impl Kernel {
         Ok(())
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 期限の列が順でないか、待機・タイマと食い違えば `TimeOrder` の違反 @test(audit_detects_an_unordered_deadline_list)
+    /// - 後: 期限の列は (時刻, 登録順) の順で、待機・タイマと一対一 @inv(TIME-1)
     fn audit_time(&self) -> Result<(), Violation> {
         let due = self.due.as_slice();
         let sorted = due.iter().zip(due.iter().skip(1)).all(|(a, b)| (a.at, a.seq) <= (b.at, b.seq));
@@ -378,6 +431,9 @@ impl Kernel {
         Ok(())
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `backing` の (保持, マッピング, 保留, 運ばれている保持) を状態から数えた数
     fn backing_refs(&self, backing: BackingId) -> (u64, u64, u64, u64) {
         let mut holds = 0u64;
         let mut maps = 0u64;
@@ -397,6 +453,10 @@ impl Kernel {
         (holds, maps, limbo, transit)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` のマッピングが揃っていないか、重なるか、幅を超えるか、対応づけのバイト数が食い違えば `MemLayout` の違反 @test(audit_detects_overlapping_mappings) @test(audit_detects_a_wrong_mapped_byte_count)
+    /// - 後: マッピングは揃い、重ならず、幅に収まる @inv(MEM-2)
     fn audit_layout(&self, process: ProcessId) -> Result<(), Violation> {
         let Some(process) = self.processes.get(process) else { return Ok(()) };
         let space = &process.space;
@@ -440,6 +500,10 @@ impl Kernel {
         )
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 実体の参照数が食い違うか、保留と古い世代の数が合わなければ `MemBackingAlive` か `MemBarrier` の違反 @test(audit_detects_a_freed_backing_still_mapped) @test(audit_detects_limbo_without_old_runs)
+    /// - 後: 使用中の実体は解放されておらず、保留は古い世代の実行が残る間だけある @inv(MEM-1) @inv(MEM-3)
     fn audit_memory(&self) -> Result<(), Violation> {
         for (id, _) in self.processes.iter() {
             self.audit_layout(id)?;
@@ -466,6 +530,10 @@ impl Kernel {
         )
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 中身・端の保持・運ばれている保持・通知が食い違えば `ChannelKept` の違反 @test(audit_detects_a_channel_out_of_step)
+    /// - 後: 通信路の中身は容量に収まり、保持と通知は中身と一致する @inv(IPC-1)
     fn audit_channels(&self) -> Result<(), Violation> {
         let mut bytes = 0u64;
         for (id, channel) in self.channels.iter() {
@@ -515,6 +583,10 @@ impl Kernel {
         )
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: I/O が無い資源やプロセスを指していれば `IoOnce` などの違反 @test(audit_detects_an_io_pointing_at_nothing)
+    /// - 後: I/O は生きている持ち主と資源だけを指す @inv(IO-1)
     fn audit_ios(&self) -> Result<(), Violation> {
         for (_, io) in self.ios.iter() {
             let alive = self.processes.contains(io.process)
@@ -525,6 +597,10 @@ impl Kernel {
     }
 
     /// 予約しているはずの `Effect` の席を状態から数え直す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 状態から数え直した、予約しているはずの `Effect` の席の数
     fn expected_promises(&self) -> u64 {
         let processes: u64 = self
             .processes
@@ -551,6 +627,10 @@ impl Kernel {
             .saturating_add(u64::from(self.backings.len()))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 予約の数が状態から数えた数と違うか、上限を超えていれば `EffectsKept` の違反 @test(audit_detects_a_lost_effect_promise)
+    /// - 後: 予約の数は受理した操作が出しうる `Effect` の数と一致する @inv(FX-1)
     fn audit_effects(&self) -> Result<(), Violation> {
         ensure(
             u64::from(self.effects.promised()) == self.expected_promises(),

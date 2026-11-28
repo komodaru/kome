@@ -53,18 +53,30 @@ pub struct Stopped {
 
 impl Stopped {
     /// 理由と実行した量から作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 理由と実行した量が渡したもの @test(each_stop_reason_decides_where_the_thread_goes)
     #[must_use]
     pub const fn new(stop: Stop, consumed: Budget) -> Stopped {
         Stopped { stop, consumed }
     }
 
     /// 止まった理由。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 止まった理由 @test(a_context_follows_its_thread_across_workers)
     #[must_use]
     pub const fn stop(&self) -> Stop {
         self.stop
     }
 
     /// 実行した量。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行した量 @test(each_stop_reason_decides_where_the_thread_goes)
     #[must_use]
     pub const fn consumed(&self) -> Budget {
         self.consumed
@@ -79,6 +91,11 @@ pub trait Executor {
     /// `context` の続きを、実行権の範囲で実行し、止まった理由と実行した量を返す。
     ///
     /// 戻るとき、続きの実行に要るものは全て `context` にある。
+    ///
+    /// # 契約
+    /// - 前: `permit` は `Kernel::lent` を通った実行権で、`context` はそのスレッドの文脈 @caller
+    /// - 後: 実行権の範囲で実行し、区切りごとに実行量と中断の要求を確かめて止まった。続きの実行に要るものは全て `context` にある
+    /// - 変える: self, context
     fn run(&mut self, permit: &RunPermit, context: &mut Self::Context) -> Stopped;
 }
 
@@ -109,12 +126,21 @@ pub struct Loaded<C> {
 
 impl<C> Loaded<C> {
     /// 文脈の持ち主のスレッド。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 文脈の持ち主のスレッド @test(a_context_follows_its_thread_across_workers)
     #[must_use]
     pub const fn thread(&self) -> ThreadId {
         self.thread
     }
 
     /// 文脈。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 文脈への書き換えられる参照 @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
+    /// - 変える: self.context
     pub const fn context(&mut self) -> &mut C {
         &mut self.context
     }
@@ -139,28 +165,52 @@ impl<C> Default for Contexts<C> {
 
 impl<C> Contexts<C> {
     /// 空の置き場。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 何も持たない置き場。確保しない @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
     #[must_use]
     pub const fn new() -> Contexts<C> {
         Contexts { slots: List::new(), held: 0 }
     }
 
     /// 文脈を持っているスレッドの数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 文脈を持っているスレッドの数 @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
     #[must_use]
     pub const fn len(&self) -> usize {
         self.held
     }
 
     /// 一つも持っていないか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 一つも持っていないときちょうど真 @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.held == 0
     }
 
     /// `thread` のスロットの席。スレッドの数によらず、一度で引く。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: スロットが表の外なら `None`
+    /// - 後: `thread` のスロットの席への書き換えられる参照
+    /// - 変える: self.slots
     fn seat(&mut self, thread: ThreadId) -> Option<&mut Option<Slot<C>>> {
         self.slots.get_mut(usize::try_from(thread.slot()).ok()?)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` 自身の文脈の記録が無ければ `Refused(NoContext)` (同じスロットの前のスレッドの記録は引かない)
+    /// - 後: `thread` の記録への書き換えられる参照 @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
+    /// - 変える: self.slots
+    /// - 失敗: 何も変えない
     fn slot(&mut self, thread: ThreadId) -> Result<&mut Slot<C>, Error> {
         let slot = self.seat(thread).and_then(Option::as_mut).filter(|slot| slot.thread == thread);
         slot.ok_or(Error::Refused(Refusal::NoContext))
@@ -170,6 +220,13 @@ impl<C> Contexts<C> {
     ///
     /// 同じスロットを使っていた前のスレッドの文脈が残っているときも `Refused(ContextBusy)` を返す
     /// (黙って捨てない)。終了したスレッドの文脈は [`Contexts::remove`] で取り除いておく。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: スロット番号が表せなければ `Exhausted(Identifiers)`、表を伸ばせなければ `Exhausted(HostMemory)`。スロットに文脈が残っていれば `Refused(ContextBusy)` @test(a_context_follows_its_thread_across_workers) @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
+    /// - 後: `thread` の文脈が `context` で、持っている数が一つ増える @test(a_context_follows_its_thread_across_workers)
+    /// - 変える: self.slots, self.held
+    /// - 失敗: 変えうる self.slots — 表を空の席で伸ばしてから拒むことがある。置いてある文脈と数は変えない @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
     pub fn insert(&mut self, thread: ThreadId, context: C) -> Result<(), Error> {
         let at = usize::try_from(thread.slot()).map_err(|_| Error::Exhausted(Resource::Identifiers))?;
         let missing = at.saturating_add(1).saturating_sub(self.slots.len());
@@ -190,6 +247,13 @@ impl<C> Contexts<C> {
     /// 実行権のスレッドの文脈を取り出す。
     ///
     /// 文脈が無ければ `Refused(NoContext)`、既に取り出されていれば `Refused(ContextBusy)`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `permit` のスレッドの文脈が無ければ `Refused(NoContext)`、既に取り出していれば `Refused(ContextBusy)` @test(a_context_follows_its_thread_across_workers)
+    /// - 後: 文脈を取り出し、その実行のために取り出したと記録する @test(a_context_follows_its_thread_across_workers)
+    /// - 変える: self.slots
+    /// - 失敗: 何も変えない @test(a_context_follows_its_thread_across_workers)
     pub fn load(&mut self, permit: &RunPermit) -> Result<Loaded<C>, Error> {
         let thread = permit.thread();
         let slot = self.slot(thread)?;
@@ -206,6 +270,13 @@ impl<C> Contexts<C> {
     ///
     /// その実行のために取り出した記録が無ければ (スレッドの文脈を取り除いた後など)
     /// `Refused(NoContext)` を返し、文脈は捨てる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: その実行のために取り出した記録が無ければ `Refused(NoContext)` で、文脈は捨てる @test(a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one)
+    /// - 後: 文脈が置き場へ戻る @test(a_context_follows_its_thread_across_workers)
+    /// - 変える: self.slots
+    /// - 失敗: 何も変えない @test(a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one)
     pub fn save(&mut self, loaded: Loaded<C>) -> Result<(), Error> {
         let Loaded { thread, run, context } = loaded;
         let slot = self.slot(thread)?;
@@ -220,6 +291,13 @@ impl<C> Contexts<C> {
 
     /// `thread` の文脈を取り除いて返す。実行のために取り出している間は、記録だけを取り除いて
     /// `None` を返す (後の [`Contexts::save`] は `Refused(NoContext)` になり、文脈は捨てられる)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` の文脈の記録が無ければ `Refused(NoContext)` @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
+    /// - 後: 記録を取り除き、置いてあった文脈を返す。取り出している間なら `None` を返し、後の `save` は拒まれる @test(a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one)
+    /// - 変える: self.slots, self.held
+    /// - 失敗: 何も変えない @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
     pub fn remove(&mut self, thread: ThreadId) -> Result<Option<C>, Error> {
         self.slot(thread)?;
         let slot = self.seat(thread).and_then(Option::take).ok_or(Error::Refused(Refusal::NoContext))?;
@@ -241,18 +319,30 @@ pub struct Ran {
 
 impl Ran {
     /// 実行したスレッド。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行したスレッド @test(a_context_follows_its_thread_across_workers)
     #[must_use]
     pub const fn thread(&self) -> ThreadId {
         self.thread
     }
 
     /// 止まった理由と、実行した量。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 止まった理由と実行した量 @test(a_context_follows_its_thread_across_workers)
     #[must_use]
     pub const fn stopped(&self) -> Stopped {
         self.stopped
     }
 
     /// 実行権を返した後のスレッド。[`ThreadFate::Servicing`] なら、Personality が理由を見て処理する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行権を返した後のスレッド @test(a_context_follows_its_thread_across_workers)
     #[must_use]
     pub const fn fate(&self) -> ThreadFate {
         self.fate
@@ -272,17 +362,31 @@ pub struct StartedRun<C> {
 
 impl<C> StartedRun<C> {
     /// 実行権。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: この実行の実行権 @test(two_started_runs_finish_with_their_own_contexts)
     #[must_use]
     pub const fn permit(&self) -> &RunPermit {
         &self.permit
     }
 
     /// 文脈。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: この実行のために取り出した文脈への書き換えられる参照 @test(two_started_runs_finish_with_their_own_contexts)
+    /// - 変える: self.loaded
     pub const fn context(&mut self) -> &mut C {
         &mut self.loaded.context
     }
 
     /// 実行器へ渡す二つ ([`Executor::run`] の引数): 実行権 (読むだけ) と文脈。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行権 (読むだけ) と文脈 (書き換えられる) の組 @test(two_started_runs_finish_with_their_own_contexts)
+    /// - 変える: self.loaded
     pub const fn parts(&mut self) -> (&RunPermit, &mut C) {
         (&self.permit, &mut self.loaded.context)
     }
@@ -306,6 +410,10 @@ pub enum NotStarted {
 
 impl NotStarted {
     /// 理由。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 拒否か失敗の理由 @test(a_run_that_cannot_proceed_still_returns_its_permit)
     #[must_use]
     pub const fn error(&self) -> Error {
         match self {
@@ -314,6 +422,11 @@ impl NotStarted {
     }
 
     /// 受け取らなかった実行権を取り戻す。`Kernel` へ返し済みなら `None`。文脈は取り出していない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 実行権を `Kernel` へ返し済み (`Failed`) なら `None`
+    /// - 後: 受け取らなかった実行権 @test(a_permit_of_another_kernel_never_runs_and_comes_back_whole)
     #[must_use]
     pub fn into_permit(self) -> Option<RunPermit> {
         match self {
@@ -341,6 +454,10 @@ pub enum NotFinished<C> {
 
 impl<C> NotFinished<C> {
     /// 理由。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 拒否か失敗の理由 @test(two_started_runs_finish_with_their_own_contexts)
     #[must_use]
     pub const fn error(&self) -> Error {
         match self {
@@ -349,6 +466,11 @@ impl<C> NotFinished<C> {
     }
 
     /// 受け取らなかった実行を、実行権と文脈の組のまま取り戻す。`Kernel` へ返し済みなら `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 実行権を `Kernel` へ返し済み (`Failed`) なら `None`
+    /// - 後: 受け取らなかった実行 (実行権と文脈の組) @test(two_started_runs_finish_with_their_own_contexts)
     #[must_use]
     pub fn into_run(self) -> Option<StartedRun<C>> {
         match self {
@@ -371,6 +493,10 @@ pub enum NotRun<C> {
 
 impl<C> NotRun<C> {
     /// 理由。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 始める所か終える所の理由 @test(a_run_that_cannot_proceed_still_returns_its_permit)
     #[must_use]
     pub const fn error(&self) -> Error {
         match self {
@@ -382,6 +508,13 @@ impl<C> NotRun<C> {
 
 /// worker の一回ぶん: 実行権を借り、文脈を載せ、実行し、文脈を降ろし、実行権を返す。
 /// 貸せるスレッドが無ければ `None`。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `grant` が拒めば `NotStarted(Failed)`。他は `run_permit` と同じ @test(a_run_that_cannot_proceed_still_returns_its_permit)
+/// - 後: 貸せるスレッドが無ければ `None`。あれば一度実行して結果を返す (`run_permit` と同じ) @test(a_context_follows_its_thread_across_workers)
+/// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held
+/// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held — 借りた後の失敗では実行権を返してスレッドをサービス中にしている。`grant` の拒否では何も変えない @test(a_run_that_cannot_proceed_still_returns_its_permit)
 pub fn run_once<E: Executor>(
     kernel: &mut Kernel,
     worker: WorkerId,
@@ -400,6 +533,13 @@ pub fn run_once<E: Executor>(
 /// ([`NotStarted::Rejected`])。それ以外の失敗を返すときは、実行権を必ず `kernel` へ返している: 文脈が
 /// 無い、または実行器が状況と合わない理由を返したときは、スレッドをサービス中にして ([`Stop::Trap`])、
 /// その失敗を返す。スレッドが終了したら文脈を取り除く。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `kernel` が貸していない実行権なら `NotStarted(Rejected)` で実行権を返す。文脈が無いか、実行器が状況と合わない理由を返せば、実行権を返してスレッドをサービス中にし、その失敗を返す @test(a_run_that_cannot_proceed_still_returns_its_permit) @test(a_permit_of_another_kernel_never_runs_and_comes_back_whole)
+/// - 後: 文脈を載せて一度実行し、文脈を戻し、止まった理由で実行権を返して結果を返す。終了したスレッドの文脈は取り除く @test(a_context_follows_its_thread_across_workers)
+/// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held
+/// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held — `Rejected` の他の失敗では実行権を返し、スレッドをサービス中にしている @test(a_run_that_cannot_proceed_still_returns_its_permit)
 pub fn run_permit<E: Executor>(
     kernel: &mut Kernel,
     permit: RunPermit,
@@ -417,6 +557,13 @@ pub fn run_permit<E: Executor>(
 /// [`run_permit`] を二つに分けたもの。ゲストを実行している間は `Kernel` を借りないので、
 /// 複数の worker が一つの `Kernel` を順番に使いながら、ゲストは並行に実行できる。
 /// 文脈が無ければ、実行権を返してから ([`Stop::Trap`]) その失敗を返す。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `kernel` が貸していない実行権なら `Rejected` で、何も変えず文脈にも触れない。文脈を取り出せなければ実行権を返してスレッドをサービス中にし、`Failed` @test(a_permit_of_another_kernel_never_runs_and_comes_back_whole) @test(a_run_that_cannot_proceed_still_returns_its_permit)
+/// - 後: 実行権と、その実行のために取り出した文脈の組 @test(two_started_runs_finish_with_their_own_contexts)
+/// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, contexts.slots
+/// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers — 文脈が無いときは実行権を返してスレッドをサービス中にしている。`Rejected` では何も変えない @test(a_run_that_cannot_proceed_still_returns_its_permit)
 pub fn start_run<C>(kernel: &mut Kernel, permit: RunPermit, contexts: &mut Contexts<C>) -> Result<StartedRun<C>, NotStarted> {
     if let Err(error) = kernel.lent(&permit) {
         return Err(NotStarted::Rejected { permit, error });
@@ -431,6 +578,13 @@ pub fn start_run<C>(kernel: &mut Kernel, permit: RunPermit, contexts: &mut Conte
 ///
 /// `kernel` が貸している実行権でなければ、何も変えずに、始めた実行をそのまま返す
 /// ([`NotFinished::Rejected`])。それ以外の失敗を返すときの実行権の行き先は [`run_permit`] と同じ。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `kernel` が貸していない実行権なら `Rejected` で、何も変えず実行をそのまま返す。文脈を戻せないか理由が実行と合わなければ、実行権を返してスレッドをサービス中にし、`Failed` @test(two_started_runs_finish_with_their_own_contexts) @test(a_run_that_cannot_proceed_still_returns_its_permit)
+/// - 後: 文脈を戻し、止まった理由で実行権を返し、終了したスレッドの文脈を取り除いて結果を返す @test(a_context_follows_its_thread_across_workers)
+/// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, contexts.slots, contexts.held
+/// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, contexts.slots, contexts.held — `Rejected` の他の失敗では実行権を返し、スレッドをサービス中にしている @test(a_run_that_cannot_proceed_still_returns_its_permit)
 pub fn finish_run<C>(kernel: &mut Kernel, run: StartedRun<C>, stopped: Stopped, contexts: &mut Contexts<C>) -> Result<Ran, NotFinished<C>> {
     if let Err(error) = kernel.lent(&run.permit) {
         return Err(NotFinished::Rejected { run, error });
@@ -460,6 +614,11 @@ pub fn finish_run<C>(kernel: &mut Kernel, run: StartedRun<C>, stopped: Stopped, 
 ///
 /// 呼ぶのは `Kernel::lent` が認めた実行権についてだけである。その実行権を `Stop::Trap` で返すのを
 /// 拒否するのは、貸し出しの記録が壊れているときだけなので、それは内部の障害として報告する。
+///
+/// # 契約
+/// - 前: `permit` は `Kernel::lent` が認めた実行権 @caller
+/// - 後: 実行権を `Trap` で返してスレッドをサービス中にし、`why` を返す。返せなければ内部の障害を返す @test(a_run_that_cannot_proceed_still_returns_its_permit)
+/// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers
 fn hand_back(kernel: &mut Kernel, permit: RunPermit, consumed: Budget, why: Error) -> Error {
     match kernel.relinquish(permit, Stop::Trap, consumed) {
         Ok(_) => why,

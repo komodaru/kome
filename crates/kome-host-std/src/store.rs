@@ -28,12 +28,23 @@ pub struct FlatStore {
 
 impl FlatStore {
     /// 空の置き場。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実体が一つも無い置き場 @test(the_flat_store_keeps_contents_within_each_backing)
     #[must_use]
     pub const fn new() -> FlatStore {
         FlatStore { backings: BTreeMap::new() }
     }
 
     /// 0 で埋めた `len` バイトの実体を置く。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `backing` が既にあれば `DUPLICATE`、`len` バイトを確保できなければ `NO_MEMORY`
+    /// - 後: 0 で埋めた `len` バイトの `backing` が置かれる @test(the_flat_store_keeps_contents_within_each_backing)
+    /// - 変える: self.backings
+    /// - 失敗: 何も変えない @test(the_flat_store_keeps_contents_within_each_backing)
     pub fn create(&mut self, backing: BackingId, len: u64) -> Result<(), HostError> {
         if self.backings.contains_key(&backing) {
             return Err(fault::DUPLICATE);
@@ -47,17 +58,30 @@ impl FlatStore {
     }
 
     /// 実体を捨てる。あったかを返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `backing` が無くなり、あったときだけ真 @test(the_flat_store_keeps_contents_within_each_backing)
+    /// - 変える: self.backings
     pub fn retire(&mut self, backing: BackingId) -> bool {
         self.backings.remove(&backing).is_some()
     }
 
     /// 置いてある実体の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 置いてある実体の数 @test(the_flat_store_keeps_contents_within_each_backing)
     #[must_use]
     pub fn len(&self) -> usize {
         self.backings.len()
     }
 
     /// 実体が一つも無いか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実体が一つも無いとき真 @test(the_flat_store_keeps_contents_within_each_backing)
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.backings.is_empty()
@@ -65,6 +89,11 @@ impl FlatStore {
 }
 
 /// `offset` から `len` バイトの、バイト列の中での範囲。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 位置か終わりが `usize` に収まらなければ `None`
+/// - 後: `offset` から `len` バイトの範囲 @test(the_flat_store_keeps_contents_within_each_backing)
 fn span(offset: BackingOffset, len: usize) -> Option<core::ops::Range<usize>> {
     let start = usize::try_from(offset.get()).ok()?;
     Some(start..start.checked_add(len)?)

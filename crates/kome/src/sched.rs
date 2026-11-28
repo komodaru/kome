@@ -52,12 +52,20 @@ pub struct Budget(u64);
 
 impl Budget {
     /// 数値から作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行量が `units` @test(each_stop_reason_decides_where_the_thread_goes)
     #[must_use]
     pub const fn new(units: u64) -> Budget {
         Budget(units)
     }
 
     /// 実行量の数値。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行量の数値 @test(each_stop_reason_decides_where_the_thread_goes)
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
@@ -70,12 +78,20 @@ pub struct WorkerId(u32);
 
 impl WorkerId {
     /// 数値から作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数値が `value` の worker の識別 @test(a_worker_holds_one_permit_and_a_thread_is_lent_once)
     #[must_use]
     pub const fn new(value: u32) -> WorkerId {
         WorkerId(value)
     }
 
     /// 識別の数値。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 識別の数値 @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0
@@ -88,11 +104,18 @@ impl WorkerId {
 pub struct RunGen(u64);
 
 impl RunGen {
+    /// # 契約
+    /// - 前: `value` はこの `Kernel` が貸した実行の通し番号
+    /// - 後: その番号の実行
     pub(crate) const fn new(value: u64) -> RunGen {
         RunGen(value)
     }
 
     /// 記録と診断のための数値。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行の番号。一つの `Kernel` の中でスレッドをまたいで一意 @test(run_counts_follow_grants)
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
@@ -114,42 +137,70 @@ pub struct RunPermit {
 
 impl RunPermit {
     /// 貸した実行インスタンス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 貸した実行インスタンス @test(a_permit_given_to_the_wrong_kernel_comes_back)
     #[must_use]
     pub const fn instance(&self) -> InstanceId {
         self.instance
     }
 
     /// 実行するスレッド。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行するスレッド @test(a_worker_holds_one_permit_and_a_thread_is_lent_once)
     #[must_use]
     pub const fn thread(&self) -> ThreadId {
         self.thread
     }
 
     /// スレッドのプロセス (アドレス空間の持ち主)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: スレッドのプロセス @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn process(&self) -> ProcessId {
         self.process
     }
 
     /// 実行を担当する worker。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行を担当する worker @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn worker(&self) -> WorkerId {
         self.worker
     }
 
     /// このスレッドの何回目の実行か。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: この実行の番号 @test(run_counts_follow_grants)
     #[must_use]
     pub const fn run(&self) -> RunGen {
         self.run
     }
 
     /// 貸した時点のアドレス空間の世代。実行器はこの世代で検証したマッピングだけを使う。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 貸した時点のアドレス空間の世代 @test(the_map_generation_counts_changes)
     #[must_use]
     pub const fn map(&self) -> MapGen {
         self.map
     }
 
     /// 実行してよい量。実行器は区切りごとに検査し、使い切ったら実行権を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行してよい量 (`Limits::quantum`) @test(each_stop_reason_decides_where_the_thread_goes)
     #[must_use]
     pub const fn budget(&self) -> Budget {
         self.budget
@@ -169,12 +220,20 @@ impl Priority {
     pub const DEFAULT: Priority = Priority(128);
 
     /// 数値から作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 値が `level` の優先度 @test(the_highest_priority_runs_first_and_equals_run_in_order)
     #[must_use]
     pub const fn new(level: u8) -> Priority {
         Priority(level)
     }
 
     /// 優先度の数値。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 優先度の数値 @test(the_highest_priority_runs_first_and_equals_run_in_order)
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
@@ -212,6 +271,11 @@ pub(crate) enum Next {
 }
 
 /// その理由で実行権を返してよいか。受理する前の検査で、整数だけで決まる。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 使い切っていないのに `BudgetExhausted` なら `BudgetRemains`、中断を求めていないのに `Interrupted` なら `NotInterrupted`
+/// - 後: 他の理由は受け付ける @kani(a_stop_reason_is_accepted_only_when_it_fits)
 pub(crate) const fn stop_allowed(stop: Stop, interrupted: bool, lent: Budget, consumed: Budget) -> Result<(), Refusal> {
     match stop {
         Stop::BudgetExhausted if consumed.0 < lent.0 => Err(Refusal::BudgetRemains),
@@ -221,6 +285,10 @@ pub(crate) const fn stop_allowed(stop: Stop, interrupted: bool, lent: Budget, co
 }
 
 /// 受理した後のスレッドの行き先。実行中に受けた終了要求 `kill` が、どの理由よりも先に効く。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 終了要求があればその終了。なければ `Exited` は終了、`Trap` と `Fault` はサービス中、他は実行待ち @test(each_stop_reason_decides_where_the_thread_goes)
 pub(crate) const fn after_stop(stop: Stop, kill: Option<ExitCode>) -> Next {
     match (kill, stop) {
         (Some(code), _) | (None, Stop::Exited(code)) => Next::Exit(code),
@@ -244,6 +312,10 @@ pub enum NotRelinquished {
 
 impl NotRelinquished {
     /// 理由。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 拒否か障害の理由 @test(a_stop_that_does_not_fit_the_run_is_refused_and_the_permit_comes_back)
     #[must_use]
     pub const fn error(&self) -> Error {
         match self {
@@ -252,6 +324,11 @@ impl NotRelinquished {
     }
 
     /// 拒否された実行権を取り戻す。受理した後の障害なら、実行権は消費済みで `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 受理した後の障害なら `None` (実行権は消費済み) @test(a_failure_after_acceptance_consumes_the_permit)
+    /// - 後: 受理する前に拒否した実行権 @test(a_permit_given_to_the_wrong_kernel_comes_back)
     #[must_use]
     pub fn into_permit(self) -> Option<RunPermit> {
         match self {
@@ -278,6 +355,15 @@ impl Kernel {
     ///
     /// 権限を減らす変更の後、古い世代で実行中のスレッドが残っているプロセスの
     /// スレッドへは貸さない (台帳 MEM-3)。手数は、実行待ちのスレッドの数の対数で済む。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `worker` が実行権を持っていれば `Refused(WorkerBusy)`、worker の数が上限なら `Exhausted(Workers)`。実行の番号か `Effect` の席が尽きれば `Exhausted(..)` @test(a_worker_holds_one_permit_and_a_thread_is_lent_once) @test(lending_without_room_in_the_table_changes_nothing)
+    /// - 後: 貸せるスレッドが無ければ `None`。あれば優先度が最も高い中で最も先に実行待ちになったスレッドを実行中にし、その実行権を返す @test(the_highest_priority_runs_first_and_equals_run_in_order) @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
+    /// - 変える: self.ready, self.threads, self.running, self.seq, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 一つのスレッドに実行権は一つ、一つの worker にも一つ。古い世代の実行が残るプロセスへは貸さない @tla(RunPermits:OneWorkerOnePermit) @tla(RunPermits:NoOvertake) @tla(MemBarrier:NoLendBehindBarrier)
+    /// - 不変: 実行権の数は実行中のスレッドと一致する @inv(RUN-1) @inv(RUN-2) @inv(MEM-3) @inv(FX-1)
     pub fn grant(&mut self, worker: WorkerId) -> Result<Option<RunPermit>, Error> {
         self.worker_free(worker)?;
         // 列の先頭が、貸せるスレッドの中で最も先に貸すものである ([`crate::runq`])。
@@ -293,6 +379,15 @@ impl Kernel {
     /// 順序をホストが決める実行 (決まった順序の再現、順序の探索) に使う。優先度と待ち順は
     /// 見ない。貸せる状態でなければ `Refused(NotReady)`、古い世代の実行が残るプロセスなら
     /// `Refused(Barrier)` (台帳 MEM-3)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`。`worker` が実行権を持っていれば `Refused(WorkerBusy)`、worker の数が上限なら `Exhausted(Workers)`。実行待ちでないか停止要求があれば `Refused(NotReady)`、古い世代の実行が残るプロセスなら `Refused(Barrier)`。番号か席が尽きれば `Exhausted(..)` @test(a_named_grant_ignores_the_order_but_not_the_rules)
+    /// - 後: `thread` を実行中にし、その実行権を返す。優先度と待ち順は見ない @test(a_named_grant_ignores_the_order_but_not_the_rules)
+    /// - 変える: self.ready, self.threads, self.running, self.seq, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 一つのスレッドに実行権は一つ @tla(RunPermits:LentWhileRunning)
+    /// - 不変: 実行権の数は実行中のスレッドと一致する @inv(RUN-1) @inv(RUN-2) @inv(MEM-3) @inv(FX-1)
     pub fn grant_thread(&mut self, worker: WorkerId, thread: ThreadId) -> Result<RunPermit, Error> {
         let entry = self.threads.find(thread, &self.lineage)?;
         self.worker_free(worker)?;
@@ -307,6 +402,12 @@ impl Kernel {
     /// いま貸せるスレッドの `at` 番目。0 番目は [`Kernel::grant`] が次に貸すスレッドである。
     /// 1 番目から後の並びは、同じ入力列なら同じだが、貸す順でも待った順でもない。
     /// 順序をホストが決めるときに、貸す候補を数えるのに使う。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が貸せるスレッドの数以上なら `None`
+    /// - 後: いま貸せるスレッドの `at` 番目。0 番目は `grant` が次に貸すスレッド @test(the_run_queue_lends_in_the_same_order_as_a_scan_of_every_thread)
+    /// - 順序: なし
     #[must_use]
     pub fn ready_thread(&self, at: usize) -> Option<ThreadId> {
         self.ready.get(at).map(|waiting| waiting.thread)
@@ -314,6 +415,15 @@ impl Kernel {
 
     /// 実行中の `thread` へ中断を要求する (優先度の高いスレッドへ譲らせる、時間切れにする)。
     /// 一度の実行につき、中断の要求は一度だけ出る。実行中でなければ `Refused(NotRunning)`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、実行中でなければ `Refused(NotRunning)`
+    /// - 後: まだ求めていなければ `Interrupt` を一度出す @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
+    /// - 変える: self.threads, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 一度の実行につき中断の要求は一度だけ @tla(RunPermits:InterruptOnce)
+    /// - 不変: 中断の席は貸すときに予約してある @inv(FX-1) @inv(RUN-1)
     pub fn preempt_thread(&mut self, thread: ThreadId) -> Result<(), Error> {
         match self.threads.find(thread, &self.lineage)?.run {
             Run::Running { .. } => self.interrupt(thread),
@@ -322,6 +432,15 @@ impl Kernel {
     }
 
     /// 優先度を変える。変える前の値を返す。実行待ちになった順番は変えない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
+    /// - 後: 変える前の優先度を返し、優先度が `priority` になり、列の中なら正しい位置へ動く。待ち順は変えない @test(the_highest_priority_runs_first_and_equals_run_in_order)
+    /// - 変える: self.threads, self.ready
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: なし
+    /// - 不変: 列の先頭が最も先に貸すスレッド @inv(RUN-2)
     pub fn set_priority(&mut self, thread: ThreadId, priority: Priority) -> Result<Priority, Error> {
         let entry = self.threads.find_mut(thread, &self.lineage)?;
         let previous = core::mem::replace(&mut entry.priority, priority);
@@ -332,11 +451,22 @@ impl Kernel {
     }
 
     /// 優先度。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
+    /// - 後: いまの優先度 @test(the_highest_priority_runs_first_and_equals_run_in_order)
+    /// - 順序: なし
     pub fn priority(&self, thread: ThreadId) -> Result<Priority, Error> {
         Ok(self.threads.find(thread, &self.lineage)?.priority)
     }
 
     /// `worker` が実行権を持っておらず、worker の数に空きがあるか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `worker` が実行権を持っていれば `Refused(WorkerBusy)`、worker の数が上限なら `Exhausted(Workers)` @test(a_worker_holds_one_permit_and_a_thread_is_lent_once)
+    /// - 後: `worker` に実行権を貸せる
     fn worker_free(&self, worker: WorkerId) -> Result<(), Error> {
         if self.running.iter().any(|lent| lent.worker == worker) {
             return Err(Error::Refused(Refusal::WorkerBusy));
@@ -348,6 +478,14 @@ impl Kernel {
     }
 
     /// 実行待ちの列の `at` 番目のスレッドの実行権を貸す。貸す相手を選ぶ二つの入口が共に通る。
+    ///
+    /// # 契約
+    /// - 前: `worker` は空いている
+    /// - 拒む: 実行の番号か `Effect` の席が尽きれば `Exhausted(..)`。列か記録が食い違うか、実行中の表に空きが無ければ `Broken(..)` @test(lending_without_room_in_the_table_changes_nothing)
+    /// - 後: 列の `at` 番目のスレッドを列から外して実行中にし、新しい番号と、中断の席と、貸した時点の世代を持つ実行権を返す @test(run_counts_follow_grants)
+    /// - 変える: self.ready, self.threads, self.running, self.seq, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 一つのスレッドに実行権は一つ @inv(RUN-1) @inv(RUN-2) @inv(FX-1)
     fn lend(&mut self, worker: WorkerId, at: usize) -> Result<RunPermit, Error> {
         let thread = self.ready.get(at).ok_or(Error::Broken(Invariant::RunQueue))?.thread;
         let entry = self.threads.get(thread).ok_or(Error::Broken(Invariant::RunQueue))?;
@@ -386,6 +524,15 @@ impl Kernel {
     /// 古い実行権、別インスタンスの実行権、状況と合わない理由 (実行量が残っているのに
     /// [`Stop::BudgetExhausted`]、要求していないのに [`Stop::Interrupted`]) は、状態を変えずに
     /// 拒否し、実行権を [`NotRelinquished::Rejected`] に入れて返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 別のインスタンスの実行権なら `Foreign`、返し済みなら `Refused(StalePermit)`、理由が実行と合わなければ `Refused(BudgetRemains)`/`Refused(NotInterrupted)`。どれも実行権を `Rejected` で返す。受理した後の障害は `Failed` で、実行権は消費する @test(a_stop_that_does_not_fit_the_run_is_refused_and_the_permit_comes_back) @test(a_stale_or_foreign_permit_changes_nothing) @test(a_failure_after_acceptance_consumes_the_permit)
+    /// - 後: 実行した量を足し、スレッドを理由と要求で決まる行き先 (実行待ち・サービス中・終了) へ進めて返す。古い世代の最後の実行なら保留を手放してプロセスを列へ戻す @test(each_stop_reason_decides_where_the_thread_goes) @test(a_reducing_change_bars_the_process_until_old_runs_stop)
+    /// - 変える: self.threads, self.running, self.ready, self.seq, self.processes, self.objects, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
+    /// - 失敗: 何も変えない @test(a_stale_or_foreign_permit_changes_nothing) @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 一つの実行権は一度だけ返る @tla(RunPermits:LentWhileRunning) @test(a_worker_holds_one_permit_and_a_thread_is_lent_once)
+    /// - 不変: 実行権の数は実行中のスレッドと一致し、古い世代の数は実際の実行と一致する @inv(RUN-1) @inv(RUN-2) @inv(MEM-3) @inv(MEM-1) @inv(FX-1)
     pub fn relinquish(
         &mut self,
         permit: RunPermit,
@@ -408,12 +555,23 @@ impl Kernel {
     ///
     /// 別の実行インスタンスの実行権なら `Foreign`、返し済みなら `Refused(StalePermit)`。実行器は、
     /// これを通った実行権でだけ実行を始める ([`crate::start_run`])。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 別のインスタンスの実行権なら `Foreign`、返し済みなら `Refused(StalePermit)` @test(a_permit_of_another_kernel_never_runs_and_comes_back_whole)
+    /// - 後: 実行権はこの `Kernel` が貸していて、まだ返っていない @test(a_restored_state_refuses_a_permit_lent_by_the_original)
+    /// - 順序: なし
     pub fn lent(&self, permit: &RunPermit) -> Result<(), Error> {
         self.admit(permit).map(|_| ())
     }
 
     /// 実行権が、この状態が貸していて、まだ返っていないものかを確かめる。状態は変えない。
     /// 貸した実行の (古い世代か, 中断を要求済みか) を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 別のインスタンスの実行権なら `Foreign`、返し済みなら `Refused(StalePermit)` @test(a_stale_or_foreign_permit_changes_nothing)
+    /// - 後: 貸した実行の (古い世代か, 中断を求めたか)
     fn admit(&self, permit: &RunPermit) -> Result<(bool, bool), Error> {
         if permit.instance != self.lineage.instance() {
             return Err(Error::Foreign);
@@ -431,6 +589,14 @@ impl Kernel {
     }
 
     /// 受理した実行権のスレッドを、次の状態へ進める。
+    ///
+    /// # 契約
+    /// - 前: 実行権は `admit` と `stop_allowed` を通った
+    /// - 拒む: 記録が食い違えば `Broken(..)`
+    /// - 後: 実行した量を足し、実行中の記録を外し、使わなかった中断の席を返し、行き先へ進める。古い世代の最後の実行なら保留を手放してプロセスを列へ戻す @test(each_stop_reason_decides_where_the_thread_goes)
+    /// - 変える: self.threads, self.running, self.ready, self.seq, self.processes, self.objects, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
+    /// - 失敗: 何も変えない
+    /// - 不変: 実行権の数は実行中のスレッドと一致する @inv(RUN-1) @inv(MEM-3) @inv(FX-1)
     fn take_back(
         &mut self,
         thread: ThreadId,
@@ -477,6 +643,11 @@ impl Kernel {
     }
 
     /// 実行権を貸している worker の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 実行権を貸している worker の数 @test(run_counts_follow_grants)
+    /// - 順序: なし
     #[must_use]
     pub fn running_count(&self) -> usize {
         self.running.len()
@@ -484,6 +655,11 @@ impl Kernel {
 
     /// いま貸せるスレッドの数。実行待ちでも、停止要求があるスレッドと、古い世代の実行が
     /// 残っているプロセスのスレッドは数えない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: いま貸せるスレッドの数 @test(the_run_queue_lends_in_the_same_order_as_a_scan_of_every_thread)
+    /// - 順序: なし
     #[must_use]
     pub fn ready_count(&self) -> usize {
         self.ready.len()

@@ -171,6 +171,15 @@ pub enum Reply {
 
 impl Kernel {
     /// 一つの操作を適用する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: その操作のメソッドが拒むときと同じ値。実行権の返却の拒否は失敗ではなく `Returned` で返す @test(apply_is_the_same_as_calling_the_method)
+    /// - 後: その操作のメソッドを呼んだのと同じ状態と返答 (`Receive` は渡したバッファへ書く) @test(apply_is_the_same_as_calling_the_method)
+    /// - 変える: self
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 操作のメソッドと同じ @test(apply_is_the_same_as_calling_the_method)
+    /// - 不変: 全ての不変条件を保つ @inv(RUN-1) @inv(RUN-2) @inv(ID-1) @inv(IO-1) @inv(IPC-1) @inv(WAIT-1) @inv(WAIT-2) @inv(MEM-1) @inv(MEM-2) @inv(MEM-3) @inv(FX-1) @inv(OBJ-1) @inv(TIME-1) @inv(PROC-1) @inv(ERR-1)
     pub fn apply(&mut self, input: Input<'_>) -> Result<Reply, Error> {
         Ok(match input {
             Input::CreateProcess(width, page) => {

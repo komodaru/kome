@@ -605,7 +605,7 @@ pub const RULES: &[Rule] = &[
         breaks: &[
             |repo| repo.edit(LOOKUP_RS, |text| {
                 // `containing` の仕様を丸ごと取り除く。
-                let (before, rest) = text.split_once("/// `addr` を含むマッピングの位置。\n#[cfg_attr(verus_keep_ghost, verus_spec(found =>").unwrap_or((text, ""));
+                let (before, rest) = text.split_once("/// - 後: `addr` を含むマッピングの位置 @verus(containing)\n#[cfg_attr(verus_keep_ghost, verus_spec(found =>").unwrap_or((text, ""));
                 let (_, after) = rest.split_once("))]\n").unwrap_or(("", ""));
                 format!("{before}{after}")
             }),
@@ -933,6 +933,12 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome/src/ipc.rs", |text| text.replacen("    /// - 変える: buffer, self.channels,", "    /// - 変える: self.channels,", 1)),
             // 試験の中の補助の関数 (`#[test]` の無い関数) を証拠にする。
             |repo| repo.edit("crates/kome/src/object.rs", |text| text.replacen("最初の数の新しい資源を返す @test(a_satisfied_wait_does_not_register)", "最初の数の新しい資源を返す @test(semaphore)", 1)),
+            // 渡すだけのメソッドと同じ名前の kome のメソッド (`kernel.map(..)`) の書き込みを「変える」から落とす。
+            |repo| repo.edit("crates/kome/src/backend.rs", |text| text.replacen("/// - 変える: kernel.processes, kernel.backings, observer\n", "/// - 変える: observer\n", 1)),
+            // 関数として渡した `Option::take` の書き込み (`self.seat(..).and_then(Option::take)`) を「変える」から落とす。
+            |repo| repo.edit("crates/kome/src/exec.rs", |text| text.replacen("@test(a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one)\n    /// - 変える: self.slots, self.held\n", "@test(a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one)\n    /// - 変える: self.held\n", 1)),
+            // 閉包が貸すもの (`Some(range).and_then(|range| self.bytes.get_mut(range))`) への書き込みを「変える」から落とす。
+            |repo| repo.edit("crates/kome/src/fast.rs", |text| text.replacen("    /// - 変える: self.bytes\n    /// - 失敗: 何も変えない @test(linear_contents_read_and_write_inside_the_backing_only)\n", "    /// - 変える: なし\n", 1).replacen("        self.bytes.get_mut(range).ok_or(Self::OUTSIDE)?.fill(0);\n", "        let to = Some(range).and_then(|range| self.bytes.get_mut(range)).ok_or(Self::OUTSIDE)?;\n        to.fill(0);\n", 1)),
             // 別名 (`let owner = self.alive_mut(..)?`) の型から呼んだ関数を見つけ、その失敗の約束を使う。
             |repo| repo.edit("crates/kome/src/process.rs", |text| text.replacen("    /// - 失敗: 何も変えない @test(holdings_limit_counts_kinds_not_references)\n", "    /// - 失敗: 変えうる self.list — 試験のための誤り\n", 1)),
         ],

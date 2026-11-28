@@ -29,14 +29,32 @@ use sync::{Arc, AtomicU64, Condvar, Mutex, MutexGuard, Ordering};
 pub trait Personality<C> {
     /// ゲストが止まった後に呼ばれる。サービス中になったスレッド ([`kome::ThreadFate::Servicing`]) は、
     /// ここで処理して [`Kernel::continue_thread`] などを呼ぶ。
+    ///
+    /// # 契約
+    /// - 前: 錠の中で、`ran` を返した直後に呼ばれる @caller
+    /// - 拒む: 実装が返す失敗。ホストはそれを返して閉じる
+    /// - 後: サービス中になったスレッドを、実装が続けるか終える @test(workers_run_every_thread_to_its_end)
+    /// - 変える: kernel, contexts
+    /// - 失敗: 変えうる kernel, contexts — 実装の途中で失敗しうる。ホストは閉じて続けない
     fn stopped(&mut self, kernel: &mut Kernel, contexts: &mut Contexts<C>, ran: &Ran) -> Result<(), Error>;
 
     /// kome が外へ頼んだ仕事。実行中の worker への割り込み ([`Effect::Interrupt`]) だけは
     /// ホストが先に処理するので、ここへは来ない。
+    ///
+    /// # 契約
+    /// - 前: 錠の中で、`Effect::Interrupt` の他の、`poll_effect` が返した順に呼ばれる @caller
+    /// - 拒む: 実装が返す失敗。ホストはそれを返して閉じる
+    /// - 後: 実装が `effect` を処理する @test(workers_run_every_thread_to_its_end)
+    /// - 変える: kernel
+    /// - 失敗: 変えうる kernel — 実装の途中で失敗しうる。ホストは閉じて続けない
     fn effect(&mut self, kernel: &mut Kernel, effect: Effect) -> Result<(), Error>;
 
     /// 仕事が全て終わったか。真を返すと、ホストは自分を閉じ、worker は戻る。
     /// 状態が変わるたびに錠の中で呼ばれる。
+    ///
+    /// # 契約
+    /// - 前: 錠の中で呼ばれる @caller
+    /// - 後: 真ならホストは自分を閉じ、worker は戻る @test(the_host_closes_itself_when_the_personality_is_finished) @test(a_host_finished_from_the_start_lets_its_workers_go)
     fn finished(&self) -> bool {
         false
     }
@@ -103,17 +121,30 @@ pub struct InterruptSlot {
 
 impl InterruptSlot {
     /// 何も求められていない置き場。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 何も求めていない置き場。どの実行権にも `requested` は偽 @test(an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
     #[must_use]
     pub fn new() -> InterruptSlot {
         InterruptSlot { wanted: Arc::new(AtomicU64::new(NO_INTERRUPT)) }
     }
 
     /// 実行 `run` を止めるよう求める ([`Effect::Interrupt`] を受け取ったとき)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: この置き場を見る全ての口で、`run` の実行権にだけ `requested` が真になり、前の求めは消える @test(an_interrupt_reaches_the_running_worker_without_the_lock) @test(an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
+    /// - 変える: self.wanted
     pub fn ask(&self, run: RunGen) {
         self.wanted.store(run.get(), Ordering::SeqCst);
     }
 
     /// 求めを見る口。実行器に持たせる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: この置き場の求めを、錠を取らずに見る口 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     #[must_use]
     pub fn watch(&self) -> Interrupt {
         Interrupt { wanted: Arc::clone(&self.wanted) }
@@ -134,6 +165,10 @@ pub struct Interrupt {
 
 impl Interrupt {
     /// この実行権での実行を止めるよう求められているか。前の実行への求めには、偽を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 最後の求めが `permit` の実行を名指すときだけ真 @test(an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
     #[must_use]
     pub fn requested(&self, permit: &RunPermit) -> bool {
         self.wanted.load(Ordering::SeqCst) == permit.run().get()
@@ -165,6 +200,10 @@ type Guard<'a, C, P> = MutexGuard<'a, State<C, P>>;
 
 impl<C, P: Personality<C>> Host<C, P> {
     /// `workers` 個の worker を持つホストを作る。`clock` は、単調に進む今の時刻を返す。
+    ///
+    /// # 契約
+    /// - 前: `clock` は単調に進む @caller
+    /// - 後: 閉じていない、`workers` 個の割り込みの置き場を持つホスト @test(workers_run_every_thread_to_its_end)
     pub fn new(
         kernel: Kernel,
         personality: P,
@@ -176,11 +215,20 @@ impl<C, P: Personality<C>> Host<C, P> {
         Host { inner: Arc::new(Inner { state: Mutex::new(state), work: Condvar::new(), watch: Condvar::new(), interrupts, clock: Box::new(clock) }) }
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 錠を持ったスレッドがパニックしていれば `Poisoned`
+    /// - 後: 錠を取った状態
     fn lock(&self) -> Result<Guard<'_, C, P>, HostFault> {
         self.inner.state.lock().map_err(|_| HostFault::Poisoned)
     }
 
     /// worker への割り込みの求めを見る口。実行器に持たせる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `worker` がこのホストに無ければ `NoWorker` @test(an_interrupt_reaches_the_running_worker_without_the_lock)
+    /// - 後: `worker` の割り込みの求めを見る口 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     pub fn interrupt(&self, worker: WorkerId) -> Result<Interrupt, HostFault> {
         let wanted = usize::try_from(worker.get()).ok().and_then(|at| self.inner.interrupts.get(at));
         Ok(wanted.ok_or(HostFault::NoWorker)?.watch())
@@ -188,6 +236,13 @@ impl<C, P: Personality<C>> Host<C, P> {
 
     /// 時刻を進め、kome が外へ頼んだ仕事を全て処理する。錠の中で、状態を変えた後に必ず呼ぶ。
     /// 期限が来たか、頼まれた仕事があったかを返す (あれば、待っている者を起こす)。
+    ///
+    /// # 契約
+    /// - 前: 錠の中で呼ぶ @caller
+    /// - 拒む: kome か Personality の失敗は `Kernel`。名指しの worker が無ければ `NoWorker`
+    /// - 後: kome の時刻が時計に追いつき、頼まれた仕事が全て処理され、Personality が終わったならホストは閉じる。期限が来たか仕事があったか閉じたとき真 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(a_thread_ended_while_not_running_leaves_no_context_behind)
+    /// - 変える: state.kernel, state.contexts, state.personality, state.closed
+    /// - 失敗: 変えうる state.kernel, state.contexts, state.personality — 仕事を途中まで処理した後に失敗しうる。呼んだ worker はホストを閉じる @test(a_failing_worker_closes_the_host_for_the_others)
     fn settle(&self, state: &mut State<C, P>) -> Result<bool, HostFault> {
         let now = (self.inner.clock)();
         let mut changed = false;
@@ -231,6 +286,10 @@ impl<C, P: Personality<C>> Host<C, P> {
     ///
     /// 眠っている worker が起きる理由は三つある: 閉じた、貸せるスレッドがあるかもしれない、
     /// 待つべき期限が変わった。数は錠の中で数えているので、待っている者がいなければ何も呼ばない。
+    ///
+    /// # 契約
+    /// - 前: 錠の中で呼び、`before` は変える前の最も近い期限 @caller
+    /// - 後: 待っている者がいれば起こし、眠っている worker は閉じたか貸せるスレッドがあるか期限が変わったときだけ起こす @test(one_worker_and_the_waiter_never_miss_each_other) @test(an_idle_worker_is_woken_for_new_work)
     fn wake(&self, state: &State<C, P>, before: Option<Instant>) {
         if state.watchers != 0 {
             self.inner.watch.notify_all();
@@ -244,6 +303,12 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// 錠の中で状態を使う。終わったら、頼まれた仕事を処理し、待っている全員を起こす。
     ///
     /// プロセスやスレッドを作る、I/O の完了を伝える、といった外からの操作は全てここを通る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 錠が壊れていれば `Poisoned`。後の処理の失敗は `Kernel` か `NoWorker` @test(a_failing_worker_closes_the_host_for_the_others)
+    /// - 後: `act` を錠の中で一度だけ呼び、頼まれた仕事を処理し、起きる理由のある者を起こし、`act` の結果を返す @test(workers_run_every_thread_to_its_end) @test(an_idle_worker_is_woken_for_new_work)
+    /// - 順序: `act` の変化は、戻る前に待っている全員から見える @test(one_worker_and_the_waiter_never_miss_each_other)
     pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {
         let mut guard = self.lock()?;
         let before = guard.kernel.next_deadline();
@@ -255,6 +320,12 @@ impl<C, P: Personality<C>> Host<C, P> {
     }
 
     /// `done` が真を返すまで待つ。`done` は錠の中で、状態が変わるたびに呼ばれる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 錠が壊れていれば `Poisoned`
+    /// - 後: `done` が真になったか、ホストが閉じた @test(workers_run_every_thread_to_its_end) @test(the_host_closes_itself_when_the_personality_is_finished)
+    /// - 順序: 状態が変わるたびに起こされ、変化を取りこぼさない @test(one_worker_and_the_waiter_never_miss_each_other)
     pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {
         let mut guard = self.lock()?;
         while !done(&guard) && !guard.closed {
@@ -266,6 +337,12 @@ impl<C, P: Personality<C>> Host<C, P> {
     }
 
     /// 全ての worker に終わるよう伝える。実行中のゲストは、止まったところで終わる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 錠が壊れていれば `Poisoned`
+    /// - 後: ホストが閉じ、待っている全員が起こされる @test(workers_run_every_thread_to_its_end)
+    /// - 順序: 実行中の worker は、ゲストが止まったところで戻る @test(workers_run_every_thread_to_its_end)
     pub fn close(&self) -> Result<(), HostFault> {
         self.lock()?.closed = true;
         self.wake_everyone();
@@ -273,12 +350,21 @@ impl<C, P: Personality<C>> Host<C, P> {
     }
 
     /// 閉じたときと失敗したときに、待っている全員を起こす。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 眠っている worker と待っている者を全て起こす @test(a_failing_worker_closes_the_host_for_the_others)
     fn wake_everyone(&self) {
         self.inner.work.notify_all();
         self.inner.watch.notify_all();
     }
 
     /// 起こされるか、最も近い期限が来るまで眠る。
+    ///
+    /// # 契約
+    /// - 前: `guard` は錠の中の状態 @caller
+    /// - 拒む: 錠が壊れていれば `Poisoned`
+    /// - 後: 起こされるか最も近い期限が来た後の、錠を取った状態。眠っている数は元に戻る @test(an_idle_worker_wakes_for_the_next_deadline) @test(a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one)
     fn sleep<'a>(&self, mut guard: Guard<'a, C, P>) -> Result<Guard<'a, C, P>, HostFault> {
         guard.idle = guard.idle.saturating_add(1);
         let woken = match guard.kernel.next_deadline() {
@@ -297,6 +383,14 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// worker として働く。[`Host::close`] が呼ばれるまで戻らない。
     ///
     /// 失敗で戻るときは、ほかの worker も終わるようにホストを閉じる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、名指しの worker が無ければ `NoWorker` @test(a_failing_worker_closes_the_host_for_the_others)
+    /// - 後: ホストが閉じるまで、貸されたスレッドを `executor` で実行して返す @test(workers_run_every_thread_to_its_end) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
+    /// - 変える: executor
+    /// - 失敗: 変えうる executor — ゲストを実行した後に失敗しうる。ホストを閉じ、他の worker も戻る @test(a_failing_worker_closes_the_host_for_the_others)
+    /// - 順序: 取りこぼした通知や二重の実行は起こらない @test(two_workers_share_one_thread) @test(two_workers_run_two_threads_to_their_ends)
     pub fn work<E: Executor<Context = C>>(&self, worker: WorkerId, executor: &mut E) -> Result<(), HostFault> {
         let result = self.work_until_closed(worker, executor);
         if result.is_err() {
@@ -309,6 +403,12 @@ impl<C, P: Personality<C>> Host<C, P> {
         result
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、名指しの worker が無ければ `NoWorker`
+    /// - 後: ホストが閉じるまで、貸されたスレッドを実行して返す @test(workers_run_every_thread_to_its_end)
+    /// - 変える: executor
+    /// - 失敗: 変えうる executor — ゲストを実行した後に失敗しうる @test(a_failing_worker_closes_the_host_for_the_others)
     fn work_until_closed<E: Executor<Context = C>>(&self, worker: WorkerId, executor: &mut E) -> Result<(), HostFault> {
         let mut guard = self.lock()?;
         // 直前に実行権を返していれば、返す前の最も近い期限。返したことは状態の変化なので、頼まれた

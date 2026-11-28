@@ -44,6 +44,10 @@ use kome::{
 const MAGIC: &str = "kome-trace 1";
 
 /// 行の内容を、前の行までの照合値へ繋げる (FNV-1a)。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: `previous` に `line` と改行を FNV-1a で繋げた照合値。行を抜く、入れ替える、書き換えると変わる @test(any_damage_to_the_text_stops_the_replay)
 fn chain(previous: u64, line: &str) -> u64 {
     let mut sum = previous ^ 0xcbf2_9ce4_8422_2325;
     for byte in line.bytes().chain(*b"\n") {
@@ -61,6 +65,11 @@ pub struct Sealer {
 
 impl Sealer {
     /// 一行を、照合値を付けて足す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `content` と、先頭からこの行までの照合値の一行が足される @test(any_damage_to_the_text_stops_the_replay)
+    /// - 変える: self
     pub fn line(&mut self, content: &str) {
         self.sum = chain(self.sum, content);
         // String への書き込みは失敗しない。
@@ -68,6 +77,11 @@ impl Sealer {
     }
 
     /// まだ取り出していない行を取り出す。照合値の続きは保つ。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: まだ取り出していない行を返して空にし、照合値の続きは保つ @test(a_recording_replays_to_the_same_replies_and_state)
+    /// - 変える: self.text
     pub fn take(&mut self) -> String {
         std::mem::take(&mut self.text)
     }
@@ -75,6 +89,11 @@ impl Sealer {
 
 /// 照合値を外した行の内容を取り出す。記録を書き換える試験と、記録を読む道具が使う。
 /// 照合値の無い行があれば `None`。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 照合値の無い行があれば `None` @test(any_damage_to_the_text_stops_the_replay)
+/// - 後: 各行の、照合値を外した内容 @test(a_changed_reply_is_a_mismatch_at_that_line)
 #[must_use]
 pub fn contents(text: &str) -> Option<Vec<&str>> {
     text.lines().map(|line| line.rsplit_once(" #").map(|(content, _)| content)).collect()
@@ -88,10 +107,17 @@ struct Names<T> {
 }
 
 impl<T: Copy + Ord> Names<T> {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 番号を一つも付けていない表
     const fn new() -> Names<T> {
         Names { order: Vec::new(), index: BTreeMap::new() }
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `value` の番号。初めてなら、次の番号を付けて覚える @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.order, self.index
     fn note(&mut self, value: T) -> usize {
         let next = self.order.len();
         let at = *self.index.entry(value).or_insert(next);
@@ -101,10 +127,18 @@ impl<T: Copy + Ord> Names<T> {
         at
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `value` に番号が無ければ `None`
+    /// - 後: `value` に付けた番号 @test(every_operation_is_recorded_and_replayed)
     fn name(&self, value: T) -> Option<usize> {
         self.index.get(&value).copied()
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: その番号が無ければ `None`
+    /// - 後: 番号 `at` を付けた値 @test(every_operation_is_recorded_and_replayed)
     fn get(&self, at: usize) -> Option<T> {
         self.order.get(at).copied()
     }
@@ -113,6 +147,9 @@ impl<T: Copy + Ord> Names<T> {
 /// 実行権を見分ける組。一つのスレッドの実行の世代は、貸すたびに進む。
 type PermitKey = (ThreadId, WorkerId, RunGen);
 
+/// # 契約
+/// - 前: なし
+/// - 後: 実行権のスレッド、worker、実行の番号の組。同じ `Kernel` の中で実行権ごとに違う @test(every_operation_is_recorded_and_replayed)
 fn permit_key(permit: &RunPermit) -> PermitKey {
     (permit.thread(), permit.worker(), permit.run())
 }
@@ -131,6 +168,9 @@ struct Tables {
 }
 
 impl Tables {
+    /// # 契約
+    /// - 前: なし
+    /// - 後: どの種類にも番号を付けていない表
     const fn new() -> Tables {
         Tables {
             processes: Names::new(),
@@ -145,6 +185,11 @@ impl Tables {
     }
 
     /// 返答が新しく返した ID と実行権に番号を付ける。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `reply` が返した ID と実行権の全てに、種類ごとに返った順の番号が付く。記録する側と再生する側で同じ表になる @test(a_recording_replays_to_the_same_replies_and_state)
+    /// - 変える: self.processes, self.threads, self.objects, self.backings, self.timers, self.ios, self.channels, self.permits
     fn learn(&mut self, reply: &Reply) {
         match reply {
             Reply::Process(process, exit) => {
@@ -197,6 +242,10 @@ impl Tables {
 
 /// 返答の行の内容。操作の後の状態のあらまし (取り出していない `Effect` の数、貸せるスレッドの数、
 /// 貸している実行権の数、時刻、生きている資源の数)、返答、受信したバイト列。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 操作の後の状態のあらまし、返答、受信したバイト列を一行にしたもの。状態がずれれば返答が同じでも変わる @test(a_different_implementation_stops_at_the_first_different_reply)
 fn answer(kernel: &Kernel, result: &Result<Reply, Error>, received: Option<&[u8]>) -> String {
     let census = kernel.census();
     let mut line = format!(
@@ -221,6 +270,11 @@ fn answer(kernel: &Kernel, result: &Result<Reply, Error>, received: Option<&[u8]
 }
 
 /// 受信が書いたバイト列。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 受信の返答でないか、長さが `buffer` を超えれば `None`
+/// - 後: 受信が書いたバイト列 @test(received_bytes_and_parcels_are_part_of_the_record)
 fn received<'a>(result: &Result<Reply, Error>, buffer: &'a [u8]) -> Option<&'a [u8]> {
     match result {
         Ok(Reply::Received(Received::Data { bytes, .. })) => buffer.get(..usize::try_from(*bytes).ok()?),
@@ -241,6 +295,11 @@ pub struct Recording {
 
 impl Recording {
     /// 空の状態を作り、記録を始める。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `Kernel::new` と同じ条件で、同じ失敗 @test(a_recording_replays_to_the_same_replies_and_state)
+    /// - 後: 空の状態と、版、実行インスタンス、上限の三行だけの記録 @test(the_saved_recording_still_replays)
     pub fn new(instance: InstanceId, limits: Limits) -> Result<Recording, Error> {
         let kernel = Kernel::new(instance, limits)?;
         let mut out = Sealer::default();
@@ -251,12 +310,24 @@ impl Recording {
     }
 
     /// 状態を読む。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 記録しながら動かしている状態 @test(a_recording_replays_to_the_same_replies_and_state)
     #[must_use]
     pub const fn kernel(&self) -> &Kernel {
         &self.kernel
     }
 
     /// 一つの操作を記録して適用する。返すものは [`Kernel::apply`] と同じである。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `Kernel::apply` と同じ条件で、同じ失敗 @test(every_operation_is_recorded_and_replayed)
+    /// - 後: 入力の行を適用の前に、返答の行を適用の後に足し、`Kernel::apply` と同じものを返す @test(a_recording_replays_to_the_same_replies_and_state) @test(a_record_cut_before_a_reply_reports_what_the_input_did)
+    /// - 変える: self.kernel, self.tables, self.out
+    /// - 失敗: 変えうる self.kernel, self.out — 失敗も記録に残すので、入力と返答の行は足す。状態は `Kernel::apply` の失敗の約束のとおり @test(every_operation_is_recorded_and_replayed)
+    /// - 順序: 記録の行は適用した順に並び、`replay` は同じ順に適用して同じ返答を得る @test(a_recording_replays_to_the_same_replies_and_state)
     pub fn apply(&mut self, input: Input<'_>) -> Result<Reply, Error> {
         match words::write_input(&self.tables, &input) {
             Some(line) => self.out.line(&format!("> {line}")),
@@ -277,6 +348,11 @@ impl Recording {
     }
 
     /// まだ取り出していない記録の行を取り出す。取り出した文章を順に繋げたものが、記録の全体である。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: まだ取り出していない行を返す。取り出した文章を順に繋げたものが記録の全体である @test(the_saved_recording_still_replays)
+    /// - 変える: self.out
     pub fn take_text(&mut self) -> String {
         self.out.take()
     }
@@ -324,6 +400,11 @@ pub enum Stopped {
 /// 記録を先頭から適用し直す。
 ///
 /// 返答が記録と違った最初の行で止まる。記録に無い入力を補うことも、合わない行を読み飛ばすことも無い。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 読めない行は `Malformed`、記録と違う返答は `Mismatch`、返していない ID を含む入力は `NotReplayable`。どれも最初のその行で止まる @test(any_damage_to_the_text_stops_the_replay) @test(a_changed_reply_is_a_mismatch_at_that_line) @test(an_input_the_kernel_never_issued_is_recorded_but_not_replayed)
+/// - 後: 記録の入力を全て順に適用した状態と数。返答の無い入力で終わっていれば、その結果の行 @test(a_recording_replays_to_the_same_replies_and_state) @test(a_record_cut_before_a_reply_reports_what_the_input_did)
 pub fn replay(text: &str) -> Result<Replayed, Stopped> {
     let mut lines = Lines { rest: text.lines(), at: 0, sum: 0 };
     let malformed = |line: usize, why: &str| Stopped::Malformed { line, why: why.to_owned() };
@@ -362,6 +443,11 @@ pub fn replay(text: &str) -> Result<Replayed, Stopped> {
 }
 
 /// 返答が貸した実行権 (と、受理されずに戻ってきた実行権) を、番号の位置に持っておく。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: `reply` が貸したか戻した実行権を、その番号の位置に持つ。他の返答では何も変えない @test(every_operation_is_recorded_and_replayed)
+/// - 変える: held
 fn keep(tables: &Tables, held: &mut Vec<Option<RunPermit>>, reply: Reply) {
     let permit = match reply {
         Reply::Permit(Some(permit)) | Reply::Returned(permit, _) => permit,
@@ -407,6 +493,12 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 照合値が無いか合わなければ `Malformed` @test(any_damage_to_the_text_stops_the_replay)
+    /// - 後: 次の行の内容で、行の番号と照合値が進む。終わりなら `None` @test(a_recording_replays_to_the_same_replies_and_state)
+    /// - 変える: self.rest, self.at, self.sum
+    /// - 失敗: 変えうる self.rest, self.at — 読めなかった行を読み進め、その番号で止まる @test(any_damage_to_the_text_stops_the_replay)
     fn next(&mut self) -> Result<Option<&'a str>, Stopped> {
         let Some(line) = self.rest.next() else { return Ok(None) };
         self.at = self.at.saturating_add(1);

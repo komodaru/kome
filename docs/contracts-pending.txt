@@ -1,12 +1,1 @@
 # まだ契約を書き終えていないファイル。kome-lint の contracts が、書き終えたファイルを外すよう求める (減るだけの一覧)。
-crates/kome-host-std/src/lib.rs
-crates/kome-host-std/src/store.rs
-crates/kome-trace/src/lib.rs
-crates/kome-trace/src/words.rs
-crates/kome/src/audit.rs
-crates/kome/src/backend.rs
-crates/kome/src/exec.rs
-crates/kome/src/fast.rs
-crates/kome/src/input.rs
-crates/kome/src/lookup.rs
-crates/kome/src/sched.rs

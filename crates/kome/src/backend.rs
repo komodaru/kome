@@ -20,7 +20,7 @@
 //! [`crate::Effect::BackingReclaimed`] が出るまで手放してはならない (台帳 MEM-1)。
 
 use crate::addr::{Access, BackingOffset, GuestAddr, GuestRange, Prot};
-use crate::error::Error;
+use crate::error::{Error, Invariant};
 use crate::id::{BackingId, ProcessId};
 use crate::io::HostError;
 use crate::kernel::Kernel;
@@ -29,9 +29,23 @@ use crate::mem::{MapGen, MapSource, MemFault, MemFaultKind, Span};
 /// 実体の内容を持つもの。
 pub trait Contents {
     /// 実体 `backing` の `offset` から、`out` の長さぶんを読む。
+    ///
+    /// # 契約
+    /// - 前: `offset` から `out` の長さぶんは実体の中にある @caller
+    /// - 拒む: backend が読めなければ `HostError`。`out` は途中まで書いてあることがある
+    /// - 後: `out` に実体のその部分の内容がある
+    /// - 変える: out
+    /// - 失敗: 変えうる out — 読み込みが途中で失敗したとき、読めたぶんは書いてある
     fn read(&self, backing: BackingId, offset: BackingOffset, out: &mut [u8]) -> Result<(), HostError>;
 
     /// 実体 `backing` の `offset` へ `data` を書く。
+    ///
+    /// # 契約
+    /// - 前: `offset` から `data` の長さぶんは実体の中にある @caller
+    /// - 拒む: backend が書けなければ `HostError`。途中まで書いてあることがある
+    /// - 後: 実体のその部分の内容が `data` になる
+    /// - 変える: self
+    /// - 失敗: 変えうる self — 書き込みが途中で失敗したとき、書けたぶんは変わっている
     fn write(&mut self, backing: BackingId, offset: BackingOffset, data: &[u8]) -> Result<(), HostError>;
 }
 
@@ -47,6 +61,11 @@ pub enum AccessError {
 }
 
 /// 範囲を、連続してアクセスできる区間に分けて順に渡す。`visit` は (区間, 済んだバイト数, この区間のバイト数) を受け取る。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `process` が無ければ `Kernel(..)`、範囲のどこかを `access` で触れなければ最初に失敗したアドレスの `Fault`、`visit` が失敗すれば `Host` @test(guest_access_crosses_mappings_and_fails_as_a_whole)
+/// - 後: 範囲を、マッピングの境界で区切った連続した区間に分けて、先頭から順に一度ずつ `visit` へ渡した
 fn walk(
     kernel: &Kernel,
     process: ProcessId,
@@ -80,6 +99,13 @@ fn walk(
 /// `process` のアドレス `addr` から、`out` の長さぶんを読む。基準の経路。
 ///
 /// 範囲のどこかが読めなければ、何も読まずに、最初に失敗したアドレスを返す。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `process` が無ければ `Kernel(..)`。範囲のどこかが読めなければ、何も読まずに最初に失敗したアドレスの `Fault`。backend が読めなければ `Host` @test(guest_access_crosses_mappings_and_fails_as_a_whole)
+/// - 後: `out` に、ゲストのアドレス `addr` から見える内容がある。マッピングの境界をまたいでよい @test(guest_access_crosses_mappings_and_fails_as_a_whole)
+/// - 変える: out
+/// - 失敗: 変えうる out — `Host` のときは途中まで読んである。`Kernel` と `Fault` では何も変えない @test(guest_access_crosses_mappings_and_fails_as_a_whole)
 pub fn guest_read<C: Contents + ?Sized>(
     kernel: &Kernel,
     contents: &C,
@@ -99,6 +125,13 @@ pub fn guest_read<C: Contents + ?Sized>(
 /// `process` のアドレス `addr` へ `data` を書く。基準の経路。
 ///
 /// 範囲のどこかが書けなければ、何も書かずに、最初に失敗したアドレスを返す。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `process` が無ければ `Kernel(..)`。範囲のどこかが書けなければ、何も書かずに最初に失敗したアドレスの `Fault`。backend が書けなければ `Host` @test(guest_access_crosses_mappings_and_fails_as_a_whole)
+/// - 後: ゲストのアドレス `addr` から見える内容が `data` になる。マッピングの境界をまたいでよい @test(guest_access_crosses_mappings_and_fails_as_a_whole)
+/// - 変える: contents
+/// - 失敗: 変えうる contents — `Host` のときは途中まで書いてある。`Kernel` と `Fault` では何も変えない @test(guest_access_crosses_mappings_and_fails_as_a_whole)
 pub fn guest_write<C: Contents + ?Sized>(
     kernel: &Kernel,
     contents: &mut C,
@@ -123,6 +156,13 @@ pub fn guest_write<C: Contents + ?Sized>(
 ///   実行できる権限で見せていれば (別名)、そちらのコードも捨てさせる ([`Kernel::executable_views`])。
 /// - backend が途中で失敗しても ([`AccessError::Host`])、内容は一部変わっているかもしれないので、
 ///   範囲の全体について捨てさせてから失敗を返す。何も書いていない失敗 ([`AccessError::Fault`]) では捨てない。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `guest_write` と同じ。書いた実体を見せるマッピングを数えられなければ `Kernel(..)`
+/// - 後: `guest_write` と同じに書き、書いた実体を実行できる権限で見せている全てのマッピングのコードを `code` に捨てさせる @test(a_write_through_another_view_drops_the_code_of_every_executable_view)
+/// - 変える: contents, code
+/// - 失敗: 変えうる contents, code — `Host` のときは途中まで書き、範囲の全体のコードを捨てさせてから返す。`Fault` では何も変えない @test(a_write_that_fails_partway_still_drops_the_code_it_may_have_changed)
 pub fn guest_write_watched<C: Contents + ?Sized, K: CodeCache + ?Sized>(
     kernel: &Kernel,
     contents: &mut C,
@@ -179,6 +219,10 @@ pub enum MapChange {
 
 impl MapChange {
     /// 変わった範囲。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 変わった範囲 @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
     #[must_use]
     pub const fn range(&self) -> GuestRange {
         match self {
@@ -190,6 +234,10 @@ impl MapChange {
     ///
     /// 空いていた範囲へ置く変更では、その範囲に変換済みのコードは無い。外す変更と権限の変更では、
     /// 範囲の中のコードは実行できなくなったか、これから書き換えられるかもしれない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 外す変更と権限の変更でちょうど真 @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
     #[must_use]
     pub const fn invalidates_code(&self) -> bool {
         match self {
@@ -202,9 +250,19 @@ impl MapChange {
 /// アドレス空間の変更を受け取るもの (メモリ backend、引いた結果の覚え書き、JIT のコード)。
 pub trait SpaceObserver {
     /// `process` のアドレス空間が `change` のとおりに変わり、世代が `generation` になった。
+    ///
+    /// # 契約
+    /// - 前: 変更は受理されたばかりで、`generation` はその後の世代 @caller
+    /// - 後: 受け取り手は `change` を自分の写しに反映した
+    /// - 変える: self
     fn changed(&mut self, process: ProcessId, generation: MapGen, change: MapChange);
 
     /// `process` のアドレス空間が無くなった。[`crate::Effect::ProcessExited`] を受けたホストが呼ぶ。
+    ///
+    /// # 契約
+    /// - 前: `ProcessExited` を受けた @caller
+    /// - 後: 受け取り手は `process` の写しを捨てた
+    /// - 変える: self
     fn cleared(&mut self, process: ProcessId);
 }
 
@@ -233,6 +291,13 @@ impl<A: SpaceObserver, B: SpaceObserver> SpaceObserver for (A, B) {
 }
 
 /// [`Kernel::map`] を呼び、受理されたら `observer` へ知らせる。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `Kernel::map` と同じ (何も変えず、何も知らせない) @test(map_refuses_bad_placements_without_changing_state)
+/// - 後: `Kernel::map` の後と同じで、`observer` へ置いた変更を一度知らせる。予約だけなら権限は `NONE` で知らせる @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
+/// - 変える: kernel.processes, kernel.backings, observer
+/// - 失敗: 何も変えない @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
 pub fn map_observed<O: SpaceObserver + ?Sized>(
     kernel: &mut Kernel,
     observer: &mut O,
@@ -251,6 +316,13 @@ pub fn map_observed<O: SpaceObserver + ?Sized>(
 }
 
 /// [`Kernel::unmap`] を呼び、何かを外したら `observer` へ知らせる。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `Kernel::unmap` と同じ (何も変えず、何も知らせない)
+/// - 後: `Kernel::unmap` の後と同じで、何かを外したときだけ `observer` へ一度知らせる @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
+/// - 変える: kernel.processes, kernel.backings, kernel.backing_bytes, kernel.threads, kernel.ready, kernel.effects, observer
+/// - 失敗: 何も変えない @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
 pub fn unmap_observed<O: SpaceObserver + ?Sized>(
     kernel: &mut Kernel,
     observer: &mut O,
@@ -258,13 +330,22 @@ pub fn unmap_observed<O: SpaceObserver + ?Sized>(
     range: GuestRange,
 ) -> Result<u64, Error> {
     let bytes = kernel.unmap(process, range)?;
+    // 外す呼び出しが通ったのでプロセスは生きている。世代を引けないのは kome の障害である。
+    let generation = kernel.map_generation(process).map_err(|_| Error::Broken(Invariant::ProcessTree))?;
     if bytes != 0 {
-        observer.changed(process, kernel.map_generation(process)?, MapChange::Unmapped { range });
+        observer.changed(process, generation, MapChange::Unmapped { range });
     }
     Ok(bytes)
 }
 
 /// [`Kernel::protect`] を呼び、何かが変わったら `observer` へ知らせる。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `process` が無ければ `Stale`/`Foreign`。他は `Kernel::protect` と同じ (何も変えず、何も知らせない)
+/// - 後: `Kernel::protect` の後と同じで、世代が変わったときだけ `observer` へ一度知らせる @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
+/// - 変える: kernel.processes, kernel.backings, kernel.threads, kernel.ready, kernel.effects, observer
+/// - 失敗: 何も変えない @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
 pub fn protect_observed<O: SpaceObserver + ?Sized>(
     kernel: &mut Kernel,
     observer: &mut O,
@@ -283,9 +364,19 @@ pub fn protect_observed<O: SpaceObserver + ?Sized>(
 /// 変換済みのコードを持つもの (JIT のコードキャッシュ、解釈の覚え書き)。
 pub trait CodeCache {
     /// `process` の `range` に重なるコードを捨てる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `process` の `range` に重なる変換済みのコードが無い
+    /// - 変える: self
     fn invalidate(&mut self, process: ProcessId, range: GuestRange);
 
     /// `process` のコードを全て捨てる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `process` の変換済みのコードが無い
+    /// - 変える: self
     fn forget(&mut self, process: ProcessId);
 }
 
@@ -297,12 +388,21 @@ pub struct CodeWatch<K> {
 
 impl<K: CodeCache> CodeWatch<K> {
     /// `cache` を包む。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `cache` を包んだ受け取り手 @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
     #[must_use]
     pub const fn new(cache: K) -> CodeWatch<K> {
         CodeWatch { cache }
     }
 
     /// 包んでいるもの。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 包んでいるものへの書き換えられる参照 @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
+    /// - 変える: self.cache
     pub const fn cache(&mut self) -> &mut K {
         &mut self.cache
     }

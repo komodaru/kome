@@ -17,6 +17,10 @@ use kome::{
 use crate::{Names, Tables, permit_key};
 
 /// 16 進の文字列。空の列は `-`。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 各バイトを 2 桁の小文字の 16 進で並べた文字列。空の列は `-`。`unhex` の逆である @test(received_bytes_and_parcels_are_part_of_the_record)
 pub(crate) fn hex(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "-".to_owned();
@@ -29,6 +33,10 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// # 契約
+/// - 前: なし
+/// - 拒む: 桁数が奇数か、16 進でない文字があれば、その語を添えた失敗
+/// - 後: `hex` が書いたバイト列 @test(received_bytes_and_parcels_are_part_of_the_record)
 fn unhex(word: &str) -> Result<Vec<u8>, String> {
     if word == "-" {
         return Ok(Vec::new());
@@ -45,6 +53,10 @@ fn unhex(word: &str) -> Result<Vec<u8>, String> {
 }
 
 /// 上限の行。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 全ての上限を名前と値で並べた行 @test(the_saved_recording_still_replays)
 pub(crate) fn limits_line(limits: &Limits) -> String {
     let mut line = "limits".to_owned();
     limits.each(|name, value| {
@@ -54,6 +66,11 @@ pub(crate) fn limits_line(limits: &Limits) -> String {
 }
 
 /// 上限の行を読む。全ての上限がちょうど一度ずつ無ければ `None`。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `limits` で始まらないか、知らない名前や読めない値があるか、全ての上限がちょうど一度ずつ無ければ `None` @test(any_damage_to_the_text_stops_the_replay)
+/// - 後: `limits_line` が書いた上限 @test(the_saved_recording_still_replays)
 pub(crate) fn read_limits(line: &str) -> Option<Limits> {
     let mut words = line.split_ascii_whitespace();
     if words.next() != Some("limits") {
@@ -76,14 +93,25 @@ pub(crate) fn read_limits(line: &str) -> Option<Limits> {
 
 // ---- 書く ----
 
+/// # 契約
+/// - 前: なし
+/// - 拒む: `value` に番号が無ければ `None` @test(an_input_the_kernel_never_issued_is_recorded_but_not_replayed)
+/// - 後: `prefix` に番号を続けた語 @test(every_operation_is_recorded_and_replayed)
 fn named<T: Copy + Ord>(prefix: char, names: &Names<T>, value: T) -> Option<String> {
     Some(format!("{prefix}{}", names.name(value)?))
 }
 
+/// # 契約
+/// - 前: なし
+/// - 拒む: `object` に番号が無ければ `None`
+/// - 後: `o` に番号を続けた語 @test(every_operation_is_recorded_and_replayed)
 fn object(tables: &Tables, object: ObjectId) -> Option<String> {
     named('o', &tables.objects, object)
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: アドレスの幅の名前 @test(every_operation_is_recorded_and_replayed)
 const fn width_word(width: AddrWidth) -> &'static str {
     match width {
         AddrWidth::Bits32 => "Bits32",
@@ -91,6 +119,9 @@ const fn width_word(width: AddrWidth) -> &'static str {
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: 始め方の名前 @test(every_operation_is_recorded_and_replayed)
 const fn start_word(start: Start) -> &'static str {
     match start {
         Start::Ready => "Ready",
@@ -98,6 +129,9 @@ const fn start_word(start: Start) -> &'static str {
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: 合図の扱いの名前 @test(every_operation_is_recorded_and_replayed)
 const fn mode_word(mode: SignalMode) -> &'static str {
     match mode {
         SignalMode::Keep => "Keep",
@@ -105,6 +139,9 @@ const fn mode_word(mode: SignalMode) -> &'static str {
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: 待ち方の名前 @test(every_operation_is_recorded_and_replayed)
 const fn wait_word(mode: WaitMode) -> &'static str {
     match mode {
         WaitMode::Any => "Any",
@@ -112,6 +149,9 @@ const fn wait_word(mode: WaitMode) -> &'static str {
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: 割り込めるかの名前 @test(every_operation_is_recorded_and_replayed)
 const fn interruptible_word(interruptible: Interruptible) -> &'static str {
     match interruptible {
         Interruptible::Yes => "Yes",
@@ -119,6 +159,9 @@ const fn interruptible_word(interruptible: Interruptible) -> &'static str {
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: 通信路の端の名前 @test(every_operation_is_recorded_and_replayed)
 const fn end_word(end: End) -> &'static str {
     match end {
         End::Send => "Send",
@@ -126,6 +169,9 @@ const fn end_word(end: End) -> &'static str {
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: メモリの失敗の種類の名前 @test(every_operation_is_recorded_and_replayed)
 const fn fault_word(kind: MemFaultKind) -> &'static str {
     match kind {
         MemFaultKind::Unmapped => "Unmapped",
@@ -134,15 +180,24 @@ const fn fault_word(kind: MemFaultKind) -> &'static str {
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: 読み、書き、実行の順に、許せば `r` `w` `x`、許さなければ `-` の 3 文字 @test(every_operation_is_recorded_and_replayed)
 fn prot_word(prot: Prot) -> String {
     let flag = |access, letter| if prot.allows(access) { letter } else { '-' };
     [flag(kome::Access::Read, 'r'), flag(kome::Access::Write, 'w'), flag(kome::Access::Execute, 'x')].iter().collect()
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: 範囲の先頭と最後の番地の二語 @test(every_operation_is_recorded_and_replayed)
 fn range_words(range: GuestRange) -> String {
     format!("{} {}", range.start().get(), range.last().get())
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: 止まった理由と、その値の語 @test(every_operation_is_recorded_and_replayed)
 fn stop_words(stop: Stop) -> String {
     match stop {
         Stop::BudgetExhausted => "BudgetExhausted".to_owned(),
@@ -154,6 +209,9 @@ fn stop_words(stop: Stop) -> String {
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 後: I/O の結果と、その値の語 @test(every_operation_is_recorded_and_replayed)
 fn outcome_words(outcome: IoOutcome) -> String {
     match outcome {
         IoOutcome::Done { transferred } => format!("Done {transferred}"),
@@ -162,6 +220,10 @@ fn outcome_words(outcome: IoOutcome) -> String {
     }
 }
 
+/// # 契約
+/// - 前: なし
+/// - 拒む: 運ぶ資源に番号が無ければ `None`
+/// - 後: 運ぶ資源の種類と番号の語。無ければ `-` @test(every_operation_is_recorded_and_replayed)
 fn parcel_words(tables: &Tables, parcel: Option<Parcel>) -> Option<String> {
     Some(match parcel {
         None => "-".to_owned(),
@@ -170,11 +232,20 @@ fn parcel_words(tables: &Tables, parcel: Option<Parcel>) -> Option<String> {
     })
 }
 
+/// # 契約
+/// - 前: なし
+/// - 拒む: 物に番号が無ければ `None`
+/// - 後: 物の番号の語。無ければ `-` @test(every_operation_is_recorded_and_replayed)
 fn optional(tables: &Tables, held: Option<ObjectId>) -> Option<String> {
     held.map_or_else(|| Some("-".to_owned()), |held| object(tables, held))
 }
 
 /// 入力の行の内容 (先頭の印を除く)。この実行インスタンスが返していない ID か実行権を含めば `None`。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: この実行インスタンスが返していない ID か実行権を含めば `None` @test(an_input_the_kernel_never_issued_is_recorded_but_not_replayed)
+/// - 後: `apply_input` が同じ入力に読み戻す行 @test(every_operation_is_recorded_and_replayed)
 pub(crate) fn write_input(tables: &Tables, input: &Input<'_>) -> Option<String> {
     let process = |id| named('p', &tables.processes, id);
     let thread = |id| named('t', &tables.threads, id);
@@ -294,42 +365,94 @@ struct Words<'a> {
 }
 
 impl<'a> Words<'a> {
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 語が残っていなければ失敗
+    /// - 後: 次の語を返し、読み進める @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — 尽きた語の列を読もうとする。読めない行は再生を止めるので、続きは読まない
     fn word(&mut self) -> Result<&'a str, String> {
         self.rest.next().ok_or_else(|| "語が足りない".to_owned())
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 語が無いか数でなければ失敗
+    /// - 後: 次の語を数として読んだもの @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — 数でなかった語も読み進める。読めない行は再生を止めるので、続きは読まない
     fn number<T: FromStr>(&mut self) -> Result<T, String> {
         let word = self.word()?;
         word.parse().map_err(|_| format!("数ではない: {word}"))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 語が無いか、`prefix` と表にある番号でなければ失敗 @test(any_damage_to_the_text_stops_the_replay)
+    /// - 後: 番号の付いた値 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — 読めなかった語も読み進める。読めない行は再生を止めるので、続きは読まない
     fn named<T: Copy + Ord>(&mut self, prefix: char, names: &Names<T>) -> Result<T, String> {
         let word = self.word()?;
         let at = word.strip_prefix(prefix).and_then(|at| at.parse().ok());
         at.and_then(|at| names.get(at)).ok_or_else(|| format!("表に無い番号: {word}"))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 語が残っていれば、その語を添えた失敗 @test(any_damage_to_the_text_stops_the_replay)
+    /// - 後: 行を読み終えている @test(every_operation_is_recorded_and_replayed)
     fn end(mut self) -> Result<(), String> {
         self.rest.next().map_or(Ok(()), |extra| Err(format!("余分な語: {extra}")))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `number` と同じ
+    /// - 後: 終了の値 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — `number` と同じ
     fn code(&mut self) -> Result<ExitCode, String> {
         Ok(ExitCode::new(self.number()?))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `number` と同じ
+    /// - 後: worker の番号 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — `number` と同じ
     fn worker(&mut self) -> Result<WorkerId, String> {
         Ok(WorkerId::new(self.number()?))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `number` と同じ
+    /// - 後: 時刻 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — `number` と同じ
     fn instant(&mut self) -> Result<Instant, String> {
         Ok(Instant::from_nanos(self.number()?))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 二つの数が無いか、両端が逆なら失敗
+    /// - 後: 二語が先頭と最後の番地である範囲 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — 読めなかった語も読み進める。読めない行は再生を止めるので、続きは読まない
     fn range(&mut self) -> Result<GuestRange, String> {
         let (start, last) = (GuestAddr::new(self.number()?), GuestAddr::new(self.number()?));
         GuestRange::spanning(start, last).ok_or_else(|| "範囲の両端が逆".to_owned())
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 語が無いか、`prot_word` の形でなければ失敗
+    /// - 後: `prot_word` が書いた権限 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — 読めなかった語も読み進める。読めない行は再生を止めるので、続きは読まない
     fn prot(&mut self) -> Result<Prot, String> {
         let word = self.word()?;
         let flag = |at: usize, letter: u8| match word.as_bytes().get(at) {
@@ -343,6 +466,12 @@ impl<'a> Words<'a> {
         Ok(Prot::NONE.with_if(Access::Read, flag(0, b'r')?).with_if(Access::Write, flag(1, b'w')?).with_if(Access::Execute, flag(2, b'x')?))
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `-` でも表にある物の番号でもなければ失敗
+    /// - 後: `-` なら `None`、そうでなければ番号の付いた物 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — 読めなかった語も読み進める。読めない行は再生を止めるので、続きは読まない
     fn optional(&mut self, tables: &Tables) -> Result<Option<kome::ObjectId>, String> {
         let mut ahead = self.rest.clone();
         if ahead.next() == Some("-") {
@@ -352,6 +481,12 @@ impl<'a> Words<'a> {
         self.named('o', &tables.objects).map(Some)
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `stop_words` の形でなければ失敗
+    /// - 後: `stop_words` が書いた止まった理由 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — 読めなかった語も読み進める。読めない行は再生を止めるので、続きは読まない
     fn stop(&mut self) -> Result<Stop, String> {
         Ok(match self.word()? {
             "BudgetExhausted" => Stop::BudgetExhausted,
@@ -373,6 +508,12 @@ impl<'a> Words<'a> {
         })
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `outcome_words` の形でなければ失敗
+    /// - 後: `outcome_words` が書いた I/O の結果 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — 読めなかった語も読み進める。読めない行は再生を止めるので、続きは読まない
     fn outcome(&mut self) -> Result<IoOutcome, String> {
         Ok(match self.word()? {
             "Done" => IoOutcome::Done { transferred: self.number()? },
@@ -382,6 +523,12 @@ impl<'a> Words<'a> {
         })
     }
 
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 通信路の端の名前でなければ失敗
+    /// - 後: `end_word` が書いた端 @test(every_operation_is_recorded_and_replayed)
+    /// - 変える: self.rest
+    /// - 失敗: 変えうる self.rest — 読めなかった語も読み進める。読めない行は再生を止めるので、続きは読まない
     fn end_of_channel(&mut self) -> Result<End, String> {
         match self.word()? {
             "Send" => Ok(End::Send),
@@ -391,6 +538,20 @@ impl<'a> Words<'a> {
     }
 }
 
+/// 番号 `at` の位置に持っている実行権を取り出す。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `at` が無いか、その位置に実行権を持っていなければ `None` で、何も変えない @test(a_missing_permit_leaves_the_held_permits_as_they_were)
+/// - 後: その位置の実行権を返し、位置を空ける @test(every_operation_is_recorded_and_replayed)
+/// - 変える: held
+fn take_permit(held: &mut [Option<RunPermit>], at: Option<usize>) -> Option<RunPermit> {
+    at.and_then(|at| held.get_mut(at)).and_then(Option::take)
+}
+
+/// # 契約
+/// - 前: なし
+/// - 後: 何を読めなかったかと、その語を添えた失敗の文 @test(any_damage_to_the_text_stops_the_replay)
 fn unknown(what: &str, word: &str) -> String {
     format!("知らない{what}: {word}")
 }
@@ -399,6 +560,13 @@ fn unknown(what: &str, word: &str) -> String {
 type Applied = (Result<Reply, Error>, Option<Vec<u8>>);
 
 /// 入力の行の内容を読んで適用する。実行権は、貸した返答の番号の位置から取り出して使う。
+///
+/// # 契約
+/// - 前: `tables` と `held` は、この `kernel` の返答から作った @caller
+/// - 拒む: 行が読めないか、表に無い番号か、手元に無い実行権を含めば、その理由 @test(any_damage_to_the_text_stops_the_replay) @test(replay_never_panics_on_arbitrary_lines)
+/// - 後: `write_input` がこの行に書いた入力を `Kernel::apply` した結果と、受信したバイト列 @test(every_operation_is_recorded_and_replayed) @test(a_recording_replays_to_the_same_replies_and_state)
+/// - 変える: held, kernel
+/// - 失敗: 何も変えない
 pub(crate) fn apply_input(
     kernel: &mut Kernel,
     tables: &Tables,
@@ -495,11 +663,11 @@ pub(crate) fn apply_input(
         "Relinquish" => {
             let word = w.word()?;
             let at: Option<usize> = word.strip_prefix('g').and_then(|at| at.parse().ok());
-            let permit = at.and_then(|at| held.get_mut(at)).and_then(Option::take);
-            let permit = permit.ok_or_else(|| format!("手元に無い実行権: {word}"))?;
             let consumed = Budget::new(w.number()?);
             let stop = w.stop()?;
             w.end()?;
+            // 行を読み終えてから取り出す。読めない行で、手元の実行権を失わない。
+            let permit = take_permit(held, at).ok_or_else(|| format!("手元に無い実行権: {word}"))?;
             kernel.apply(Input::Relinquish(permit, stop, consumed))
         }
         "CreateObject" => {
@@ -730,4 +898,31 @@ pub(crate) fn apply_input(
         other => return Err(unknown("操作", other)),
     };
     Ok((result, received))
+}
+
+#[cfg(test)]
+mod tests {
+    use kome::{AddrWidth, Input, InstanceId, Kernel, Limits, PageSize, Reply, Start, WorkerId};
+
+    use super::take_permit;
+    use crate::permit_key;
+
+    #[test]
+    fn a_missing_permit_leaves_the_held_permits_as_they_were() {
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let page = PageSize::new(4096).unwrap();
+        let Ok(Reply::Process(process, _)) = kernel.apply(Input::CreateProcess(AddrWidth::Bits64, page)) else { panic!("プロセスを作れない") };
+        kernel.apply(Input::CreateThread(process, Start::Ready)).unwrap();
+        let Ok(Reply::Permit(Some(permit))) = kernel.apply(Input::Grant(WorkerId::new(0))) else { panic!("実行権を借りられない") };
+        let key = permit_key(&permit);
+        let mut held = vec![None, Some(permit)];
+        let keys = |held: &[Option<kome::RunPermit>]| held.iter().map(|slot| slot.as_ref().map(permit_key)).collect::<Vec<_>>();
+        // 番号が無い、表の外、空いた位置のどれでも、手元の実行権はそのまま残る。
+        for at in [None, Some(2), Some(usize::MAX), Some(0)] {
+            assert!(take_permit(&mut held, at).is_none());
+            assert_eq!(keys(&held), vec![None, Some(key)]);
+        }
+        assert_eq!(take_permit(&mut held, Some(1)).as_ref().map(permit_key), Some(key));
+        assert_eq!(keys(&held), vec![None, None]);
+    }
 }

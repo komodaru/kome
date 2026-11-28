@@ -180,6 +180,10 @@ pub proof fn joining_keeps_the_order(table: Seq<Mapping>, at: int, joined: Mappi
 } // verus!
 
 /// `addr` 以降に終わる最初のマッピングの位置 (無ければ表の長さ)。
+///
+/// # 契約
+/// - 前: `table` は先頭の昇順で重ならない @inv(MEM-2)
+/// - 後: 表の長さ以下の位置で、それより前は全て `addr` より前に終わり、以降は全て `addr` 以降に終わる @verus(first_ending_at_or_after)
 #[cfg_attr(verus_keep_ghost, verus_spec(at =>
     requires
         ordered(table@),
@@ -210,6 +214,11 @@ pub(crate) fn first_ending_at_or_after(table: &[Mapping], addr: u64) -> usize {
 }
 
 /// `addr` を含むマッピングの位置。
+///
+/// # 契約
+/// - 前: `table` は先頭の昇順で重ならない @inv(MEM-2)
+/// - 拒む: `addr` を含むマッピングが無ければ `None` @verus(containing)
+/// - 後: `addr` を含むマッピングの位置 @verus(containing)
 #[cfg_attr(verus_keep_ghost, verus_spec(found =>
     requires
         ordered(table@),
@@ -232,6 +241,10 @@ pub(crate) fn containing(table: &[Mapping], addr: u64) -> Option<usize> {
 /// `at` が [`first_ending_at_or_after`] が `start` について返した位置なら、`at` より前は全て `start` より
 /// 前に終わっている。だから、これが真なら `[start, last]` を `at` へ入れられ、偽なら `at` 番目の
 /// マッピングが `[start, last]` と重なる。
+///
+/// # 契約
+/// - 前: `table` は先頭の昇順で重ならず、`at` は表の長さ以下 @inv(MEM-2)
+/// - 後: 真なら `at` 番目から後ろは全て `last` より後に始まり、偽なら `at` 番目が `last` 以前に始まる @verus(free_at)
 #[cfg_attr(verus_keep_ghost, verus_spec(free =>
     requires
         ordered(table@),
