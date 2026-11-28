@@ -401,8 +401,13 @@ fn excluded(attrs: &[syn::Attribute]) -> bool {
         let path = attr.path();
         path.is_ident("test")
             || path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>() == ["kani", "proof"]
-            || (path.is_ident("cfg") && attr.parse_args::<syn::Meta>().is_ok_and(|condition| holds_outside_tests(&condition) == Holds::Never))
+            || (path.is_ident("cfg") && attr.parse_args::<syn::Meta>().is_ok_and(|condition| holds_outside_tests(&condition) == Holds::Never || deliberately_broken(&condition)))
     })
+}
+
+/// 検査器が誤りを検出することを確かめるために、わざと誤って書いた定義の cfg (`flux_broken` など)。
+fn deliberately_broken(condition: &syn::Meta) -> bool {
+    condition.path().get_ident().is_some_and(|ident| ident.to_string().ends_with("_broken"))
 }
 
 fn public(vis: &syn::Visibility) -> bool {
@@ -737,7 +742,7 @@ impl<'a> Flow<'a> {
     }
 
     fn strong(callee: &Func) -> bool {
-        callee.contract.as_ref().and_then(|contract| contract.get(Key::Fail)).is_some_and(|clause| clause.plain() == UNCHANGED)
+        claims_unchanged(callee)
     }
 
     /// 式が呼ぶ関数 (渡すだけのメソッドを外して)。
@@ -979,7 +984,7 @@ impl<'a> Flow<'a> {
     }
 
     fn fails(&self) -> bool {
-        self.func.result
+        self.func.result || (self.func.option && claims_unchanged(self.func))
     }
 
     /// 末尾 (関数の返す値) の式が失敗で抜けうるか。
@@ -992,7 +997,7 @@ impl<'a> Flow<'a> {
             Some(false) => {}
             None => match expr {
                 syn::Expr::Call(_) | syn::Expr::MethodCall(_) => match self.callee_of(expr) {
-                    Some(callee) if !callee.result => {}
+                    Some(callee) if !callee.result && !(callee.option && converts_none(expr)) => {}
                     Some(_) | None if self.strong_call(expr) => self.exit(before, expr.span().start().line),
                     Some(_) | None => self.exit(after, expr.span().start().line),
                 },
@@ -1296,6 +1301,20 @@ impl<'a> Flow<'a> {
     }
 }
 
+/// `None` を失敗に変える (`a.ok_or(..)`) 式か。
+fn converts_none(expr: &syn::Expr) -> bool {
+    matches!(expr, syn::Expr::MethodCall(call) if matches!(call.method.to_string().as_str(), "ok_or" | "ok_or_else"))
+}
+
+/// 失敗しても何も変えないと契約が言うか。`Result` なら「失敗: 何も変えない」、`Option` なら
+/// 「拒む」が `None` のとき何も変えないと言うこと。
+fn claims_unchanged(func: &Func) -> bool {
+    let Some(contract) = &func.contract else { return false };
+    let fail = contract.get(Key::Fail).is_some_and(|clause| clause.plain() == UNCHANGED);
+    let refuse = func.option && contract.get(Key::Refuse).is_some_and(|clause| clause.plain().contains(UNCHANGED));
+    fail || refuse
+}
+
 fn frame_of(func: &Func) -> Option<&Clause> {
     func.contract.as_ref().and_then(|contract| contract.get(Key::Frame))
 }
@@ -1499,6 +1518,13 @@ fn check_func(funcs: &Funcs, func: &Func, evidence: &Evidence, setting: &Setting
                 report.add(&func.path, refuse.line, format!("{}: 失敗で抜ける位置が無いのに「拒む」を書いている", func.shown()));
             }
         }
+    if let (true, Some(refuse)) = (func.option && claims_unchanged(func), &refuse) {
+        let proven_by_test = refuse.evidence().iter().any(|(kind, _)| matches!(kind.as_str(), "test" | "kani" | "frame"));
+        if !flow.late_exits.is_empty() && !proven_by_test {
+            let lines: Vec<String> = flow.late_exits.iter().map(usize::to_string).collect();
+            report.add(&func.path, refuse.line, format!("{}: 「拒む」が `None` のとき何も変えないと言うのに、書き込みの後に `None` で抜ける (行 {})", func.shown(), lines.join(", ")));
+        }
+    }
     let fail = if func.result && !writes.is_empty() { need(Key::Fail, report) } else { contract.get(Key::Fail).cloned() };
     if let Some(fail) = &fail {
         let plain = fail.plain();

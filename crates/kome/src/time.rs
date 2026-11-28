@@ -60,7 +60,7 @@ impl Instant {
     /// # 契約
     /// - 前: なし
     /// - 拒む: `self + span` が `u64` のナノ秒で表せなければ `None`
-    /// - 後: `self` の `span` ナノ秒後の時刻 @test(add_refuses_overflow)
+    /// - 後: `self` の `span` ナノ秒後の時刻 @kani(instant_add_never_wraps) @test(add_refuses_overflow)
     #[must_use]
     pub const fn checked_add(self, span: Duration) -> Option<Instant> {
         match self.0.checked_add(span.0) {
