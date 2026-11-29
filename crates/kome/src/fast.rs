@@ -490,12 +490,15 @@ pub(crate) fn landing<W: TlbWord>(page: PageSize, tag: W, addend: W, addr: u64) 
 
 /// 実体の中の一つの頁。別名のどこから見ても同じ頁を指す。
 ///
-/// 位置は、作った [`CodePages`] の粒度の倍数で、長さはその粒度である。同じ粒度の頁どうしは、
-/// 同じバイトを含むとき、そのときだけ等しい (Kani: `a_code_page_is_the_one_granule_that_holds_the_byte`)。
+/// 位置は、作った [`CodePages`] (または表) の粒度の倍数で、長さはその粒度である。頁は作った時の粒度を
+/// 持ち、粒度の違う集まりは受け取らない ([`CodePages::protect`])。同じ粒度の頁どうしは、同じバイトを
+/// 含むとき、そのときだけ等しい (Kani: `a_code_page_is_the_one_granule_that_holds_the_byte`)。粒度の
+/// 違う頁どうしは、[`BackingPage::overlaps`] が同じバイトを含むかを答える。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BackingPage {
     backing: BackingId,
     at: u64,
+    granule: PageSize,
 }
 
 impl BackingPage {
@@ -517,6 +520,27 @@ impl BackingPage {
     #[must_use]
     pub const fn offset(&self) -> BackingOffset {
         BackingOffset::new(self.at)
+    }
+
+    /// 頁の大きさ (作った集まりの粒度)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 頁を作った集まりか表の粒度 @test(code_pages_refuse_a_page_of_another_granule)
+    #[must_use]
+    pub const fn granule(&self) -> PageSize {
+        self.granule
+    }
+
+    /// `other` と同じ実体の同じバイトを一つでも含むか。粒度が違ってもよい。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 同じ実体で、`[at, at + 粒度)` が重なるとき真 @test(code_pages_refuse_a_page_of_another_granule) @kani(pages_of_any_granules_overlap_exactly_when_they_share_a_byte)
+    #[must_use]
+    pub fn overlaps(&self, other: &BackingPage) -> bool {
+        let end = |page: &BackingPage| page.at.saturating_add(page.granule.bytes());
+        self.backing == other.backing && self.at < end(other) && other.at < end(self)
     }
 }
 
@@ -576,7 +600,7 @@ impl CodePages {
     /// - 後: `offset` のバイトを含む、粒度で区切った頁。同じバイトを含むときだけ等しい @kani(a_code_page_is_the_one_granule_that_holds_the_byte)
     #[must_use]
     pub const fn page_of(&self, backing: BackingId, offset: BackingOffset) -> BackingPage {
-        BackingPage { backing, at: page_base(self.granule, offset.get()) }
+        BackingPage { backing, at: page_base(self.granule, offset.get()), granule: self.granule }
     }
 
     /// `page` を加える。新しく加えたら `true`。加えた後、その実体を見せている全てのプロセスの表で
@@ -584,11 +608,14 @@ impl CodePages {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 集まりを伸ばせなければ `Exhausted(HostMemory)`
+    /// - 拒む: `page` の粒度がこの集まりの粒度と違えば `Refused(Misaligned)` @test(code_pages_refuse_a_page_of_another_granule)。集まりを伸ばせなければ `Exhausted(HostMemory)`
     /// - 後: `page` が入り、新しく入れたときだけ真 @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 変える: self.pages
-    /// - 失敗: 何も変えない @test(a_page_holding_translated_code_is_never_written_through_the_table)
+    /// - 失敗: 何も変えない @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(code_pages_refuse_a_page_of_another_granule)
     pub fn protect(&mut self, page: BackingPage) -> Result<bool, Error> {
+        if page.granule != self.granule {
+            return Err(Error::Refused(Refusal::Misaligned));
+        }
         insert_sorted(&mut self.pages, page)
     }
 
@@ -596,7 +623,7 @@ impl CodePages {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: `page` が外れ、入っていたときだけ真 @test(a_page_holding_translated_code_is_never_written_through_the_table)
+    /// - 後: `page` が外れ、入っていたときだけ真。粒度の違う頁は入っていないので、何も外さず偽 @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(code_pages_refuse_a_page_of_another_granule)
     /// - 変える: self.pages
     pub fn release(&mut self, page: BackingPage) -> bool {
         match self.pages.as_slice().binary_search(&page) {
@@ -615,14 +642,18 @@ impl CodePages {
         while self.pages.remove_first(|page| page.backing == backing).is_some() {}
     }
 
-    /// `page` が入っているか。
+    /// `page` のバイトを一つでも含む頁が入っているか。粒度の違う頁を渡しても、含むバイトで答える
+    /// (粒度の大きな頁には、入っている小さな頁のどれかと重なれば真)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: `page` が入っているとき真 @test(a_page_holding_translated_code_is_never_written_through_the_table)
+    /// - 後: `page` と同じバイトを含む頁が入っているとき真 @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(code_pages_refuse_a_page_of_another_granule)
     #[must_use]
     pub fn holds(&self, page: BackingPage) -> bool {
-        self.pages.as_slice().binary_search(&page).is_ok()
+        if page.granule == self.granule {
+            return self.pages.as_slice().binary_search(&page).is_ok();
+        }
+        self.pages.iter().any(|held| held.overlaps(&page))
     }
 
     /// 入っている頁の数。
@@ -837,7 +868,7 @@ impl<W: TlbWord> SoftTlb<W> {
         }
         let position = start.get().checked_add(at).ok_or(NotFast::Slow)?;
         let prot = mapping.prot();
-        let origin = Origin { guest, page: BackingPage { backing, at }, readable: prot.allows(Access::Read), writable: prot.allows(Access::Write) };
+        let origin = Origin { guest, page: BackingPage { backing, at, granule: self.page }, readable: prot.allows(Access::Read), writable: prot.allows(Access::Write) };
         Ok((origin, position))
     }
 
@@ -860,15 +891,16 @@ impl<W: TlbWord> SoftTlb<W> {
         Ok(page)
     }
 
-    /// `page` を写している項目の、書き込みの側を空ける。読み出しの側は残す。
+    /// `page` のバイトを一つでも写している項目の、書き込みの側を空ける。読み出しの側は残す。
+    /// `page` の粒度が表の頁の大きさと違っても、重なる項目を全て空ける。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: `page` を写す項目の書き込みの側が当たらず、読み出しの側と他の項目は変わらない @test(a_table_with_another_page_size_never_writes_to_translated_code)
+    /// - 後: `page` と同じバイトを写す項目の書き込みの側が当たらず、読み出しの側と他の項目は変わらない @test(a_table_with_another_page_size_never_writes_to_translated_code) @test(code_pages_refuse_a_page_of_another_granule)
     /// - 変える: self.entries
     pub fn bar_writes(&mut self, page: BackingPage) {
         for (entry, origin) in self.entries.iter_mut().zip(self.origins.iter()) {
-            if origin.is_some_and(|origin| origin.page == page) {
+            if origin.is_some_and(|origin| origin.page.overlaps(&page)) {
                 entry.write = W::NEVER;
             }
         }
@@ -1309,6 +1341,44 @@ mod tests {
         mapped.unwrap();
         assert_eq!(large.protect_code(&kernel, &mut code, GuestAddr::new(0x9004)), Ok(code.page_of(backing, BackingOffset::new(3 * PAGE))));
         assert_eq!(code.len(), 2);
+    }
+
+    /// 4 KiB の集まりが作った頁を、8 KiB の集まりは受け取らない。受け取って位置を丸め直すと、
+    /// 8 KiB の表の頁を見分けられず、書き込みの監視が速い経路に効かない (レビュー cfdfa0a §1.6)。
+    /// 粒度の違う頁を問い合わせても、同じバイトを含む頁があるかで答え、表はその頁と重なる項目の
+    /// 書き込みの側を全て空ける。
+    #[test]
+    fn code_pages_refuse_a_page_of_another_granule() {
+        let (mut kernel, a, backing, layout) = world();
+        let big = PageSize::new(2 * PAGE).unwrap();
+        let mut small_code = CodePages::new(page());
+        let mut big_code = CodePages::new(big);
+        let mut small: SoftTlb<u32> = SoftTlb::new(a, page(), 8).unwrap();
+        map_observed(&mut kernel, &mut small, a, range(0x1000, PAGE), backed(backing, 3 * PAGE), Prot::READ_EXECUTE).unwrap();
+        // 実体の 0x3000 の 4 KiB の頁。
+        let four = small.protect_code(&kernel, &mut small_code, GuestAddr::new(0x1004)).unwrap();
+        assert_eq!((four.granule(), four.offset()), (page(), BackingOffset::new(3 * PAGE)));
+        assert_eq!(big_code.protect(four), Err(Error::Refused(Refusal::Misaligned)));
+        assert!(big_code.is_empty());
+        assert!(!big_code.release(four));
+        // 8 KiB の頁 (実体の 0x2000 から) は、4 KiB の頁 0x3000 と重なる。
+        let eight = big_code.page_of(backing, BackingOffset::new(3 * PAGE));
+        assert_eq!((eight.granule(), eight.offset()), (big, BackingOffset::new(2 * PAGE)));
+        assert!(eight.overlaps(&four) && four.overlaps(&eight));
+        assert!(small_code.holds(eight));
+        assert!(!small_code.holds(big_code.page_of(backing, BackingOffset::new(0))));
+        assert!(!eight.overlaps(&small_code.page_of(backing, BackingOffset::new(PAGE))));
+        assert!(big_code.protect(eight).unwrap());
+        assert!(big_code.holds(four));
+        // 8 KiB の表: 実体の 0x2000 から 8 KiB を書けるように載せてから、4 KiB の頁で書き込みを止める。
+        let mut large: SoftTlb<u32> = SoftTlb::new(a, big, 8).unwrap();
+        let empty = CodePages::new(big);
+        map_observed(&mut kernel, &mut large, a, range(0x8000, 2 * PAGE), backed(backing, 2 * PAGE), Prot::READ_WRITE).unwrap();
+        large.fill(&kernel, &layout, &empty, GuestAddr::new(0x8010), Access::Write).unwrap();
+        assert!(large.probe(GuestAddr::new(0x9010), Access::Write).is_some());
+        large.bar_writes(four);
+        assert_eq!(large.probe(GuestAddr::new(0x9010), Access::Write), None);
+        assert!(large.probe(GuestAddr::new(0x9010), Access::Read).is_some());
     }
 
     /// 表の頁の大きさが粒度と同じでも、実体の中の位置が粒度に揃っていない頁は載せない

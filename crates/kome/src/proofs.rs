@@ -13,7 +13,7 @@ use core::num::NonZeroU32;
 use crate::addr::{GuestAddr, GuestRange, PageSize};
 use crate::effect::{Effect, Effects, Seats};
 use crate::error::{Error, Refusal};
-use crate::fast::{TlbEntry, TlbPage, TlbWord, landing, page_base};
+use crate::fast::{CodePages, TlbEntry, TlbPage, TlbWord, landing, page_base};
 use crate::id::{Arena, IoId, kind};
 use crate::ipc::ChannelSpec;
 use crate::io::{HostError, IoEmit, IoEvent, IoOutcome, IoState, io_step};
@@ -490,4 +490,30 @@ fn a_ceiling_refuses_only_growth_past_it() {
     if after <= before {
         assert!(!refused);
     }
+}
+
+/// 粒度の違う二つの頁は、同じバイトを一つでも含むとき、そのときだけ重なる。
+#[kani::proof]
+fn pages_of_any_granules_overlap_exactly_when_they_share_a_byte() {
+    let first: u32 = kani::any();
+    let second: u32 = kani::any();
+    kani::assume(first >= 1 && first <= 40 && second >= 1 && second <= 40);
+    let (one, two) = (PageSize::new(1u64 << first).unwrap(), PageSize::new(1u64 << second).unwrap());
+    let mut arena: Arena<kind::Backing, ()> = Arena::new(crate::InstanceId::new(1), 1);
+    let backing = arena.insert(());
+    kani::assume(backing.is_ok());
+    let backing = backing.unwrap();
+    let (a, b): (u64, u64) = (kani::any(), kani::any());
+    kani::assume(a < 1u64 << 48 && b < 1u64 << 48);
+    let (left, right) = (CodePages::new(one).page_of(backing, crate::BackingOffset::new(a)), CodePages::new(two).page_of(backing, crate::BackingOffset::new(b)));
+    let byte: u64 = kani::any();
+    let inside = |page: &crate::BackingPage, at: u64| at >= page.offset().get() && at - page.offset().get() < page.granule().bytes();
+    if inside(&left, byte) && inside(&right, byte) {
+        assert!(left.overlaps(&right));
+    }
+    if left.overlaps(&right) {
+        let shared = left.offset().get().max(right.offset().get());
+        assert!(inside(&left, shared) && inside(&right, shared));
+    }
+    assert!(left.overlaps(&right) == right.overlaps(&left));
 }

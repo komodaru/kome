@@ -224,7 +224,7 @@ impl AddrWidth {
 
 /// マッピングの粒度 (2 の冪)。ホストの確保粒度ではなく、ゲスト OS が見せる粒度を
 /// Personality が選ぶ。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(flux, flux::refined_by(bytes: int))]
 pub struct PageSize(#[cfg_attr(flux, flux::field(u64[bytes]))] u64);
 
