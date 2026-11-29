@@ -362,6 +362,9 @@ pub struct Func {
     pub option: bool,
     /// 書き換えられる参照 (`&mut`) を返すか。返す関数は、貸した先で呼んだ側が書き込む。
     pub lends: bool,
+    /// 錠の guard を値で受け取るか (`sleep(guard) -> guard`)。受け取った guard を通して自ら書き、
+    /// 返す guard は受け取ったものなので、貸すだけの関数とは扱わない。
+    pub takes_guard: bool,
     /// 貸す参照の先の型の名前 (`Result<&mut Process, _>` なら `Process`)。
     pub lent_ty: Option<String>,
     /// 篩型の仕様の本文 (`flux::spec(..)` / `flux::sig(..)` の中)。
@@ -443,10 +446,14 @@ pub(super) const STD_FILLS: [&str; 2] = ["get_or_insert", "get_or_insert_with"];
 
 /// 標準ライブラリの、書き換えられる参照を貸すだけのメソッド。`get_or_insert` は空きなら初めの値を
 /// 入れてから貸す (入れることは貸す先を用意することで、貸す関数の中の書き込みとは数えない)。
-pub(super) const STD_LENDS: [&str; 13] = [
+pub(super) const STD_LENDS: [&str; 15] = [
     "get_or_insert", "get_or_insert_with", "get_mut", "iter_mut", "values_mut", "last_mut", "first_mut", "as_mut", "as_mut_slice", "chunks_mut",
-    "split_at_mut", "borrow_mut", "try_borrow_mut",
+    "split_at_mut", "borrow_mut", "try_borrow_mut", "lock", "try_lock",
 ];
+
+/// `&self` のままで、中身を書き換えられる guard を貸すメソッド (`Mutex::lock`)。guard を通した書き込みは
+/// 錠の持ち主の書き込みである。
+pub(super) const GUARD_LENDS: [&str; 2] = ["lock", "try_lock"];
 
 /// 標準ライブラリと基本の型 (メソッドが受け手を変えるかは STD_UNIQUE で決める)。
 pub(super) const STD_TYPES: [&str; 41] = [
@@ -468,8 +475,9 @@ const PASS_THROUGH: [&str; 7] = ["map_err", "map", "ok_or", "ok_or_else", "inspe
 
 /// 標準ライブラリの、失敗したときは受け手を変えないと文書が約束するメソッド。
 /// 取り出すメソッド (`pop` など) は、`None` を返すとき何も取り出していない。
-const STD_STRONG: [&str; 11] = [
-    "try_reserve", "try_reserve_exact", "try_insert", "pop", "pop_front", "pop_back", "pop_if", "pop_front_if", "pop_back_if", "pop_first", "pop_last",
+/// `pop_if` などの述語は要素を `&mut` で受け取り、取り出さずに (`None` で) 要素を書き換えられるので、ここに入れない。
+const STD_STRONG: [&str; 8] = [
+    "try_reserve", "try_reserve_exact", "try_insert", "pop", "pop_front", "pop_back", "pop_first", "pop_last",
 ];
 
 /// 本体の書き込みと、失敗の経路を調べる。
@@ -529,8 +537,6 @@ pub struct Setting<'a> {
     pub ledger: &'a str,
     /// Verus が扱う関数の一覧。
     pub verus: &'a str,
-    /// まだ契約を書き終えていないファイルの一覧。
-    pub pending: &'a str,
     /// どの条項を求めるか。
     pub demands: Demands<'a>,
     /// 操作ごとの変える範囲の検査が見る `Kernel` のメソッド。

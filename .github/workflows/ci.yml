@@ -83,9 +83,11 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           key: no-std
-      - run: rustup target add wasm32v1-none thumbv7em-none-eabi
+      - run: rustup target add wasm32v1-none thumbv7em-none-eabi wasm32-wasip1
       - name: Wasm (OS もホストも無い)
         run: cargo build -p kome --locked --target wasm32v1-none
+      - name: Wasm32 の上で kome の試験を動かす (usize が 32 ビット)
+        run: scripts/ci/wasm32.sh
       - name: 32 ビットの組み込み (OS もホストも無い)
         run: cargo build -p kome --locked --target thumbv7em-none-eabi
 

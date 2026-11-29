@@ -289,6 +289,8 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 前: なし
     /// - 拒む: 錠を持ったスレッドがパニックしていれば `Poisoned`
     /// - 後: 錠を取った状態
+    /// - 変える: self.inner
+    /// - 失敗: 何も変えない
     fn lock(&self) -> Result<Guard<'_, C, P>, HostFault> {
         self.inner.state.lock().map_err(|_| HostFault::Poisoned)
     }
@@ -373,17 +375,25 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// 錠の中で状態を使う。終わったら、頼まれた仕事を処理し、待っている全員を起こす。
     ///
     /// プロセスやスレッドを作る、I/O の完了を伝える、といった外からの操作は全てここを通る。
+    /// 頼まれた仕事の処理が失敗したら、worker が失敗したときと同じくホストを閉じる
+    /// ([`Personality`] の契約: ホストは失敗を返して閉じる)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 錠が壊れていれば `Poisoned`。後の処理の失敗は `Kernel` か `NoWorker` @test(a_failing_worker_closes_the_host_for_the_others)
+    /// - 拒む: 錠が壊れていれば `Poisoned`。後の処理の失敗は `Kernel` か `NoWorker` で、ホストは閉じる @test(a_failing_worker_closes_the_host_for_the_others) @test(a_failing_callback_closes_the_host_through_every_entry)
     /// - 後: `act` を錠の中で一度だけ呼び、頼まれた仕事を処理し、起きる理由のある者を起こし、`act` の結果を返す @test(workers_run_every_thread_to_its_end) @test(an_idle_worker_is_woken_for_new_work)
     /// - 順序: `act` の変化は、戻る前に待っている全員から見える @test(one_worker_and_the_waiter_never_miss_each_other)
+    /// - 変える: self.inner
+    /// - 失敗: 変えうる self.inner — `act` の変化と途中まで処理した仕事は残り、ホストは閉じる。錠が壊れていれば何も変えない @test(a_failing_callback_closes_the_host_through_every_entry)
     pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {
         let mut guard = self.lock()?;
         let before = guard.kernel.next_deadline();
         let result = act(&mut guard);
         let settled = self.settle(&mut guard);
+        if settled.is_err() {
+            // 閉じたので、眠っている worker と待っている者は wake が起こす。
+            guard.closed = true;
+        }
         self.wake(&guard, before);
         drop(guard);
         settled.map(|_| result)
@@ -396,6 +406,8 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 拒む: 錠が壊れていれば `Poisoned`
     /// - 後: `done` が真になったか、ホストが閉じた @test(workers_run_every_thread_to_its_end) @test(the_host_closes_itself_when_the_personality_is_finished)
     /// - 順序: 状態が変わるたびに起こされ、変化を取りこぼさない @test(one_worker_and_the_waiter_never_miss_each_other)
+    /// - 変える: self.inner
+    /// - 失敗: 変えうる self.inner — 待っている間に錠が壊れたら、待っている者の数は戻らない (壊れた錠の中身は誰も使わない) @test(a_poisoned_host_refuses_every_entry)
     pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {
         let mut guard = self.lock()?;
         while !done(&guard) && !guard.closed {
@@ -413,6 +425,8 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 拒む: 錠が壊れていれば `Poisoned`
     /// - 後: ホストが閉じ、待っている全員が起こされる @test(workers_run_every_thread_to_its_end)
     /// - 順序: 実行中の worker は、ゲストが止まったところで戻る @test(workers_run_every_thread_to_its_end)
+    /// - 変える: self.inner
+    /// - 失敗: 何も変えない @test(a_poisoned_host_refuses_every_entry)
     pub fn close(&self) -> Result<(), HostFault> {
         self.lock()?.closed = true;
         self.wake_everyone();
@@ -435,6 +449,8 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 前: `guard` は錠の中の状態 @caller
     /// - 拒む: 錠が壊れていれば `Poisoned`
     /// - 後: 起こされるか最も近い期限が来た後の、錠を取った状態。眠っている数は元に戻る @test(an_idle_worker_wakes_for_the_next_deadline) @test(a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one)
+    /// - 変える: guard
+    /// - 失敗: 変えうる guard — 眠っている間に錠が壊れたら、眠っている数は戻らない (壊れた錠の中身は誰も使わない)
     fn sleep<'a>(&self, mut guard: Guard<'a, C, P>) -> Result<Guard<'a, C, P>, HostFault> {
         guard.idle = guard.idle.saturating_add(1);
         let woken = match guard.kernel.next_deadline() {
@@ -458,8 +474,8 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 前: なし
     /// - 拒む: kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、名指しの worker が無ければ `NoWorker` @test(a_failing_worker_closes_the_host_for_the_others)
     /// - 後: ホストが閉じるまで、貸されたスレッドを `executor` で実行して返す @test(workers_run_every_thread_to_its_end) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
-    /// - 変える: executor
-    /// - 失敗: 変えうる executor — ゲストを実行した後に失敗しうる。ホストを閉じ、他の worker も戻る @test(a_failing_worker_closes_the_host_for_the_others)
+    /// - 変える: executor, self.inner
+    /// - 失敗: 変えうる executor, self.inner — ゲストを実行した後に失敗しうる。ホストを閉じ、他の worker も戻る @test(a_failing_worker_closes_the_host_for_the_others)
     /// - 順序: 取りこぼした通知や二重の実行は起こらない @test(two_workers_share_one_thread) @test(two_workers_run_two_threads_to_their_ends)
     pub fn work<E: Executor<Context = C>>(&self, worker: WorkerId, executor: &mut E) -> Result<(), HostFault> {
         let result = self.work_until_closed(worker, executor);
@@ -477,8 +493,8 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 前: なし
     /// - 拒む: kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、名指しの worker が無ければ `NoWorker`
     /// - 後: ホストが閉じるまで、貸されたスレッドを実行して返す @test(workers_run_every_thread_to_its_end)
-    /// - 変える: executor
-    /// - 失敗: 変えうる executor — ゲストを実行した後に失敗しうる @test(a_failing_worker_closes_the_host_for_the_others)
+    /// - 変える: executor, self.inner
+    /// - 失敗: 変えうる executor, self.inner — ゲストを実行した後に失敗しうる @test(a_failing_worker_closes_the_host_for_the_others)
     fn work_until_closed<E: Executor<Context = C>>(&self, worker: WorkerId, executor: &mut E) -> Result<(), HostFault> {
         let mut guard = self.lock()?;
         // 直前に実行権を返していれば、返す前の最も近い期限。返したことは状態の変化なので、頼まれた

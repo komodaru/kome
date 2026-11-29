@@ -50,6 +50,8 @@ impl<'a> Flow<'a> {
             syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => self.root(&unary.expr),
             syn::Expr::Try(inner) => self.root(&inner.expr),
             // 貸すメソッド (`get_mut`、`borrow_mut` など) の結果だけが受け手の中を指す。`iter()` などは新しい値を返す。
+            // 範囲の中の、貸す関数 (`&self` で guard を返す `Host::lock` も) は、その「変える」が名指す場所を貸す。
+            syn::Expr::MethodCall(_) if let Some(place) = self.lent_by(expr) => Some(place),
             syn::Expr::MethodCall(call) if self.lends(&call.method.to_string()) || self.passes_through(call) => self.root(&call.receiver),
             syn::Expr::MethodCall(_) => None,
             syn::Expr::Call(_) => self.lent_by_call(expr),
@@ -66,7 +68,7 @@ impl<'a> Flow<'a> {
 
     /// 呼び出しの結果が受け手の中を指しうるか (受け手を書き換えられるメソッドか、内側の可変性で貸すメソッド)。
     pub(super) fn lends(&self, method: &str) -> bool {
-        STD_UNIQUE.contains(&method) || INTERIOR.contains(&method) || self.unique_methods.contains(method)
+        STD_UNIQUE.contains(&method) || INTERIOR.contains(&method) || GUARD_LENDS.contains(&method) || self.unique_methods.contains(method)
     }
 
     /// 書き込みを記録する。値で受け取った引数 (`&mut` でない引数) への代入は局所の変更なので数えない。
@@ -97,10 +99,10 @@ impl<'a> Flow<'a> {
     pub(super) fn lending_call(&self, expr: &syn::Expr) -> bool {
         match expr {
             syn::Expr::MethodCall(call) => match self.callee_of(expr) {
-                Some(callee) => callee.lends,
+                Some(callee) => callee.lends && !callee.takes_guard,
                 None => STD_LENDS.contains(&call.method.to_string().as_str()),
             },
-            syn::Expr::Call(_) => self.callee_of(expr).is_some_and(|callee| callee.lends),
+            syn::Expr::Call(_) => self.callee_of(expr).is_some_and(|callee| callee.lends && !callee.takes_guard),
             syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
                 | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_) | syn::Expr::Const(_)
                 | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_) | syn::Expr::If(_)
@@ -138,7 +140,8 @@ impl<'a> Flow<'a> {
     /// 型 `ty` の値の上で `method` を呼ぶと、受け手を変えるか。分からなければ名前で決める。
     pub(super) fn changes_receiver(&self, ty: Option<&str>, method: &str, shared_base: bool) -> bool {
         if shared_base || ty.is_some_and(|ty| ty.starts_with('&')) {
-            return INTERIOR.contains(&method);
+            // 貸す関数の中の `lock()` は、錠の中身を呼んだ側へ貸す。
+            return INTERIOR.contains(&method) || (self.func.lends && GUARD_LENDS.contains(&method));
         }
         if let Some(found) = ty.and_then(|ty| self.funcs.method(&self.func.path, ty, method)) {
             return found.receiver == Receiver::Unique;

@@ -55,7 +55,9 @@
 
 変換したコードが行う照合は、頁の大きさを `P`、項目の数を `N` として次のとおりである。
 
-1. 項目を選ぶ: `entries[(a / P) & (N - 1)]`。
+1. 項目を選ぶ: `entries[(a / P) & (N - 1)]`。マスクは番地の幅 (64 ビット) のままかけ、その後で添字の型へ移す。
+   先に `usize` へ移すと、Wasm32 では 32 ビットを超える頁の番号の下位が失われる (`SoftTlb::slot`、lint `mask-before-narrow`、
+   `scripts/ci/wasm32.sh` が Wasm32 の上で `the_slot_is_the_published_formula_even_above_four_gigabytes` を走らせる)。
 2. 読み出しなら `read`、書き込みなら `write` を、`a & !(P - 1)` と比べる。
 3. 同じなら、位置は `a + addend` (折り返しの足し算)。違えば遅い経路 (`SoftTlb::fill`) を呼ぶ。
 

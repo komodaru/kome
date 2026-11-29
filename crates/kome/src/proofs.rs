@@ -13,7 +13,7 @@ use core::num::NonZeroU32;
 use crate::addr::{GuestAddr, GuestRange, PageSize};
 use crate::effect::{Effect, Effects, Seats};
 use crate::error::{Error, Refusal};
-use crate::fast::{TlbEntry, TlbWord, landing, page_base};
+use crate::fast::{TlbEntry, TlbPage, TlbWord, landing, page_base};
 use crate::id::{Arena, IoId, kind};
 use crate::ipc::ChannelSpec;
 use crate::io::{HostError, IoEmit, IoEvent, IoOutcome, IoState, io_step};
@@ -420,11 +420,19 @@ fn a_tlb_entry_hits_exactly_its_page<W: TlbWord>() {
     let addr: u64 = kani::any();
     let base = page_base(page, addr);
     let position: u64 = kani::any();
+    // 揃っていない先頭の番地からは、表に載せる頁を作れない。
+    let unaligned: u64 = kani::any();
+    kani::assume(page_base(page, unaligned) != unaligned);
+    assert!(TlbPage::<W>::new(page, unaligned, position).is_none());
+    // 頁の全体の位置か先頭の番地が語に収まらなければ、作れない。収まれば作れる。
     let last = position.checked_add(page.bytes() - 1);
-    let (Some(tag), Some(start), Some(_)) = (W::narrow(base), W::narrow(position), last.and_then(W::narrow)) else { return };
+    let fits = W::narrow(base).is_some() && last.and_then(W::narrow).is_some();
+    let made = TlbPage::<W>::new(page, base, position);
+    assert!(made.is_some() == fits);
+    let Some(span) = made else { return };
     let readable: bool = kani::any();
     let writable: bool = kani::any();
-    let entry = TlbEntry::<W>::filled(tag, start, readable, writable);
+    let entry = TlbEntry::<W>::filled(span, readable, writable);
     let expected = Some(position + (addr - base));
     for (allowed, side) in [(readable, entry.read()), (writable, entry.write())] {
         let got = landing(page, side, entry.addend(), addr).map(W::widen);

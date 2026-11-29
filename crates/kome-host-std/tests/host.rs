@@ -318,6 +318,66 @@ fn a_failing_worker_closes_the_host_for_the_others() {
     .unwrap();
 }
 
+/// スレッドの終了を知らされると失敗する Personality。
+struct RefuseExits;
+
+impl Personality<support::Guest> for RefuseExits {
+    fn stopped(&mut self, _kernel: &mut Kernel, _contexts: &mut Contexts<support::Guest>, _ran: &Ran) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn effect(&mut self, _kernel: &mut Kernel, effect: Effect) -> Result<(), Error> {
+        match effect {
+            Effect::ThreadExited { .. } => Err(Error::Refused(kome::Refusal::NoContext)),
+            Effect::Interrupt { .. }
+            | Effect::WaitDone { .. }
+            | Effect::ProcessExited { .. }
+            | Effect::ProcessReclaimed { .. }
+            | Effect::ObjectReclaimed { .. }
+            | Effect::BackingReclaimed { .. }
+            | Effect::IoSubmit { .. }
+            | Effect::IoCancel { .. } => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn a_failing_callback_closes_the_host_through_every_entry() {
+    // 外からの操作 (with) の中で Personality が失敗しても、worker の経路と同じくホストは閉じる
+    // (Personality の契約: ホストは失敗を返して閉じる)。閉じたホストでは worker は何も実行せずに戻り、
+    // 待つ者も待たずに戻る。
+    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).unwrap();
+    let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
+    let (doomed, _) = kernel.create_thread(process, Start::Ready).unwrap();
+    let (other, _) = kernel.create_thread(process, Start::Ready).unwrap();
+    let host = Host::new(kernel, RefuseExits, 1, clock());
+    host.with(|state| state.contexts.insert(other, support::Guest { left: 0, steps: 0 }).unwrap()).unwrap();
+    let failed = host.with(|state| state.kernel.terminate_thread(doomed, ExitCode::new(7)).unwrap());
+    assert_eq!(failed, Err(HostFault::Kernel(Error::Refused(kome::Refusal::NoContext))));
+    // 閉じたので、worker は貸せるスレッドがあっても実行せずに戻り、待つ者は待たずに戻る。
+    assert_eq!(host.work(WorkerId::new(0), &mut support::Stepper), Ok(()));
+    host.wait_until(|_| false).unwrap();
+    host.with(|state| {
+        state.kernel.audit().unwrap();
+        assert_eq!(state.kernel.thread_phase(other), Ok(ThreadPhase::Ready));
+        assert_eq!(state.kernel.running_count(), 0);
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_poisoned_host_refuses_every_entry() {
+    // 錠を持ったまま act がパニックすると、錠は壊れる。全ての入口が Poisoned で断り、何も実行しない。
+    let (host, _, _) = support::host(1, 1, 0, clock());
+    let poisoner = host.clone();
+    let panicked = thread::spawn(move || poisoner.with(|_| panic!("錠を持ったままパニックする"))).join();
+    assert!(panicked.is_err());
+    assert_eq!(host.with(|_| ()), Err(HostFault::Poisoned));
+    assert_eq!(host.close(), Err(HostFault::Poisoned));
+    assert_eq!(host.wait_until(|_| true), Err(HostFault::Poisoned));
+    assert_eq!(host.work(WorkerId::new(0), &mut support::Stepper), Err(HostFault::Poisoned));
+}
+
 #[test]
 fn the_flat_store_keeps_contents_within_each_backing() {
     let (host, process, _) = support::host(1, 0, 0, clock());

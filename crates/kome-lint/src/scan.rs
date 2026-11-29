@@ -2,6 +2,7 @@
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::visit::{self, Visit};
+use syn::spanned::Spanned;
 
 /// 一つのファイルから集めた事実。行番号は 1 始まり。
 #[derive(Debug, Default)]
@@ -19,6 +20,8 @@ pub struct Scan {
     pub wild_arms: Vec<usize>,
     /// 終わりの無い範囲 (`a..`)。
     pub open_ranges: Vec<usize>,
+    /// 狭い整数へ移した値に、後からマスク (`&`) か剰余 (`%`) をかける式。
+    pub narrowed_masks: Vec<usize>,
     /// `impl Kernel` の、公開されていて `&mut self` をとるメソッド。
     pub kernel_ops: Vec<(String, usize)>,
     /// メソッド呼び出しの名前。
@@ -310,10 +313,40 @@ impl<'ast> Visit<'ast> for Scan {
         visit::visit_expr_range(self, node);
     }
 
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        let masks = matches!(node.op, syn::BinOp::BitAnd(_) | syn::BinOp::Rem(_) | syn::BinOp::BitAndAssign(_) | syn::BinOp::RemAssign(_));
+        if masks && (narrowed(&node.left) || narrowed(&node.right)) {
+            self.narrowed_masks.push(line_of(node.op.span()));
+        }
+        visit::visit_expr_binary(self, node);
+    }
+
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         self.calls.push(node.method.to_string());
         visit::visit_expr_method_call(self, node);
     }
+}
+
+/// 式が、狭い整数への `try_from` を (メソッドの連なりや括弧を通して) そのまま値にするか。
+/// `usize::try_from(n).unwrap_or(usize::MAX)` は、32 ビットの対象で `n` の下位を失う。
+fn narrowed(expr: &syn::Expr) -> bool {
+    const NARROW: [&str; 8] = ["usize", "isize", "u32", "i32", "u16", "i16", "u8", "i8"];
+    if let syn::Expr::Paren(inner) = expr {
+        return narrowed(&inner.expr);
+    }
+    if let syn::Expr::Group(inner) = expr {
+        return narrowed(&inner.expr);
+    }
+    if let syn::Expr::Try(inner) = expr {
+        return narrowed(&inner.expr);
+    }
+    if let syn::Expr::MethodCall(call) = expr {
+        return narrowed(&call.receiver);
+    }
+    let syn::Expr::Call(call) = expr else { return false };
+    let syn::Expr::Path(path) = &*call.func else { return false };
+    let segments: Vec<String> = path.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+    matches!(segments.as_slice(), [ty, function] if function == "try_from" && NARROW.contains(&ty.as_str()))
 }
 
 /// パターンが単純なパス (`Invariant::RunQueue`) なら、そのトークン列。

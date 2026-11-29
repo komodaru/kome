@@ -48,6 +48,15 @@ fn thread(kernel: &mut Kernel, process: ProcessId) -> (ThreadId, ObjectId) {
     ok!(kernel, made)
 }
 
+/// 新しいプロセスのスレッド一つと、その文脈 `context` を置いた置き場。
+fn one_thread_with_context(kernel: &mut Kernel, context: u32) -> (ThreadId, Contexts<u32>) {
+    let (p, _) = process(kernel);
+    let (t, _) = thread(kernel, p);
+    let mut contexts = Contexts::new();
+    contexts.insert(t, context).unwrap();
+    (t, contexts)
+}
+
 /// カーネルから作った表が、リポジトリのファイル (`path` はリポジトリの根から) と同じであること。
 /// `KOME_UPDATE_GOLDEN=1` のときは、先にファイルを書き直す。
 pub(crate) fn golden(path: &str, made: &str) {
@@ -3699,10 +3708,7 @@ fn a_context_is_found_by_its_slot_and_never_by_an_earlier_thread() {
 #[test]
 fn a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one() {
     let mut k = kernel();
-    let (p, _) = process(&mut k);
-    let (t, _) = thread(&mut k, p);
-    let mut contexts = Contexts::new();
-    contexts.insert(t, 1).unwrap();
+    let (t, mut contexts) = one_thread_with_context(&mut k, 1);
     let first = ok!(k, k.grant_thread(W0, t));
     let stale = contexts.load(&first).unwrap();
     // 取り出している間に文脈を取り除き、置き直して、次の実行のために取り出す。
@@ -3744,6 +3750,72 @@ fn a_run_that_cannot_proceed_still_returns_its_permit() {
     assert_eq!(contexts.save(loaded), Err(Error::Refused(Refusal::NoContext)));
     assert!(contexts.is_empty());
     let _ = k.relinquish(permit, Stop::Trap, Budget::new(0));
+}
+
+#[test]
+fn a_bad_stop_with_a_pending_exit_ends_the_thread_and_drops_its_context() {
+    // 実行中に終了を頼まれたスレッドの実行器が、状況と合わない理由を返す (レビュー 21f94c7 §5)。
+    // 実行権は Trap で返り、保留された終了でスレッドは終わる。正しく終えた実行と同じく文脈も取り除く。
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (t, _) = thread(&mut k, p);
+    let (other, _) = thread(&mut k, p);
+    let mut contexts = Contexts::new();
+    contexts.insert(t, 7).unwrap();
+    contexts.insert(other, 8).unwrap();
+    let permit = ok!(k, k.grant_thread(W0, t));
+    let run = start_run(&mut k, permit, &mut contexts).unwrap();
+    ok!(k, k.terminate_thread(t, CODE));
+    // 予算を使い切っていないのに「使い切った」と返す。
+    let refused = finish_run(&mut k, run, Stopped::new(Stop::BudgetExhausted, Budget::new(0)), &mut contexts).map(|_| ());
+    assert_eq!(refused.map_err(|refused| refused.error()), Err(Error::Refused(Refusal::BudgetRemains)));
+    assert_eq!(k.running_count(), 0);
+    assert!(drain(&mut k).iter().any(|effect| matches!(effect, Effect::ThreadExited { thread, .. } if *thread == t)));
+    // 終わったスレッドの文脈は残らない。ほかのスレッドの文脈には触れない。
+    assert_eq!(contexts.remove(t), Err(Error::Refused(Refusal::NoContext)));
+    assert_eq!(contexts.remove(other), Ok(Some(8)));
+    assert!(contexts.is_empty());
+    k.audit().unwrap();
+}
+
+#[test]
+fn after_any_finished_or_refused_run_a_context_remains_exactly_while_its_thread_lives() {
+    // 止まった理由の全て × 終了の要求の有無 × 使った量 (0 か全て) を数え上げる。成功しても
+    // (Ok)、理由が状況と合わずに失敗しても (Failed)、文脈が残るのはスレッドが生きているときだけ。
+    let stops = [
+        Stop::BudgetExhausted,
+        Stop::Yielded,
+        Stop::Interrupted,
+        Stop::Trap,
+        Stop::Fault(MemFault::new(GuestAddr::new(0x1000), MemFaultKind::Unmapped)),
+        Stop::Exited(CODE),
+    ];
+    for stop in stops {
+        for kill in [false, true] {
+            for all in [false, true] {
+                let mut k = kernel();
+                let (t, mut contexts) = one_thread_with_context(&mut k, 1);
+                let permit = ok!(k, k.grant_thread(W0, t));
+                let lent = permit.budget();
+                let run = start_run(&mut k, permit, &mut contexts).unwrap();
+                if kill {
+                    ok!(k, k.terminate_thread(t, CODE));
+                }
+                let consumed = if all { lent } else { Budget::new(0) };
+                let outcome = finish_run(&mut k, run, Stopped::new(stop, consumed), &mut contexts);
+                let shown = format!("{stop:?} kill={kill} all={all}");
+                let ended = drain(&mut k).iter().any(|effect| matches!(effect, Effect::ThreadExited { thread, .. } if *thread == t));
+                match &outcome {
+                    Ok(ran) => assert_eq!(matches!(ran.fate(), ThreadFate::Exited(_)), ended, "{shown}"),
+                    Err(NotFinished::Failed(_)) => {}
+                    Err(NotFinished::Rejected { .. }) => panic!("{shown}: この Kernel が貸した実行権を拒んだ"),
+                }
+                assert_eq!(contexts.remove(t).is_ok(), !ended, "{shown}: {:?}", outcome.map(|ran| ran.fate()).map_err(|refused| refused.error()));
+                assert_eq!(k.running_count(), 0, "{shown}");
+                k.audit().unwrap();
+            }
+        }
+    }
 }
 
 /// 書き込みの途中で失敗する内容の置き場。`left` バイト書いたところで失敗する。

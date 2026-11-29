@@ -270,7 +270,8 @@ impl<'a> Flow<'a> {
         let syn::Expr::MethodCall(call) = expr else { return None };
         let method = call.method.to_string();
         if let Some(callee) = self.callee_of(expr) {
-            if callee.receiver != Receiver::Unique || !callee.lends {
+            // `&self` で貸すのは、内側の可変性 (錠の guard など) を通したときだけである。
+            if !callee.lends || callee.takes_guard || !matches!(callee.receiver, Receiver::Unique | Receiver::Shared) {
                 return None;
             }
             let on_self = matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("self"));

@@ -53,6 +53,7 @@ const BENCH_COUNTS: &str = "docs/bench-counts.tsv";
 const BENCH_COUNTS_RS: &str = "crates/kome-bench/src/counts.rs";
 const HOST_TESTS_RS: &str = "crates/kome-host-std/tests/host.rs";
 const FAST_RS: &str = "crates/kome/src/fast.rs";
+const WASM32_SH: &str = "scripts/ci/wasm32.sh";
 const FAST_MODEL_RS: &str = "crates/kome-testkit/src/fast.rs";
 const LEAN_LAKEFILE: &str = "lean/lakefile.toml";
 const LEAN_TOOLCHAIN: &str = "lean/lean-toolchain";
@@ -95,7 +96,6 @@ const CONFORM_RS: &str = "crates/kome/src/conform.rs";
 const CONFORM_MD: &str = "docs/tla-conformance.md";
 const TLA_SH: &str = "scripts/ci/tla.sh";
 const CAPACITY: &str = "docs/capacity.tsv";
-const CONTRACTS_PENDING: &str = "docs/contracts-pending.txt";
 const STORE_RS: &str = "crates/kome/src/store.rs";
 const WORDS: &str = "crates/kome-lint/src/escape-words.txt";
 
@@ -223,6 +223,21 @@ pub const RULES: &[Rule] = &[
         check: no_open_range,
         keeps: &[],
         breaks: &[|repo| repo.append(KERNEL_RS, "fn numbered(items: &[u8]) -> usize { (0u32..).zip(items).count() }")],
+    },
+    Rule {
+        id: "mask-before-narrow",
+        about: "kome は狭い整数 (`usize` など) へ移してからマスク・剰余をかけない。広い型のままマスクして、収まる値を移す (Wasm32 の `usize` は 32 ビット)",
+        check: mask_before_narrow,
+        keeps: &[
+            Keep { path: CI, needle: "        run: scripts/ci/wasm32.sh\n", why: "CI が kome の試験を Wasm32 の上で動かしていない (64 ビットの機械では usize へ移しても桁を失わない)", broken: "        run: true\n" },
+            Keep { path: WASM32_SH, needle: "fast::tests::the_slot_is_the_published_formula_even_above_four_gigabytes", why: "Wasm32 の実行で、ソフト TLB の項目の位置が公開した式と一致する試験が走ったことを確かめていない", broken: "fast::tests::the_slot" },
+            Keep { path: WASM32_SH, needle: "cargo test -p kome --lib --locked --target wasm32-wasip1", why: "kome の試験を wasm32-wasip1 で動かしていない", broken: "cargo test -p kome --lib --locked" },
+        ],
+        breaks: &[
+            |repo| repo.edit(FAST_RS, |text| text.replace("        usize::try_from(number & mask).ok()", "        Some(usize::try_from(number).unwrap_or(usize::MAX) & usize::try_from(mask).ok()?)")),
+            |repo| repo.append(KERNEL_RS, "fn bucket(hash: u64) -> usize { usize::try_from(hash).unwrap_or(0) % 16 }"),
+            |repo| repo.append(KERNEL_RS, "fn low(hash: u64) -> Option<u32> { Some(u32::try_from(hash).ok()? & 0xFF) }"),
+        ],
     },
     Rule {
         id: "escape-comments",
@@ -387,6 +402,8 @@ pub const RULES: &[Rule] = &[
             Keep { path: SCHED_RS, needle: "        match after_stop(stop, kill) {", why: "実行権を返したスレッドの行き先を、理由と終了要求から決めていない (after_stop)", broken: "        match after_stop(stop, None) {" },
             Keep { path: SIM_RS, needle: "Err(kome::NotStarted::Rejected { permit, error: Error::Foreign }) => permit,", why: "決定的シミュレーションが、別の実行インスタンスの実行権で実行を始めないことを確かめていない", broken: "Err(kome::NotStarted::Rejected { permit, .. }) => permit," },
             Keep { path: TESTS_RS, needle: "fn a_permit_of_another_kernel_never_runs_and_comes_back_whole()", why: "別の Kernel の実行権が実行器を動かさずに返る試験が無い", broken: "fn a_permit_of_another_kernel()" },
+            Keep { path: EXEC_RS, needle: "        Ok(ThreadFate::Exited(_)) => match contexts.remove(thread) {\n            Ok(_) | Err(Error::Refused(Refusal::NoContext)) => why,", why: "合わない理由で返した実行権で保留の終了が効いたとき、終えたスレッドの文脈を取り除いていない (レビュー 21f94c7 §5)", broken: "        Ok(ThreadFate::Exited(_)) => match Ok::<(), Error>(()) {\n            Ok(_) | Err(Error::Refused(Refusal::NoContext)) => why," },
+            Keep { path: TESTS_RS, needle: "fn after_any_finished_or_refused_run_a_context_remains_exactly_while_its_thread_lives()", why: "止まった理由と終了の要求の全ての組で、文脈が生きているスレッドにだけ残ることを数え上げる試験が無い", broken: "fn after_any_finished_run()" },
             Keep { path: EXEC_RS, needle: "        Err(NotRelinquished::Rejected(..)) => Error::Broken(Invariant::RunOnePermit),", why: "hand_back が、lent を通った実行権の拒否を内部の障害として報告していない", broken: "        Err(NotRelinquished::Rejected(_, error)) => error," },
             Keep { path: EXEC_RS, needle: "#[must_use = \"拒否された実行権は into_permit で取り戻す\"]\n#[derive(Debug, PartialEq, Eq)]\npub enum NotStarted {", why: "始める前の拒否の値 (NotStarted) を捨てても警告が出ない", broken: "#[derive(Debug, PartialEq, Eq)]\npub enum NotStarted {" },
             Keep { path: EXEC_RS, needle: "#[must_use = \"拒否された実行は into_run で取り戻し、始めた Kernel の finish_run へ渡す\"]\n#[derive(Debug)]\npub enum NotFinished<C> {", why: "終える前の拒否の値 (NotFinished) を捨てても警告が出ない、または複製できる", broken: "#[derive(Debug, Clone)]\npub enum NotFinished<C> {" },
@@ -404,7 +421,7 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(ARCHITECTURE_MD, |text| text.replace("| `Stop::Fault` |", "| `Stop::Trap` |")),
             |repo| repo.edit(SCHED_RS, |text| text.replace("        self.lend(worker, at).map(Some)", "        self.ready.remove(at);\n        Ok(None)")),
             |repo| repo.edit("crates/kome/src/exec.rs", |text| text.replace("#[must_use = \"取り出した文脈は Contexts::save で戻さなければならない\"]\n#[derive(Debug)]", "#[derive(Debug, Clone)]")),
-            |repo| repo.edit(EXEC_RS, |text| text.replace("            return Err(NotFinished::Failed(hand_back(kernel, permit, stopped.consumed, error)));\n        }", "            return Err(NotFinished::Failed(error));\n        }")),
+            |repo| repo.edit(EXEC_RS, |text| text.replace("            return Err(NotFinished::Failed(hand_back(kernel, contexts, permit, stopped.consumed, error)));\n        }", "            return Err(NotFinished::Failed(error));\n        }")),
             |repo| repo.edit(EXEC_RS, |text| text.replacen("    if let Err(error) = kernel.lent(&permit) {\n", "    if let Err(error) = Ok::<(), Error>(()) {\n", 1)),
             |repo| repo.edit(EXEC_RS, |text| text.replace("        return Err(NotFinished::Rejected { run, error });", "        return Err(NotFinished::Failed(error));")),
             |repo| repo.edit(EXEC_RS, |text| text.replace("    /// 受け取らなかった実行を、実行権と文脈の組のまま取り戻す。", "    /// 実行権だけを取り戻す。\n    #[must_use]\n    pub fn into_permit(self) -> Option<RunPermit> {\n        self.into_run().map(|run| run.permit)\n    }\n\n    /// 受け取らなかった実行を、実行権と文脈の組のまま取り戻す。")),
@@ -459,6 +476,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: SCHED_RS, needle: "        let run_gen = self.seq;\n", why: "実行の番号を、Kernel の通し番号から取る (スレッドごとに数えない)", broken: "        let run_gen = entry.run_gen.saturating_add(1);\n" },
             Keep { path: SCHED_RS, needle: "        self.unqueue(at)?;\n        self.seq = seq;\n", why: "貸すたびに、通し番号を進める", broken: "        self.unqueue(at)?;\n" },
             Keep { path: HOST_RS, needle: "            if guard.closed {\n                self.wake(&guard, before);\n                return Ok(());\n            }\n", why: "worker は、頼まれた仕事を処理した後、眠る前に閉じたかを確かめ直す", broken: "" },
+            Keep { path: HOST_RS, needle: "        if settled.is_err() {\n            // 閉じたので、眠っている worker と待っている者は wake が起こす。\n            guard.closed = true;\n        }\n", why: "外からの操作 (with) の中で Personality が失敗したら、worker の経路と同じくホストを閉じる (レビュー 21f94c7 §5)", broken: "" },
             Keep { path: HOST_RS, needle: "self.wanted.load(Ordering::SeqCst) == permit.run().get()", why: "中断の求めは、実行の番号が一致するときだけ見える", broken: "self.wanted.load(Ordering::SeqCst) != NO_INTERRUPT" },
             Keep { path: HOST_RS, needle: "wanted.ok_or(HostFault::NoWorker)?.ask(run);", why: "中断の求めは、Effect::Interrupt が名指しした実行の番号で立てる", broken: "wanted.ok_or(HostFault::NoWorker)?.ask(kome::RunGen::new(0));" },
             Keep { path: SIM_RS, needle: "        self.check_interrupts()?;\n", why: "決定的シミュレーション: 操作のたびに、参照ホストの表現で中断の求めを確かめる", broken: "" },
@@ -688,7 +706,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: FAST_RS, needle: "#[repr(C)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct TlbEntry<W> {\n    read: W,\n    write: W,\n    addend: W,\n}", why: "項目の並び (read、write、addend) は、変換したコードが直接読むので決まっている", broken: "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct TlbEntry<W> {\n    read: W,\n    write: W,\n    addend: W,\n}" },
             Keep { path: FAST_RS, needle: "const _: () = assert!(core::mem::offset_of!(TlbEntry<u32>, write) == 4 && core::mem::offset_of!(TlbEntry<u32>, addend) == 8);", why: "32 ビットの項目の並びを、コンパイル時に確かめる", broken: "" },
             Keep { path: FAST_RS, needle: "            MapChange::Unmapped { range } | MapChange::Protected { range, .. } => self.drop_range(range),", why: "外した範囲と権限を変えた範囲の項目を消す", broken: "            MapChange::Unmapped { range } | MapChange::Protected { range, .. } => drop(range)," },
-            Keep { path: FAST_RS, needle: "let entry = TlbEntry::filled(tag, position, origin.readable, origin.writable && !barred && written);", why: "書き込みの側を埋めるのは、書ける権限があり、コードの頁でなく、書かれた頁に入れた後だけ", broken: "let entry = TlbEntry::filled(tag, position, origin.readable, origin.writable && written);" },
+            Keep { path: FAST_RS, needle: "let entry = TlbEntry::filled(span, origin.readable, origin.writable && !barred && written);", why: "書き込みの側を埋めるのは、書ける権限があり、コードの頁でなく、書かれた頁に入れた後だけ", broken: "let entry = TlbEntry::filled(span, origin.readable, origin.writable && written);" },
             Keep { path: FAST_RS, needle: "        self.bar_writes(page);\n        Ok(page)", why: "コードを変換する頁は、その表の書き込みの側を空ける", broken: "        Ok(page)" },
             Keep { path: FAST_RS, needle: "            if barred {\n                return Err(NotFast::Slow);\n            }", why: "コードの頁への書き込みは、速い経路に載せない", broken: "" },
             Keep { path: FAST_MODEL_RS, needle: "        if found != Some((backing, offset)) {", why: "表に当たった位置を、モデルの実体と位置と比べる", broken: "        if false {" },
@@ -951,8 +969,11 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(KERNEL_RS, |text| text.replacen(" (復元した状態なら復元先) @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)", " (復元した状態なら復元先)", 1)),
             // 台帳に無い不変条件を指す。
             |repo| repo.edit(KERNEL_RS, |text| text.replacen("@inv(TIME-1)", "@inv(TIME-9)", 1)),
-            // 書き終えたファイルを、まだの一覧に残す。
-            |repo| repo.append(CONTRACTS_PENDING, "crates/kome/src/time.rs"),
+            // 契約を外したファイルを、書き終えていないファイルの一覧へ戻す (一覧は読まないので、契約の無い関数として咎める)。
+            |repo| {
+                repo.edit(TIMER_RS, |text| text.replacen("/// # 契約\n", "", 1));
+                repo.append("docs/contracts-pending.txt", TIMER_RS);
+            },
             // 知らない条項。
             |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 後: 要素の数\n", "    /// - 後: 要素の数\n    /// - 備考: 速い\n", 1)),
             // 貸す関数 (`&mut` を返す) が、それ自身でも書き込む。
@@ -989,6 +1010,14 @@ pub const RULES: &[Rule] = &[
             |repo| repo.append("crates/kome-host-std/src/lib.rs", "/// 残す。\n///\n/// # 契約\n/// - 前: なし\n/// - 後: 書いた\n/// - 変える: なし\nfn keep() { if let Ok(mut file) = std::fs::File::create(\"x\") { let _ = file.write_all(b\"x\"); } }"),
             // 必ず `return` で抜けるのではない枝の書き込みは、その後の失敗の経路へ続く。
             |repo| repo.append(STORE_RS, "struct Gate { open: bool }\nimpl Gate {\n    /// 通す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: 閉じていれば `None`\n    /// - 後: 通した\n    /// - 変える: self.open\n    /// - 失敗: 何も変えない\n    fn pass(&mut self, now: bool) -> Option<()> { if now { self.open = true; } if !self.open { return None; } Some(()) }\n}"),
+            // 錠の guard (`self.value.lock()`) を通して書くのに「変える: なし」(レビュー 21f94c7 §3)。
+            |repo| repo.append(HOST_RS, "struct Locked { value: Mutex<u32> }\nimpl Locked {\n    /// 断る。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: いつも `Err`\n    /// - 後: 断った\n    /// - 変える: なし\n    /// - 失敗: 何も変えない\n    fn reject(&self) -> Result<(), &'static str> {\n        let mut guard = self.value.lock().map_err(|_| \"poisoned\")?;\n        *guard = 2;\n        Err(\"rejected\")\n    }\n}"),
+            // guard を通して書いた後に失敗で抜けるのに「失敗: 何も変えない」。
+            |repo| repo.append(HOST_RS, "struct Locked { value: Mutex<u32> }\nimpl Locked {\n    /// 断る。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: いつも `Err`\n    /// - 後: 断った\n    /// - 変える: self.value\n    /// - 失敗: 何も変えない\n    fn reject(&self) -> Result<(), &'static str> {\n        let mut guard = self.value.lock().map_err(|_| \"poisoned\")?;\n        *guard = 2;\n        Err(\"rejected\")\n    }\n}"),
+            // ホストの錠の中身 (`self.lock()?.closed = true`) を変えるのに「変える」から落とす。
+            |repo| repo.edit(HOST_RS, |text| text.replacen("    /// - 変える: self.inner\n    /// - 失敗: 何も変えない @test(a_poisoned_host_refuses_every_entry)\n    pub fn close(", "    pub fn close(", 1)),
+            // `pop_if` の述語は要素を `&mut` で受け取り、取り出さずに (`None` で) 書き換えられる (レビュー 21f94c7 §3)。
+            |repo| repo.append(STORE_RS, "struct Stack { items: alloc::vec::Vec<u32> }\nimpl Stack {\n    /// 取り出す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: 取り出せなければ `None` で、何も変えない\n    /// - 後: 取り出した値\n    /// - 変える: self.items\n    fn take(&mut self) -> Option<u32> {\n        let value = self.items.pop_if(|value| {\n            *value = 2;\n            false\n        })?;\n        Some(value)\n    }\n}"),
             // `iter_mut()` から取り出した要素 (`find`) を通して、入れ物の欄を書く。
             |repo| repo.append(STORE_RS, "struct Marks { items: Vec<u32> }\nimpl Marks {\n    /// 消す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 最初の 1 を 0 にする\n    /// - 変える: なし\n    fn clear_one(&mut self) { if let Some(item) = self.items.iter_mut().find(|item| **item == 1) { *item = 0; } }\n}"),
         ],
@@ -1009,7 +1038,7 @@ pub(crate) fn contract_files(repo: &Repo) -> Vec<(&str, &str)> {
 fn contracts(repo: &Repo, report: &mut Report) {
     let demands = contract::Demands { invariant_owners: &["Kernel"], ordered_owners: &["Kernel"] };
     let frames = crate::frames::framed_ops(repo);
-    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, pending: CONTRACTS_PENDING, demands, frames: &frames };
+    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, demands, frames: &frames };
     contract::check_all(repo, &contract_files(repo), &setting, report);
 }
 
@@ -1312,6 +1341,15 @@ fn no_open_range(repo: &Repo, report: &mut Report) {
         let Some(found) = scanned(report, path, text, true) else { continue };
         for line in &found.open_ranges {
             report.add(path, *line, "`a..` は最後の値の次へ進むときに桁あふれする。`a..=最大値` と書く");
+        }
+    }
+}
+
+fn mask_before_narrow(repo: &Repo, report: &mut Report) {
+    for (path, text) in kernel_files(repo) {
+        let Some(found) = scanned(report, path, text, true) else { continue };
+        for line in &found.narrowed_masks {
+            report.add(path, *line, "狭い整数へ移してからマスクすると、32 ビットの対象で上位の桁と一緒に下位も失う。広い型のままマスクしてから移す");
         }
     }
 }
@@ -2669,7 +2707,7 @@ fn executor_contract(repo: &Repo, report: &mut Report) {
     if !exec.contains("#[must_use = \"取り出した文脈は Contexts::save で戻さなければならない\"]\n#[derive(Debug)]\npub struct Loaded<C> {") {
         report.add_at(repo, "crates/kome/src/exec.rs", "pub struct Loaded", "取り出した文脈 (Loaded) が複製できる、または捨てても警告が出ない");
     }
-    if exec.matches("(hand_back(kernel, permit, ").count() != 3 {
+    if exec.matches("(hand_back(kernel, contexts, permit, ").count() != 3 {
         report.add_at(repo, EXEC_RS, "pub fn run_permit", "run_permit が、失敗を返す前に実行権を返していない経路がある");
     }
     // 実行を始める前と終える前に、実行権がこの Kernel の貸しているものかを確かめる。拒否した実行権と

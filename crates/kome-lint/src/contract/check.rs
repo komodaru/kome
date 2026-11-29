@@ -160,7 +160,7 @@ pub(super) fn check_func(funcs: &Funcs, func: &Func, evidence: &Evidence, settin
         let _ = flow.block(body, false, true);
     }
     let writes = flow.writes.clone();
-    if func.lends && flow.plain {
+    if func.lends && flow.plain && !func.takes_guard {
         report.add(&func.path, func.line, format!("{}: 書き換えられる参照を返す関数が、それ自身でも書き込む。貸すだけの関数と、書き込む関数に分ける", func.shown()));
     }
     let has_unique = func.receiver == Receiver::Unique || func.params.iter().any(|(_, _, unique)| *unique);
@@ -299,28 +299,13 @@ pub(super) fn check_places(func: &Func, funcs: &Funcs, places: &[Place], line: u
     }
 }
 
-/// 範囲の全ての関数の契約を確かめる。
-///
-/// `pending` は、まだ契約を書き終えていないファイルの一覧 (一行に一つ、`#` で始まる行は説明)。
-/// そこに載ったファイルでは契約が無い関数を咎めないが、書いた契約は確かめる。載っているのに
-/// 全ての関数が契約を持つファイルは、一覧から外すよう求める (一覧は減るだけ)。
+/// 範囲の全ての関数の契約を確かめる。契約の無い関数を咎めない例外 (書き終えていないファイルの一覧) は
+/// 無い: 契約を書き終えたファイルを、契約を外して例外へ戻すことはできない。
 pub fn check_all(repo: &Repo, files: &[(&str, &str)], setting: &Setting<'_>, report: &mut Report) {
-    let pending = setting.pending;
     let funcs = Funcs::read(files.iter().copied(), report);
     let evidence = Evidence::gather(repo, setting.ledger, setting.verus);
     let unique = funcs.unique_methods();
-    let waiting: BTreeSet<&str> = repo.text(pending).lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect();
-    for path in &waiting {
-        if !files.iter().any(|(file, _)| file == path) {
-            report.add(pending, 1, format!("{path} は契約を求める範囲に無い"));
-        } else if funcs.funcs.iter().filter(|func| func.path == *path).all(|func| func.contract.is_some() || matches!(func.owner, Owner::TraitImpl(..))) {
-            report.add(pending, 1, format!("{path} の関数は全て契約を持つ。一覧から外す"));
-        }
-    }
     for func in &funcs.funcs {
-        if func.contract.is_none() && waiting.contains(func.path.as_str()) {
-            continue;
-        }
         check_func(&funcs, func, &evidence, setting, &unique, report);
     }
 }

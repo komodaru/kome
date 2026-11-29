@@ -129,7 +129,10 @@ kome は、複数の OS Personality に共通する状態管理だけを持つ�
 
 状況と合わない理由は、状態を変えずに拒否し、実行権を返す (`NotRelinquished::Rejected`)。実行中に
 受けた終了要求は、どの理由よりも先に効く。受理するかどうかと行き先は、理由・要求の有無・実行量の
-全ての値について Kani が示す (`a_stop_reason_is_accepted_only_when_it_fits`)。
+全ての値について Kani が示す (`a_stop_reason_is_accepted_only_when_it_fits`)。`finish_run` は拒否された
+実行権を `Stop::Trap` で返し直し、元の失敗を返す。スレッドは普通サービス中になるが、終了要求が保留されて
+いれば終了し、そのときは正しく終えた実行と同じくスレッドの文脈を取り除く (`hand_back`。全ての理由と要求の
+組を `after_any_finished_or_refused_run_a_context_remains_exactly_while_its_thread_lives` が数え上げる)。
 
 **文脈の保存と復元**: 止まったとき、続きの実行に要るものは全て文脈 (`Executor::Context`) にあり、
 実行器の中にも worker の中にも残らない。文脈は `Contexts` が持ち、実行の間だけ取り出す。取り出した

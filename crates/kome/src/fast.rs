@@ -24,7 +24,7 @@
 //! /// 項目は (read, write, addend) の三語。当たれば線形領域の中の位置、外れれば `None` (遅い経路)。
 //! fn read_position(entries: &[[u32; 3]; 1024], a: u32) -> Option<u32> {
 //!     const P: u32 = 4096;
-//!     let [read, _write, addend] = entries[usize::try_from(a / P).unwrap() & 1023];
+//!     let [read, _write, addend] = entries[usize::try_from((a / P) & 1023).unwrap()];
 //!     if a & !(P - 1) == read { Some(a.wrapping_add(addend)) } else { None }
 //! }
 //!
@@ -396,15 +396,17 @@ impl<W: TlbWord> TlbEntry<W> {
     /// どのアドレスにも当たらない項目。
     pub const EMPTY: TlbEntry<W> = TlbEntry { read: W::NEVER, write: W::NEVER, addend: W::ZERO };
 
-    /// 頁の先頭の番地 `tag` を、線形領域の中の位置 `position` へ写す項目。許さない側は当たらない値にする。
+    /// 頁 `page` (先頭の番地と線形領域の中の位置) を写す項目。許さない側は当たらない値にする。
+    /// 頁の先頭が頁の大きさに揃っていることと、頁の全体の位置が語に収まることは、[`TlbPage::new`] が
+    /// 確かめてある (型が前提を持つ)。
     ///
     /// # 契約
-    /// - 前: なし
-    /// - 後: 許した側は `tag` の頁の全てのアドレスで当たり、位置は `position` に頁の中の位置を足したもの。許さない側はどのアドレスでも当たらない @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
-    pub(crate) fn filled(tag: W, position: W, readable: bool, writable: bool) -> TlbEntry<W> {
-        let read = if readable { tag } else { W::NEVER };
-        let write = if writable { tag } else { W::NEVER };
-        TlbEntry { read, write, addend: position.wrapping_sub(tag) }
+    /// - 前: なし (前提は `TlbPage` が持つ) @type
+    /// - 後: 許した側は `page` の頁の全てのアドレスで当たり、位置は頁の位置に頁の中の位置を足したもの。許さない側はどのアドレスでも当たらない @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
+    pub(crate) fn filled(page: TlbPage<W>, readable: bool, writable: bool) -> TlbEntry<W> {
+        let read = if readable { page.tag } else { W::NEVER };
+        let write = if writable { page.tag } else { W::NEVER };
+        TlbEntry { read, write, addend: page.position.wrapping_sub(page.tag) }
     }
 
     /// 読める頁の先頭の番地。読めなければ [`TlbWord::NEVER`]。
@@ -445,6 +447,31 @@ impl<W: TlbWord> TlbEntry<W> {
 /// - 後: `addr` を含む `page` の区切りの先頭 @kani(a_code_page_is_the_one_granule_that_holds_the_byte)
 pub(crate) const fn page_base(page: PageSize, addr: u64) -> u64 {
     addr & !page.bytes().wrapping_sub(1)
+}
+
+/// 表に載せられる頁: 頁の先頭の番地 `tag` は頁の大きさに揃い、線形領域の中の位置 `position` から
+/// 頁の終わりまでが語 `W` に収まる。[`TlbEntry::filled`] の前提を、作る時に確かめて持つ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TlbPage<W> {
+    tag: W,
+    position: W,
+}
+
+impl<W: TlbWord> TlbPage<W> {
+    /// 大きさ `page` の頁で、先頭の番地 `guest` が線形領域の位置 `position` にあるもの。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `guest` が `page` に揃っていないか、`guest` か頁の全体の位置 (`position` から `position + page - 1`) が語に収まらなければ `None` @test(a_table_page_is_made_only_from_an_aligned_page_that_fits_the_word) @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
+    /// - 後: 先頭の番地と位置を語にしたもの @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
+    pub(crate) fn new(page: PageSize, guest: u64, position: u64) -> Option<TlbPage<W>> {
+        if page_base(page, guest) != guest {
+            return None;
+        }
+        let last = position.checked_add(page.bytes().wrapping_sub(1))?;
+        W::narrow(last)?;
+        Some(TlbPage { tag: W::narrow(guest)?, position: W::narrow(position)? })
+    }
 }
 
 /// 変換したコードが行うのと同じ照合。`tag` は項目の、アクセスの種類に合う側の値。`addr` の頁の先頭が
@@ -715,14 +742,18 @@ impl<W: TlbWord> SoftTlb<W> {
         page_base(self.page, addr)
     }
 
-    /// `addr` の項目の位置: 頁の番号の下位。
+    /// `addr` の項目の位置: 頁の番号の下位。公開した式 `(addr / P) & (N - 1)` を、64 ビットのまま
+    /// 計算してから `usize` へ移す。マスクした値は項目の数より小さいので、32 ビットの `usize`
+    /// (Wasm32) にも必ず収まる。先に `usize` へ移すと、32 ビットを超える頁の番号の下位が失われる。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 項目の数より小さい、`addr` の頁の番号の下位 @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
-    fn slot(&self, addr: u64) -> usize {
+    /// - 拒む: 項目の数から 1 を引いた値が `u64` に収まらなければ `None` (`usize` が 64 ビットを超える対象だけ)
+    /// - 後: 項目の数より小さい、`addr` の頁の番号の下位。変換したコードが使う公開した式と同じ値 @test(the_slot_is_the_published_formula_even_above_four_gigabytes) @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
+    fn slot(&self, addr: u64) -> Option<usize> {
         let number = addr.wrapping_shr(self.page.bytes().trailing_zeros());
-        usize::try_from(number).unwrap_or(usize::MAX) & self.entries.len().wrapping_sub(1)
+        let mask = u64::try_from(self.entries.len().wrapping_sub(1)).ok()?;
+        usize::try_from(number & mask).ok()
     }
 
     /// 変換したコードが行うのと同じ照合。当たれば、`addr` のバイトの線形領域の中の位置を返す。
@@ -734,7 +765,7 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 後: 基準の経路が `addr` に届ける実体の位置の、線形領域の中の位置 @inv(MEM-4) @test(every_property_holds_for_any_operation_sequence)
     #[must_use]
     pub fn probe(&self, addr: GuestAddr, access: Access) -> Option<LinearOffset> {
-        let entry = self.entries.get(self.slot(addr.get()))?;
+        let entry = self.entries.get(self.slot(addr.get())?)?;
         let tag = match access {
             Access::Read => entry.read,
             Access::Write => entry.write,
@@ -761,12 +792,11 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 失敗: 何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does)
     pub fn fill(&mut self, kernel: &Kernel, layout: &LinearLayout, code: &CodePages, addr: GuestAddr, access: Access) -> Result<TlbEntry<W>, NotFast> {
         let (origin, position) = self.resolve(kernel, layout, addr, access)?;
+        let slot = self.slot(addr.get()).ok_or(BROKEN)?;
         if self.page != code.granule || page_base(code.granule, origin.page.at) != origin.page.at {
             return Err(NotFast::Slow);
         }
-        let tag = W::narrow(origin.guest).ok_or(NotFast::Slow)?;
-        let last = position.checked_add(self.page.bytes().wrapping_sub(1)).ok_or(NotFast::Slow)?;
-        let (Some(position), Some(_)) = (W::narrow(position), W::narrow(last)) else { return Err(NotFast::Slow) };
+        let span = TlbPage::<W>::new(self.page, origin.guest, position).ok_or(NotFast::Slow)?;
         let barred = code.holds(origin.page);
         if access == Access::Write {
             if barred {
@@ -775,8 +805,7 @@ impl<W: TlbWord> SoftTlb<W> {
             insert_sorted(&mut self.dirty, origin.page).map_err(|_| NotFast::Slow)?;
         }
         let written = self.dirty.as_slice().binary_search(&origin.page).is_ok();
-        let entry = TlbEntry::filled(tag, position, origin.readable, origin.writable && !barred && written);
-        let slot = self.slot(addr.get());
+        let entry = TlbEntry::filled(span, origin.readable, origin.writable && !barred && written);
         // 項目の位置は、項目の数より小さい (`slot`)。
         *self.entries.get_mut(slot).ok_or(BROKEN)? = entry;
         *self.origins.get_mut(slot).ok_or(BROKEN)? = Some(origin);
@@ -1036,6 +1065,53 @@ mod tests {
         assert_eq!(seen, vec![(backing, BackingOffset::new(2 * PAGE))]);
         assert_eq!((tlb.probe(addr, Access::Read), tlb.probe(addr, Access::Write)), (Some(position), None));
         tlb.take_dirty(|_| panic!("取り出した後に、書かれた頁が残っている"));
+    }
+
+    #[test]
+    fn a_table_page_is_made_only_from_an_aligned_page_that_fits_the_word() {
+        let page = page();
+        assert_eq!(TlbPage::<u32>::new(page, 0x5000, 0x9000), Some(TlbPage { tag: 0x5000, position: 0x9000 }));
+        // 揃っていない先頭、語に収まらない先頭、頁の終わりが語に収まらない位置からは作れない。
+        assert_eq!(TlbPage::<u32>::new(page, 0x5001, 0x9000), None);
+        assert_eq!(TlbPage::<u32>::new(page, 1 << 32, 0x9000), None);
+        assert_eq!(TlbPage::<u32>::new(page, 0x5000, u64::from(u32::MAX) - PAGE + 2), None);
+        assert_eq!(TlbPage::<u64>::new(page, 0x5000, u64::MAX - PAGE + 2), None);
+        assert_eq!(TlbPage::<u64>::new(page, 1 << 44, u64::MAX - PAGE + 1), Some(TlbPage { tag: 1 << 44, position: u64::MAX - PAGE + 1 }));
+    }
+
+    /// 変換したコードが使う公開した式 (docs/memory.md「変換したコードが行う照合」)。`usize` を通さない。
+    #[test]
+    fn the_slot_is_the_published_formula_even_above_four_gigabytes() {
+        fn published(addr: u64, page: u64, entries: u64) -> u64 {
+            (addr / page) & (entries - 1)
+        }
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let (process, _) = kernel.create_process(AddrWidth::Bits64, page()).unwrap();
+        let backing = kernel.create_backing(process, 8 * PAGE).unwrap();
+        let mut layout = LinearLayout::new(16 * PAGE, page());
+        assert_eq!(layout.place(backing, 8 * PAGE), Ok(LinearOffset::new(0)));
+        let code = CodePages::new(page());
+        // 頁の番号が 32 ビットを超える番地。2^44 は、レビューで Wasm32 の上で項目 7 に入った番地。
+        for base in [1u64 << 44, (1u64 << 32) * PAGE + 3 * PAGE, (1u64 << 47) - 8 * PAGE, 0x7000] {
+            let mut tlb: SoftTlb<u64> = SoftTlb::new(process, page(), 8).unwrap();
+            map_observed(&mut kernel, &mut tlb, process, range(base, 8 * PAGE), backed(backing, 0), Prot::READ).unwrap();
+            for index in 0..8u64 {
+                let addr = base + index * PAGE + 0x123;
+                let entry = tlb.fill(&kernel, &layout, &code, GuestAddr::new(addr), Access::Read).unwrap();
+                let at = usize::try_from(published(addr, PAGE, 8)).unwrap();
+                // 埋めた項目は、公開した式が選ぶ位置にある。変換したコードの照合がそこで当たる。
+                assert_eq!(tlb.entries()[at], entry, "{addr:#x}");
+                assert_eq!(entry.read(), addr & !(PAGE - 1), "{addr:#x}");
+                assert_eq!(addr.wrapping_add(entry.addend()), index * PAGE + 0x123, "{addr:#x}");
+                assert_eq!(tlb.probe(GuestAddr::new(addr), Access::Read), Some(LinearOffset::new(index * PAGE + 0x123)));
+            }
+            // 8 頁で 8 項目の全てが、それぞれの頁で埋まっている (位置が一つに潰れていない)。
+            let tags: Vec<u64> = tlb.entries().iter().map(TlbEntry::read).collect();
+            let mut expected: Vec<u64> = (0..8u64).map(|index| base + index * PAGE).collect();
+            expected.sort_by_key(|tag| published(*tag, PAGE, 8));
+            assert_eq!(tags, expected, "{base:#x}");
+            kernel.unmap(process, range(base, 8 * PAGE)).unwrap();
+        }
     }
 
     #[test]

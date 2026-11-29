@@ -52,14 +52,48 @@ pub(super) fn returns(output: &syn::ReturnType, name: &str) -> bool {
     }
 }
 
-/// 戻り値の型が書き換えられる参照 (`&mut T`、`Option<&mut T>` など) を含むか。
-pub(super) fn lends(output: &syn::ReturnType) -> bool {
+/// 戻り値の型が書き換えられる参照 (`&mut T`、`Option<&mut T>`、錠の guard など) を含むか。
+/// `guards` は、そのファイルで guard の別名として定義した型の名前 (`type Guard<'a> = MutexGuard<'a, S>`)。
+pub(super) fn lends(output: &syn::ReturnType, guards: &BTreeSet<String>) -> bool {
     match output {
         syn::ReturnType::Default => false,
-        syn::ReturnType::Type(_, ty) => {
-            let mut found = Lends(false);
-            found.visit_type(ty);
-            found.0
+        syn::ReturnType::Type(_, ty) => lends_type(ty, guards),
+    }
+}
+
+/// 型が書き換えられる参照を中に持つか (`&mut T`、`IterMut`、`RefMut`、錠の guard と、その別名)。
+pub(super) fn lends_type(ty: &syn::Type, guards: &BTreeSet<String>) -> bool {
+    let mut found = Lends { found: false, guards };
+    found.visit_type(ty);
+    found.found
+}
+
+/// 値の型が錠の guard (かその別名) そのものか。`impl FnMut` などは値で受け取っても書き換えない。
+pub(super) fn guard_type(ty: &syn::Type, guards: &BTreeSet<String>) -> bool {
+    let syn::Type::Path(path) = ty else { return false };
+    path.path.segments.last().is_some_and(|segment| {
+        let name = segment.ident.to_string();
+        GUARD_TYPES.contains(&name.as_str()) || guards.contains(&name)
+    })
+}
+
+/// 書き込める guard を返す錠の型 (`lock()` などの戻り値)。中身を `*guard = ..` で書き換えられる。
+pub(super) const GUARD_TYPES: [&str; 4] = ["MutexGuard", "RwLockWriteGuard", "MappedMutexGuard", "MappedRwLockWriteGuard"];
+
+/// ファイルの中で、書き換えられる参照を中に持つ型の別名 (`type Guard<'a> = MutexGuard<'a, S>`)。
+pub(super) fn lending_aliases(file: &syn::File) -> BTreeSet<String> {
+    let mut aliases = BTreeSet::new();
+    // 別名の別名も見つかるまで繰り返す (別名の数より多くは回らない)。
+    loop {
+        let before = aliases.len();
+        for item in &file.items {
+            if let syn::Item::Type(alias) = item
+                && lends_type(&alias.ty, &aliases) {
+                    aliases.insert(alias.ident.to_string());
+                }
+        }
+        if aliases.len() == before {
+            return aliases;
         }
     }
 }
@@ -103,17 +137,21 @@ impl<'ast> Visit<'ast> for Names {
 }
 
 /// 型の中の `&mut` を探す。
-pub(super) struct Lends(pub(super) bool);
+pub(super) struct Lends<'g> {
+    found: bool,
+    guards: &'g BTreeSet<String>,
+}
 
-impl<'ast> Visit<'ast> for Lends {
+impl<'ast> Visit<'ast> for Lends<'_> {
     fn visit_type_reference(&mut self, reference: &'ast syn::TypeReference) {
-        self.0 |= reference.mutability.is_some();
+        self.found |= reference.mutability.is_some();
         syn::visit::visit_type_reference(self, reference);
     }
 
-    /// `IterMut`、`RefMut` など、書き換えられる参照を中に持つ型。
+    /// `IterMut`、`RefMut` など、書き換えられる参照を中に持つ型。錠の guard と、その別名。
     fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
-        self.0 |= segment.ident.to_string().ends_with("Mut");
+        let name = segment.ident.to_string();
+        self.found |= name.ends_with("Mut") || GUARD_TYPES.contains(&name.as_str()) || self.guards.contains(&name);
         syn::visit::visit_path_segment(self, segment);
     }
 }
@@ -174,6 +212,8 @@ pub(super) struct Collect<'a> {
     fields: Fields,
     traits: BTreeSet<String>,
     full_fields: BTreeMap<(String, String), String>,
+    /// このファイルの、書き換えられる参照を中に持つ型の別名。
+    guards: BTreeSet<String>,
 }
 
 impl Collect<'_> {
@@ -205,7 +245,9 @@ impl Collect<'_> {
                             | syn::Pat::Slice(_) | syn::Pat::Struct(_) | syn::Pat::Tuple(_) | syn::Pat::TupleStruct(_)
                             | syn::Pat::Type(_) | syn::Pat::Verbatim(_) | syn::Pat::Wild(_) | _ => String::new(),
                     };
-                    let unique = matches!(&*typed.ty, syn::Type::Reference(reference) if reference.mutability.is_some());
+                    // 値で受け取った guard (`mut guard: Guard<'_>`) も、錠の中身を書き換えられる。
+                    let unique = matches!(&*typed.ty, syn::Type::Reference(reference) if reference.mutability.is_some())
+                        || guard_type(&typed.ty, &self.guards);
                     if matches!(&*typed.ty, syn::Type::Reference(reference) if reference.mutability.is_none()) {
                         shared_params.insert(name.clone());
                     }
@@ -229,7 +271,8 @@ impl Collect<'_> {
             shared_params,
             result: returns(&sig.output, "Result"),
             option: returns(&sig.output, "Option"),
-            lends: lends(&sig.output),
+            lends: lends(&sig.output, &self.guards),
+            takes_guard: sig.inputs.iter().any(|input| matches!(input, syn::FnArg::Typed(typed) if guard_type(&typed.ty, &self.guards))),
             lent_ty: lent_ty(&sig.output),
             flux: flux_of(attrs),
             contract: contract_of(attrs),
@@ -364,7 +407,7 @@ impl Funcs {
             if file.attrs.iter().any(|attr| excluded(std::slice::from_ref(attr))) {
                 continue;
             }
-            let mut collect = Collect { path, owner: Vec::new(), funcs: Vec::new(), fields: Fields::new(), traits: BTreeSet::new(), full_fields: BTreeMap::new() };
+            let mut collect = Collect { path, owner: Vec::new(), funcs: Vec::new(), fields: Fields::new(), traits: BTreeSet::new(), full_fields: BTreeMap::new(), guards: lending_aliases(&file) };
             collect.visit_file(&file);
             all.funcs.extend(collect.funcs);
             all.fields.extend(collect.fields);
