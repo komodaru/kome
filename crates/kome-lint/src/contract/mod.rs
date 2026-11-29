@@ -46,6 +46,7 @@ mod walk;
 
 pub use check::{check_all, facts};
 use expr::*;
+use flow::call_path;
 use read::*;
 
 /// 条項の種類。
@@ -282,6 +283,24 @@ impl Place {
     }
 }
 
+/// 「変える」に書く、プログラムの外の場所 (ホストのファイル)。引数でも `self` でもない。
+pub(super) const OUTSIDE_FILES: &str = "外のファイル";
+
+/// ホストのファイルに触れる局所変数の種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileLocal {
+    /// 開いたファイル (`File`): [`FILE_WRITES`] のメソッドが中身を変える。
+    Handle,
+    /// 開き方 (`OpenOptions`): `open` が作る・切り詰める。
+    Opener,
+}
+
+/// 外のファイルを書き換える `std::fs` の関数。
+/// 開いたファイル (`File`) のメソッドのうち、ホストのファイルの中身や長さを変えるもの。
+const FILE_WRITES: [&str; 8] = ["write", "write_all", "write_vectored", "write_fmt", "flush", "set_len", "sync_all", "sync_data"];
+
+const FS_WRITES: [&str; 10] = ["write", "create_dir", "create_dir_all", "remove_file", "remove_dir", "remove_dir_all", "rename", "copy", "hard_link", "set_permissions"];
+
 /// 「変える」の本文を場所の並びとして読む。
 fn frame_places(clause: &Clause) -> Result<Vec<Place>, String> {
     if clause.is_none() {
@@ -335,6 +354,8 @@ pub struct Func {
     pub receiver: Receiver,
     /// 引数 (名前と、型の最後の名前と、`&mut` か)。
     pub params: Vec<(String, String, bool)>,
+    /// 共有の参照 (`&T`) で受け取る引数の名前。そこへ渡したものは、呼んだ関数の中で変わらない。
+    pub shared_params: BTreeSet<String>,
     /// `Result` を返すか。
     pub result: bool,
     /// `Option` を返すか。
@@ -368,6 +389,9 @@ impl Func {
 }
 
 /// 受け手の要素をそのまま渡す、繰り返しの組み替え。`a.iter_mut().zip(b)` の要素は `a` の中を指す。
+/// 貸す繰り返し (`iter_mut()` など) から要素を一つ取り出すメソッド。取り出した要素は受け手の中を指す。
+pub(super) const ELEMENT_TAKERS: [&str; 9] = ["next", "next_back", "last", "nth", "find", "min_by_key", "max_by_key", "min_by", "max_by"];
+
 pub(super) const ADAPTERS: [&str; 16] = [
     "zip", "enumerate", "rev", "skip", "step_by", "chain", "filter", "filter_map", "map", "take_while", "skip_while", "peekable",
     "flat_map", "flatten", "into_iter", "by_ref",
@@ -395,24 +419,45 @@ pub struct Funcs {
     pub fields: Fields,
     /// 範囲の中で宣言した trait。
     pub traits: BTreeSet<String>,
+    /// ファイルごとの、範囲の外の crate から `use` した名前 (`wasmi::Memory` の `Memory` など)。同じ名前の
+    /// 範囲の中の型と取り違えないために使う。
+    pub imported: BTreeMap<String, BTreeSet<String>>,
+    /// 欄の型の全体の書き方 (型の位置付きの名前と欄の名前から)。入れ物の要素の型 (`BTreeMap<K, V>` の `V`) と、
+    /// 開いたファイル (`File`) を持つか (その中身への書き込みはホストのファイルを変える) を読むのに使う。
+    pub full_fields: BTreeMap<(String, String), String>,
 }
 
 /// 標準ライブラリの、受け手を変えるメソッド。
-const STD_UNIQUE: [&str; 52] = [
+const STD_UNIQUE: [&str; 59] = [
     "push", "push_back", "push_front", "pop", "pop_back", "pop_front", "insert", "remove", "clear", "extend", "extend_from_slice",
     "truncate", "retain", "retain_mut", "sort", "sort_by", "sort_by_key", "sort_unstable", "sort_unstable_by", "sort_unstable_by_key",
     "dedup", "drain", "append", "split_off", "swap", "swap_remove", "get_mut", "iter_mut", "values_mut", "last_mut", "first_mut",
     "entry", "take", "replace", "copy_from_slice", "clone_from_slice", "fill", "reverse", "rotate_left", "rotate_right", "resize",
     "reserve", "try_reserve", "try_reserve_exact", "reserve_exact", "shrink_to_fit", "as_mut", "as_mut_slice", "chunks_mut",
-    "split_at_mut", "get_or_insert_with", "make_contiguous",
+    "split_at_mut", "as_mut_ptr", "get_or_insert", "get_or_insert_with", "make_contiguous", "pop_if", "pop_front_if", "pop_back_if",
+    "pop_first", "pop_last",
 ];
 
-/// 標準ライブラリの、書き換えられる参照を貸すだけで、それ自身は書き込まないメソッド。
-const STD_LENDS: [&str; 10] = ["get_mut", "iter_mut", "values_mut", "last_mut", "first_mut", "as_mut", "as_mut_slice", "chunks_mut", "split_at_mut", "borrow_mut"];
+/// 貸すメソッドのうち、空きなら初めの値を入れるもの (貸す関数の外では書き込みと数える)。
+pub(super) const STD_FILLS: [&str; 2] = ["get_or_insert", "get_or_insert_with"];
+
+/// 標準ライブラリの、書き換えられる参照を貸すだけのメソッド。`get_or_insert` は空きなら初めの値を
+/// 入れてから貸す (入れることは貸す先を用意することで、貸す関数の中の書き込みとは数えない)。
+pub(super) const STD_LENDS: [&str; 13] = [
+    "get_or_insert", "get_or_insert_with", "get_mut", "iter_mut", "values_mut", "last_mut", "first_mut", "as_mut", "as_mut_slice", "chunks_mut",
+    "split_at_mut", "borrow_mut", "try_borrow_mut",
+];
+
+/// 標準ライブラリと基本の型 (メソッドが受け手を変えるかは STD_UNIQUE で決める)。
+pub(super) const STD_TYPES: [&str; 41] = [
+    "Vec", "VecDeque", "String", "str", "BTreeMap", "BTreeSet", "HashMap", "HashSet", "BinaryHeap", "Option", "Result", "Box", "Rc",
+    "Arc", "Cell", "RefCell", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool", "char",
+    "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroUsize", "Duration", "Ordering", "Instant", "SystemTime", "PathBuf",
+];
 
 /// `&self` のままで中身を変えるメソッド (内側の可変性)。
-const INTERIOR: [&str; 13] = [
-    "set", "replace", "take", "borrow_mut", "swap", "fetch_add", "fetch_sub", "fetch_max", "fetch_min", "fetch_or", "fetch_and", "store", "compare_exchange",
+const INTERIOR: [&str; 14] = [
+    "set", "replace", "take", "borrow_mut", "try_borrow_mut", "swap", "fetch_add", "fetch_sub", "fetch_max", "fetch_min", "fetch_or", "fetch_and", "store", "compare_exchange",
 ];
 
 /// `Broken` の他の失敗を表す語 (`Lineage::missing` は `Stale` か `Foreign` を作る)。
@@ -422,7 +467,10 @@ const OTHER_FAILURES: [&str; 6] = ["Exhausted", "Refused", "Stale", "Foreign", "
 const PASS_THROUGH: [&str; 7] = ["map_err", "map", "ok_or", "ok_or_else", "inspect_err", "inspect", "or"];
 
 /// 標準ライブラリの、失敗したときは受け手を変えないと文書が約束するメソッド。
-const STD_STRONG: [&str; 3] = ["try_reserve", "try_reserve_exact", "try_insert"];
+/// 取り出すメソッド (`pop` など) は、`None` を返すとき何も取り出していない。
+const STD_STRONG: [&str; 11] = [
+    "try_reserve", "try_reserve_exact", "try_insert", "pop", "pop_front", "pop_back", "pop_if", "pop_front_if", "pop_back_if", "pop_first", "pop_last",
+];
 
 /// 本体の書き込みと、失敗の経路を調べる。
 struct Flow<'a> {
@@ -443,6 +491,8 @@ struct Flow<'a> {
     inferred: Option<&'a Inferred>,
     /// 別名の型の名前 (貸す関数の戻り値から分かったもの)。
     alias_types: BTreeMap<String, String>,
+    /// ホストのファイルに触れる局所変数: 開いたファイル (`File`) か、開き方 (`OpenOptions`)。
+    file_locals: BTreeMap<String, FileLocal>,
     /// いま数えている書き込みが、貸す呼び出しによるものか。
     lending_now: bool,
     /// 貸す呼び出しの他の書き込みがあったか (貸す関数は、それ自身では書き込まない)。

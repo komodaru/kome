@@ -90,6 +90,37 @@ pub(super) fn marked_fns(text: &str, mark: &str) -> Vec<String> {
     names
 }
 
+/// 範囲の中の trait の実装 `func` の本体が変えうる場所が、trait `name` の宣言の「変える」の中にあるか。
+fn check_impl_frame(funcs: &Funcs, func: &Func, name: &str, unique: &BTreeSet<String>, report: &mut Report) {
+    let declared = funcs.funcs.iter().find(|decl| matches!(&decl.owner, Owner::TraitDecl(owner) if owner == name) && decl.name == func.name);
+    // 宣言に契約がまだ無ければ、宣言の側で知らせる。
+    let Some(declared) = declared.filter(|declared| declared.contract.is_some()) else { return };
+    let places = match frame_of(declared).map(frame_places) {
+        Some(Ok(places)) => places,
+        // 宣言の書き方の誤りは宣言の側で知らせる。「変える」が無ければ、何も変えない約束。
+        Some(Err(_)) => return,
+        None => Vec::new(),
+    };
+    // 宣言の引数の名前を、実装の引数の名前に移す。
+    let renamed: Vec<Place> = places
+        .iter()
+        .map(|place| {
+            let at = declared.params.iter().position(|(param, _, _)| *param == place.base);
+            let base = at.and_then(|at| func.params.get(at)).map_or_else(|| place.base.clone(), |(param, _, _)| param.clone());
+            Place { base, field: place.field.clone() }
+        })
+        .collect();
+    let mut flow = Flow::new(funcs, func, unique);
+    if let Some(body) = &func.body {
+        let _ = flow.block(body, false, true);
+    }
+    for write in &flow.writes {
+        if !renamed.iter().any(|place| place.covers(write)) {
+            report.add(&func.path, func.line, format!("{}: 本体が {} を変えうるのに、trait の宣言 {name}::{} の「変える」に無い", func.shown(), write.shown(), func.name));
+        }
+    }
+}
+
 /// 関数の契約を一つ確かめる。
 pub(super) fn check_func(funcs: &Funcs, func: &Func, evidence: &Evidence, setting: &Setting<'_>, unique: &BTreeSet<String>, report: &mut Report) {
     let (demands, frames) = (setting.demands, setting.frames);
@@ -98,8 +129,13 @@ pub(super) fn check_func(funcs: &Funcs, func: &Func, evidence: &Evidence, settin
         if !funcs.traits.contains(name) {
             return;
         }
-        // 範囲の中の trait の実装は、宣言の契約に従う。
-        return;
+        // 範囲の中の trait の実装は、宣言の契約に従う。本体が変えうる場所は、宣言の「変える」の中に
+        // なければならない (引数は位置で対応させる)。
+        check_impl_frame(funcs, func, name, unique, report);
+        // 実装が自分の契約を書いたなら、それも本体と合わなければならない (宣言より細かい約束が古くならない)。
+        if func.contract.is_none() {
+            return;
+        }
     }
     let Some(contract) = &func.contract else {
         report.add(&func.path, func.line, format!("{} に契約 (`{HEADING}` の節) が無い", func.shown()));
@@ -247,13 +283,16 @@ pub(super) fn check_evidence(func: &Func, contract: &Contract, evidence: &Eviden
 
 pub(super) fn check_places(func: &Func, funcs: &Funcs, places: &[Place], line: usize, report: &mut Report) {
     for place in places {
+        if place.base == OUTSIDE_FILES && place.field.is_none() {
+            continue;
+        }
         let known_base = if place.base == "self" { func.receiver != Receiver::None && func.receiver != Receiver::Value } else { func.params.iter().any(|(name, _, _)| *name == place.base) };
         if !known_base {
             report.add(&func.path, line, format!("{}: 「変える」の {} は self でも引数でもない", func.shown(), place.shown()));
             continue;
         }
         let ty = if place.base == "self" { func.type_name().map(str::to_owned) } else { func.params.iter().find(|(name, _, _)| *name == place.base).map(|(_, ty, _)| ty.clone()) };
-        if let (Some(field), Some(fields)) = (&place.field, ty.as_ref().and_then(|ty| funcs.fields.get(ty)))
+        if let (Some(field), Some(fields)) = (&place.field, ty.as_ref().and_then(|ty| funcs.fields_of(&func.path, ty)))
             && !fields.iter().any(|(name, _)| name == field) {
                 report.add(&func.path, line, format!("{}: 「変える」の {} という欄は無い", func.shown(), place.shown()));
             }
@@ -322,12 +361,14 @@ pub fn facts(files: &[(&str, &str)], only: &str) -> Vec<String> {
         inferred = next;
     }
     let mut out = Vec::new();
-    for func in funcs.funcs.iter().filter(|func| func.path == only) {
+    // `only` が `/` で終われば、その下の全てのファイル。
+    for func in funcs.funcs.iter().filter(|func| func.path == only || (only.ends_with('/') && func.path.starts_with(only))) {
         let flow = traced(&funcs, func, &unique, &inferred);
         let writes: Vec<String> = minimal(flow.writes.clone()).iter().map(Place::shown).collect();
         let late: Vec<String> = flow.late_exits.iter().map(usize::to_string).collect();
         let kind = match (&func.owner, func.public) {
             (Owner::TraitImpl(name, _), _) if !funcs.traits.contains(name) => "外のtrait",
+            (Owner::TraitImpl(..), _) => "範囲のtrait",
             (_, true) => "公開",
             (_, false) => "非公開",
         };
@@ -346,3 +387,4 @@ pub fn facts(files: &[(&str, &str)], only: &str) -> Vec<String> {
     }
     out
 }
+

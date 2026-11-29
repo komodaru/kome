@@ -4,7 +4,7 @@ use super::*;
 
 impl<'a> Flow<'a> {
     pub(super) fn new(funcs: &'a Funcs, func: &'a Func, unique_methods: &'a BTreeSet<String>) -> Flow<'a> {
-        Flow { funcs, func, unique_methods, writes: BTreeSet::new(), late_exits: Vec::new(), exits: false, aliases: BTreeMap::new(), closure: 0, inferred: None, lending_now: false, plain: false, alias_types: BTreeMap::new() }
+        Flow { funcs, func, unique_methods, writes: BTreeSet::new(), late_exits: Vec::new(), exits: false, aliases: BTreeMap::new(), closure: 0, inferred: None, lending_now: false, plain: false, alias_types: BTreeMap::new(), file_locals: BTreeMap::new() }
     }
 
     /// 呼んだ関数の「変える」。契約が無ければ `None`。
@@ -52,9 +52,10 @@ impl<'a> Flow<'a> {
             // 貸すメソッド (`get_mut`、`borrow_mut` など) の結果だけが受け手の中を指す。`iter()` などは新しい値を返す。
             syn::Expr::MethodCall(call) if self.lends(&call.method.to_string()) || self.passes_through(call) => self.root(&call.receiver),
             syn::Expr::MethodCall(_) => None,
+            syn::Expr::Call(_) => self.lent_by_call(expr),
             syn::Expr::Reference(reference) => self.root(&reference.expr),
             syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
+                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
                 | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::ForLoop(_) | syn::Expr::If(_) | syn::Expr::Infer(_)
                 | syn::Expr::Let(_) | syn::Expr::Lit(_) | syn::Expr::Loop(_) | syn::Expr::Macro(_) | syn::Expr::Match(_)
                 | syn::Expr::Range(_) | syn::Expr::RawAddr(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_)
@@ -69,11 +70,15 @@ impl<'a> Flow<'a> {
     }
 
     /// 書き込みを記録する。値で受け取った引数 (`&mut` でない引数) への代入は局所の変更なので数えない。
-    pub(super) fn write(&mut self, place: Place) {
+    /// 書き込みを記録し、記録したか (関数の外から見える場所だったか) を返す。ローカル変数への書き込みは
+    /// 失敗の経路で何も残さないので数えない。
+    pub(super) fn write(&mut self, place: Place) -> bool {
         if place.base == "self" || self.unique_base(&place.base) {
             self.note_plain();
             self.writes.insert(place);
+            return true;
         }
+        false
     }
 
     /// 内側の可変性による書き込み (`&self` や値で受け取った共有の入れ物の中身) を記録する。
@@ -90,22 +95,76 @@ impl<'a> Flow<'a> {
 
     /// 呼び出しが書き換えられる参照を貸すだけか。貸した先への書き込みは、別名か場所の根として数える。
     pub(super) fn lending_call(&self, expr: &syn::Expr) -> bool {
-        let syn::Expr::MethodCall(call) = expr else { return false };
-        match self.callee_of(expr) {
-            Some(callee) => callee.lends,
-            None => STD_LENDS.contains(&call.method.to_string().as_str()),
+        match expr {
+            syn::Expr::MethodCall(call) => match self.callee_of(expr) {
+                Some(callee) => callee.lends,
+                None => STD_LENDS.contains(&call.method.to_string().as_str()),
+            },
+            syn::Expr::Call(_) => self.callee_of(expr).is_some_and(|callee| callee.lends),
+            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
+                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_) | syn::Expr::Const(_)
+                | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_) | syn::Expr::If(_)
+                | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_) | syn::Expr::Loop(_)
+                | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::Paren(_) | syn::Expr::Path(_) | syn::Expr::Range(_)
+                | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_)
+                | syn::Expr::Struct(_) | syn::Expr::Try(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_)
+                | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => false,
         }
+    }
+
+    /// 書き換えられる参照を返す関数の呼び出し (`surface_mut(win, ..)`) が貸す場所: `&mut` で受け取る
+    /// 最初の引数 (`&mut self` で受け取るなら受け手) に渡したものの根。
+    pub(super) fn lent_by_call(&self, expr: &syn::Expr) -> Option<Place> {
+        let syn::Expr::Call(call) = expr else { return None };
+        let callee = self.callee_of(expr).filter(|callee| callee.lends)?;
+        let at = match callee.receiver {
+            Receiver::Unique => 0,
+            Receiver::None => callee.params.iter().position(|(_, _, unique)| *unique)?,
+            Receiver::Shared | Receiver::Value => callee.params.iter().position(|(_, _, unique)| *unique)?.checked_add(1)?,
+        };
+        let mut place = self.root(call.args.iter().nth(at)?)?;
+        // 貸す関数の「変える」がその引数の一つの欄だけなら、貸すのはその欄 (`win.ddraw`)。
+        let name = match callee.receiver {
+            Receiver::Unique => "self",
+            Receiver::None | Receiver::Shared | Receiver::Value => callee.params.iter().find(|(_, _, unique)| *unique).map(|(name, _, _)| name.as_str())?,
+        };
+        let fields: Vec<Option<String>> = self.frame_places_of(callee).unwrap_or_default().into_iter().filter(|lent| lent.base == name).map(|lent| lent.field).collect();
+        if place.field.is_none() && let [Some(field)] = fields.as_slice() {
+            place.field = Some(field.clone());
+        }
+        Some(place)
     }
 
     /// 型 `ty` の値の上で `method` を呼ぶと、受け手を変えるか。分からなければ名前で決める。
     pub(super) fn changes_receiver(&self, ty: Option<&str>, method: &str, shared_base: bool) -> bool {
-        if shared_base {
+        if shared_base || ty.is_some_and(|ty| ty.starts_with('&')) {
             return INTERIOR.contains(&method);
         }
-        if let Some(found) = ty.and_then(|ty| self.funcs.method(ty, method)) {
+        if let Some(found) = ty.and_then(|ty| self.funcs.method(&self.func.path, ty, method)) {
             return found.receiver == Receiver::Unique;
         }
-        STD_UNIQUE.contains(&method) || self.unique_methods.contains(method)
+        // 標準ライブラリの型 (`Vec` など) のメソッドは、範囲の中に同じ名前の `&mut self` のメソッドがあっても
+        // それではない (範囲の中の trait をその型に実装していればそれを見る)。
+        let head = ty.map(|ty| ty.split(['<', ' ']).next().unwrap_or(ty));
+        if let Some(head) = head.filter(|head| STD_TYPES.contains(head) || head.starts_with('[')) {
+            let extended = self.funcs.funcs.iter().find(|func| func.type_name() == Some(head) && func.name == method);
+            return extended.map_or(STD_UNIQUE.contains(&method), |func| func.receiver == Receiver::Unique);
+        }
+        STD_UNIQUE.contains(&method) || self.unique_methods.contains(method) || ty.is_some_and(|ty| self.external(ty))
+    }
+
+    /// 範囲の外の crate の型か (標準ライブラリでも、範囲の中の型でも、型の引数でもない)。そのメソッドが
+    /// 受け手を変えるかは読めないので、書き換えられる場所の上で呼べば変えうると数える。
+    pub(super) fn external(&self, ty: &str) -> bool {
+        let head = ty.split(['<', ' ']).next().unwrap_or(ty);
+        let generic = head.len() <= 1 || ty.starts_with("impl ") || ty.starts_with("dyn ") || ty.starts_with('[') || ty.starts_with('(');
+        let imported = self.funcs.imported(&self.func.path, head);
+        imported || !generic && !STD_TYPES.contains(&head) && self.funcs.fields_of(&self.func.path, head).is_none() && !self.funcs.funcs.iter().any(|func| func.type_name() == Some(head))
+    }
+
+    /// 欄をたどる式 (`self.a.b`、`x.a`) の型の名前 (分かる範囲で)。場所の根より深い欄の型を知るのに使う。
+    pub(super) fn expr_type(&self, expr: &syn::Expr) -> Option<String> {
+        self.type_of_expr(expr).map(|ty| ty.trim_start_matches('&').trim_start_matches("mut ").to_owned())
     }
 
     /// 場所の型の名前 (分かる範囲で)。
@@ -117,7 +176,7 @@ impl<'a> Flow<'a> {
         }?;
         match &place.field {
             None => Some(base_ty),
-            Some(field) => self.funcs.fields.get(&base_ty)?.iter().find(|(name, _)| name == field).map(|(_, ty)| ty.clone()),
+            Some(field) => self.funcs.fields_of(&self.func.path, &base_ty)?.iter().find(|(name, _)| name == field).map(|(_, ty)| ty.clone()),
         }
     }
 
@@ -126,6 +185,10 @@ impl<'a> Flow<'a> {
     pub(super) fn callee_writes(&mut self, callee: &Func, receiver: Option<Place>, args: &[(String, Option<Place>)]) {
         let Some(places) = self.frame_places_of(callee) else { return };
         for place in places {
+            if place.base == OUTSIDE_FILES {
+                self.write_interior(place);
+                continue;
+            }
             let target = if place.base == "self" { receiver.clone() } else { args.iter().find(|(name, _)| *name == place.base).and_then(|(_, root)| root.clone()) };
             if let Some(mut target) = target {
                 if target.field.is_none() {
@@ -157,7 +220,7 @@ impl<'a> Flow<'a> {
                     self.type_of_expr(&call.receiver).or_else(|| self.place_type(&call.receiver))
                 }
         }?;
-        self.funcs.method(&ty, &call.method.to_string())
+        self.funcs.method(&self.func.path, &ty, &call.method.to_string())
     }
 
     /// 場所の式 (`a.b[i]`、`*a`) の型。呼び出しの結果は、貸す関数の貸す先の型だけが分かる。
@@ -178,7 +241,7 @@ impl<'a> Flow<'a> {
         }
     }
 
-    /// 失敗を変えずに渡すだけのメソッドか。同じ名前の kome のメソッド (`Kernel::map` など) は除く。
+    /// 失敗を変えずに渡すだけのメソッドか。同じ名前の範囲の中のメソッドは除く。
     pub(super) fn passes_through(&self, call: &syn::ExprMethodCall) -> bool {
         PASS_THROUGH.contains(&call.method.to_string().as_str()) && self.method_callee(call).is_none()
     }
@@ -189,12 +252,11 @@ impl<'a> Flow<'a> {
             syn::Expr::MethodCall(call) if self.passes_through(call) => self.callee_of(&call.receiver),
             syn::Expr::MethodCall(call) => self.method_callee(call),
             syn::Expr::Call(call) => {
-                let syn::Expr::Path(path) = &*call.func else { return None };
-                let segments: Vec<String> = path.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+                let segments = call_path(call)?;
                 match segments.as_slice() {
                     [name] => self.funcs.free(&self.func.path, name),
-                    [.., ty, name] if ty == "Self" => self.func.type_name().and_then(|owner| self.funcs.method(owner, name)),
-                    [.., ty, name] => self.funcs.method(ty, name).or_else(|| self.funcs.free(&self.func.path, name)),
+                    [.., ty, name] if ty == "Self" => self.func.type_name().and_then(|owner| self.funcs.method(&self.func.path, owner, name)),
+                    [.., ty, name] => self.funcs.method(&self.func.path, ty, name).or_else(|| self.funcs.free(&self.func.path, name)),
                     [] => None,
                 }
             }
@@ -214,7 +276,18 @@ impl<'a> Flow<'a> {
     pub(super) fn strong_call(&self, expr: &syn::Expr) -> bool {
         match expr {
             syn::Expr::MethodCall(call) if self.passes_through(call) => self.strong_call(&call.receiver),
-            syn::Expr::MethodCall(call) if STD_STRONG.contains(&call.method.to_string().as_str()) => true,
+            // `a.or_else(|| b)`: `a` が何も変えずに失敗したときだけ `b` を試すので、両方が何も変えずに失敗するなら同じ。
+            syn::Expr::MethodCall(call) if call.method == "or_else" && self.method_callee(call).is_none() => {
+                self.strong_call(&call.receiver) && call.args.first().is_some_and(|arg| matches!(arg, syn::Expr::Closure(closure) if self.strong_call(&closure.body)))
+            }
+            syn::Expr::MethodCall(call) if STD_STRONG.contains(&call.method.to_string().as_str()) && self.method_callee(call).is_none() => true,
+            // 標準の入れ物の `remove` と `take` は、無ければ何も変えずに `None` を返す (`VecDeque::remove` は範囲の外なら)。
+            syn::Expr::MethodCall(call) if ["remove", "take"].contains(&call.method.to_string().as_str()) => {
+                let ty = self.expr_type(&call.receiver);
+                // 範囲の中の型の `remove` は、その契約で決める。
+                ty.as_deref().is_some_and(|ty| ["BTreeMap", "BTreeSet", "HashMap", "HashSet", "Option", "VecDeque"].contains(&ty.split('<').next().unwrap_or(ty)))
+                    || self.callee_of(expr).is_some_and(Flow::strong)
+            }
             syn::Expr::Paren(inner) => self.strong_call(&inner.expr),
             syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
                 | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
@@ -272,4 +345,10 @@ impl<'a> Flow<'a> {
         }) && !others
     }
 
+}
+
+/// 呼ぶ関数が道筋 (`a::b::f`) なら、その名前の並び。
+pub(super) fn call_path(call: &syn::ExprCall) -> Option<Vec<String>> {
+    let syn::Expr::Path(path) = &*call.func else { return None };
+    Some(path.path.segments.iter().map(|segment| segment.ident.to_string()).collect())
 }

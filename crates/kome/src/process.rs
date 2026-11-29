@@ -76,6 +76,7 @@ struct Held<K: Kind> {
 impl<K: Kind> TryClone for Held<K> {
     /// # 契約
     /// - 前: なし
+    /// - 拒む: なし
     /// - 後: 等しい写し
     fn try_clone(&self) -> Result<Held<K>, Error> {
         Ok(Held { id: self.id, count: self.count })

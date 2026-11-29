@@ -253,8 +253,8 @@ impl<'a> LinearContents<'a> {
     ///
     /// # 契約
     /// - 前: `bytes` は `layout` の領域である @caller
-    /// - 後: `layout` のとおりに `bytes` を見せる @test(linear_contents_read_and_write_inside_the_backing_only)
-    /// - 変える: なし
+    /// - 後: `layout` のとおりに `bytes` を見せる (`bytes` を借りたまま返し、それを通して書く) @test(linear_contents_read_and_write_inside_the_backing_only)
+    /// - 変える: bytes
     #[must_use]
     pub const fn new(layout: &'a LinearLayout, bytes: &'a mut [u8]) -> LinearContents<'a> {
         LinearContents { layout, bytes }

@@ -3,9 +3,30 @@
 use super::*;
 
 /// 型の名前 (パスの最後の要素。参照と括弧を外す)。
+/// 欄の型の名前。共有の参照 (`&T`) の欄は `&` を頭に付ける: その欄を通しては、内側の可変性でしか
+/// 書き換えられない。
+pub(super) fn field_type(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Reference(reference) if reference.mutability.is_none() => format!("&{}", last_name(&reference.elem)),
+        syn::Type::Array(_) | syn::Type::BareFn(_) | syn::Type::Group(_) | syn::Type::ImplTrait(_) | syn::Type::Infer(_)
+        | syn::Type::Macro(_) | syn::Type::Never(_) | syn::Type::Paren(_) | syn::Type::Path(_) | syn::Type::Ptr(_)
+        | syn::Type::Reference(_) | syn::Type::Slice(_) | syn::Type::TraitObject(_) | syn::Type::Tuple(_)
+        | syn::Type::Verbatim(_) | _ => last_name(ty),
+    }
+}
+
 pub(super) fn last_name(ty: &syn::Type) -> String {
     match ty {
-        syn::Type::Path(path) => path.path.segments.last().map(|segment| segment.ident.to_string()).unwrap_or_default(),
+        syn::Type::Path(path) => {
+            let Some(segment) = path.path.segments.last() else { return String::new() };
+            // `Box<T>` などの指すだけの入れ物は、メソッドの呼び出しが中の `T` へ届く。
+            let pointer = ["Box", "Rc", "Arc"].contains(&segment.ident.to_string().as_str());
+            if let (true, syn::PathArguments::AngleBracketed(args)) = (pointer, &segment.arguments)
+                && let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
+                    return last_name(inner);
+                }
+            segment.ident.to_string()
+        }
         syn::Type::Reference(reference) => last_name(&reference.elem),
         syn::Type::Paren(paren) => last_name(&paren.elem),
         syn::Type::Group(group) => last_name(&group.elem),
@@ -104,10 +125,26 @@ pub(super) fn constructor(func: &syn::Expr) -> bool {
 }
 
 /// 篩型の仕様の本文。
+/// 一つだけのもの。無いか二つ以上なら `None`。
+fn only<'a>(mut found: impl Iterator<Item = &'a Func>) -> Option<&'a Func> {
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+/// ファイル `path` の crate の名前 (`crates/<名前>/` の名前。外なら空)。
+pub(super) fn crate_of(path: &str) -> &str {
+    path.strip_prefix("crates/").and_then(|rest| rest.split('/').next()).unwrap_or("")
+}
+
+/// ファイル `path` の crate の中の型 `ty` の、欄の表の鍵。
+pub(super) fn scoped(path: &str, ty: &str) -> String {
+    format!("{}::{ty}", crate_of(path))
+}
+
 pub(super) fn flux_of(attrs: &[syn::Attribute]) -> Option<String> {
     attrs.iter().find_map(|attr| {
         let text = attr.meta.to_token_stream_string();
-        let at = text.find("flux :: spec").or_else(|| text.find("flux :: sig"))?;
+        let at = ["flux :: spec", "flux :: sig", "flux_rs :: spec", "flux_rs :: sig"].iter().find_map(|needle| text.find(needle))?;
         Some(text.get(at..).unwrap_or("").to_owned())
     })
 }
@@ -136,12 +173,14 @@ pub(super) struct Collect<'a> {
     funcs: Vec<Func>,
     fields: Fields,
     traits: BTreeSet<String>,
+    full_fields: BTreeMap<(String, String), String>,
 }
 
 impl Collect<'_> {
     pub(super) fn push(&mut self, sig: &syn::Signature, attrs: &[syn::Attribute], vis: &syn::Visibility, body: Option<&syn::Block>) {
         let mut receiver = Receiver::None;
         let mut params = Vec::new();
+        let mut shared_params = BTreeSet::new();
         for input in &sig.inputs {
             match input {
                 syn::FnArg::Receiver(taken) => {
@@ -167,6 +206,9 @@ impl Collect<'_> {
                             | syn::Pat::Type(_) | syn::Pat::Verbatim(_) | syn::Pat::Wild(_) | _ => String::new(),
                     };
                     let unique = matches!(&*typed.ty, syn::Type::Reference(reference) if reference.mutability.is_some());
+                    if matches!(&*typed.ty, syn::Type::Reference(reference) if reference.mutability.is_none()) {
+                        shared_params.insert(name.clone());
+                    }
                     params.push((name, last_name(&typed.ty), unique));
                 }
             }
@@ -184,6 +226,7 @@ impl Collect<'_> {
             public,
             receiver,
             params,
+            shared_params,
             result: returns(&sig.output, "Result"),
             option: returns(&sig.output, "Option"),
             lends: lends(&sig.output),
@@ -226,9 +269,15 @@ impl<'ast> Visit<'ast> for Collect<'_> {
         let fields = node
             .fields
             .iter()
-            .filter_map(|field| Some((field.ident.as_ref()?.to_string(), last_name(&field.ty))))
+            .filter_map(|field| Some((field.ident.as_ref()?.to_string(), field_type(&field.ty))))
             .collect();
-        self.fields.insert(node.ident.to_string(), fields);
+        let ty = scoped(self.path, &node.ident.to_string());
+        for field in &node.fields {
+            if let Some(name) = &field.ident {
+                self.full_fields.insert((ty.clone(), name.to_string()), quote::ToTokens::to_token_stream(&field.ty).to_string());
+            }
+        }
+        self.fields.insert(ty, fields);
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
@@ -272,10 +321,38 @@ impl<'ast> Visit<'ast> for Collect<'_> {
     }
 }
 
+/// `use` の木 `tree` の葉 (使える名前) を、最初の段の名前 `root` と組にして `found` に渡す。`self` の葉は
+/// その上の段の名前になる。
+fn use_leaves(tree: &syn::UseTree, root: Option<&str>, found: &mut impl FnMut(String, String)) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            let ident = path.ident.to_string();
+            use_leaves(&path.tree, Some(root.unwrap_or(&ident)), found);
+        }
+        syn::UseTree::Name(name) => {
+            let ident = name.ident.to_string();
+            if ident != "self" {
+                found(root.unwrap_or(&ident).to_owned(), ident);
+            }
+        }
+        syn::UseTree::Rename(rename) => {
+            let ident = rename.ident.to_string();
+            found(root.unwrap_or(&ident).to_owned(), rename.rename.to_string());
+        }
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                use_leaves(tree, root, found);
+            }
+        }
+    }
+}
+
 impl Funcs {
     /// `files` を読む。読めないファイルは `report` に書く。
     pub fn read<'a>(files: impl Iterator<Item = (&'a str, &'a str)>, report: &mut Report) -> Funcs {
         let mut all = Funcs::default();
+        let mut uses: Vec<(String, String, String)> = Vec::new();
         for (path, text) in files {
             let file = match syn::parse_file(text) {
                 Ok(file) => file,
@@ -287,26 +364,88 @@ impl Funcs {
             if file.attrs.iter().any(|attr| excluded(std::slice::from_ref(attr))) {
                 continue;
             }
-            let mut collect = Collect { path, owner: Vec::new(), funcs: Vec::new(), fields: Fields::new(), traits: BTreeSet::new() };
+            let mut collect = Collect { path, owner: Vec::new(), funcs: Vec::new(), fields: Fields::new(), traits: BTreeSet::new(), full_fields: BTreeMap::new() };
             collect.visit_file(&file);
             all.funcs.extend(collect.funcs);
             all.fields.extend(collect.fields);
             all.traits.extend(collect.traits);
+            all.full_fields.extend(collect.full_fields);
+            for item in &file.items {
+                if let syn::Item::Use(item) = item {
+                    use_leaves(&item.tree, None, &mut |root, name| uses.push((path.to_owned(), root, name)));
+                }
+            }
+        }
+        let scope: BTreeSet<String> = all.funcs.iter().map(|func| crate_of(&func.path).replace('-', "_")).collect();
+        for (path, root, name) in uses {
+            let inside = scope.contains(&root) || ["crate", "self", "super", "std", "core", "alloc"].contains(&root.as_str());
+            if !inside {
+                all.imported.entry(path).or_default().insert(name);
+            }
         }
         all
     }
 
-    pub(super) fn method(&self, ty: &str, name: &str) -> Option<&Func> {
-        self.funcs.iter().find(|func| func.type_name() == Some(ty) && func.name == name && !matches!(func.owner, Owner::TraitImpl(..)))
+    /// `from` (ファイル) が範囲の外の crate から `use` した名前か。
+    pub(super) fn imported(&self, from: &str, ty: &str) -> bool {
+        self.imported.get(from).is_some_and(|names| names.contains(ty))
     }
 
-    pub(super) fn free(&self, path: &str, name: &str) -> Option<&Func> {
-        let same_file = self.funcs.iter().find(|func| func.owner == Owner::Free && func.name == name && func.path == path);
-        same_file.or_else(|| {
-            let mut found = self.funcs.iter().filter(|func| func.owner == Owner::Free && func.name == name);
+    /// `from` (ファイル) から見た型 `ty` のメソッド `name`。同じ crate の型を先に探し、無ければ他の crate の
+    /// 同じ名前の型 (依存する crate の型) から一つだけのものを使う。
+    pub(super) fn method(&self, from: &str, ty: &str, name: &str) -> Option<&Func> {
+        if self.imported(from, ty) {
+            return None;
+        }
+        let mut found = self.funcs.iter().filter(|func| func.type_name() == Some(ty) && func.name == name && !matches!(func.owner, Owner::TraitImpl(..)));
+        let same = found.clone().find(|func| crate_of(&func.path) == crate_of(from));
+        same.or_else(|| {
             let first = found.next()?;
             found.next().is_none().then_some(first)
         })
+    }
+
+    /// `from` (ファイル) から見た型 `ty` の欄。同じ crate の型を先に探し、無ければ他の crate の同じ名前の
+    /// 型から一つだけのものを使う (同じ名前の型が crate ごとにある: sake-cpu と sake-ssa の `Regs` など)。
+    pub(super) fn fields_of(&self, from: &str, ty: &str) -> Option<&Vec<(String, String)>> {
+        if self.imported(from, ty) {
+            return None;
+        }
+        self.fields.get(&scoped(from, ty)).or_else(|| {
+            let suffix = format!("::{ty}");
+            let mut found = self.fields.iter().filter(|(key, _)| key.ends_with(&suffix)).map(|(_, fields)| fields);
+            let first = found.next()?;
+            found.next().is_none().then_some(first)
+        })
+    }
+
+    /// `from` (ファイル) から見た型 `ty` の欄 `field` が、開いたファイル (`File`) を持つか。
+    pub(super) fn holds_file(&self, from: &str, ty: &str, field: &str) -> bool {
+        self.field_full(from, ty, field).is_some_and(|full| full.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "File"))
+    }
+
+    /// `from` (ファイル) から見た型 `ty` の欄 `field` の型の全体の書き方。同じ名前の型が範囲に二つあれば読まない。
+    pub(super) fn field_full(&self, from: &str, ty: &str, field: &str) -> Option<&str> {
+        if self.imported(from, ty) {
+            return None;
+        }
+        if let Some(full) = self.full_fields.get(&(scoped(from, ty), field.to_owned())) {
+            return Some(full);
+        }
+        let suffix = format!("::{ty}");
+        let mut found = self.full_fields.iter().filter(|((owner, name), _)| name == field && owner.ends_with(&suffix)).map(|(_, full)| full.as_str());
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+
+    /// `path` (ファイル) から呼んだ関数 `name`。同じファイルのものを先に探し、無ければ同じ crate に一つだけの
+    /// もの、それも無ければ全体に一つだけのものを使う。
+    pub(super) fn free(&self, path: &str, name: &str) -> Option<&Func> {
+        let named = || self.funcs.iter().filter(move |func| func.owner == Owner::Free && func.name == name);
+        named()
+            .find(|func| func.path == path)
+            .or_else(|| only(named().filter(|func| crate_of(&func.path) == crate_of(path))))
+            .or_else(|| only(named()))
     }
 
     pub(super) fn unique_methods(&self) -> BTreeSet<String> {

@@ -973,6 +973,24 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome-host-std/src/lib.rs", |text| text.replacen("    /// - 変える: self.nanos\n    pub fn advance_to(", "    pub fn advance_to(", 1)),
             // 別名 (`let owner = self.alive_mut(..)?`) の型から呼んだ関数を見つけ、その失敗の約束を使う。
             |repo| repo.edit("crates/kome/src/process.rs", |text| text.replacen("    /// - 失敗: 何も変えない @test(holdings_limit_counts_kinds_not_references)\n", "    /// - 失敗: 変えうる self.list — 試験のための誤り\n", 1)),
+            // 返す値の欄へ `&mut` の引数を入れる (`LinearContents { bytes, .. }`) のは貸すこと: 「変える」から落とす。
+            |repo| repo.edit("crates/kome/src/fast.rs", |text| text.replacen("を通して書く) @test(linear_contents_read_and_write_inside_the_backing_only)\n    /// - 変える: bytes\n", "を通して書く) @test(linear_contents_read_and_write_inside_the_backing_only)\n    /// - 変える: なし\n", 1)),
+            // 範囲の中の trait の実装が自分の契約を書いたなら、それも確かめる (`Result` を返すのに「拒む」が無い)。
+            |repo| repo.edit("crates/kome/src/process.rs", |text| text.replacen("    /// - 拒む: なし\n    /// - 後: 等しい写し\n", "    /// - 後: 等しい写し\n", 1)),
+            // 範囲の中の型の `remove` (`List::remove`) は、その契約で失敗の前に何も変えないかを決める。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 拒む: `at` が長さ以上なら `None` で、何も変えない\n", "    /// - 拒む: `at` が長さ以上なら `None`\n", 1)),
+            // 空きなら入れる `get_or_insert` は、貸す関数の外では書き込みである。
+            |repo| repo.append(STORE_RS, "struct Lazy { slot: Option<u32> }\nimpl Lazy {\n    /// 埋める。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 埋まる\n    /// - 変える: なし\n    fn fill(&mut self) { self.slot.get_or_insert(0); }\n}"),
+            // 共有の参照の欄 (`&'a Outside`) の上のメソッドは書かない (「変える」に挙げると古い)。
+            |repo| repo.append(STORE_RS, "struct Peek<'a> { names: &'a Outside, at: usize }\nimpl Peek<'_> {\n    /// 進める。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 一つ進む\n    /// - 変える: self.at, self.names\n    fn step(&mut self) { self.names.look(); self.at = self.at.wrapping_add(1); }\n}"),
+            // 書き換えられる参照を返す自由関数 (`slot_of(slots)`) を通した書き込みを「変える」から落とす。
+            |repo| repo.append(STORE_RS, "/// 先頭。\n///\n/// # 契約\n/// - 前: なし\n/// - 拒む: 空なら `None`\n/// - 後: 先頭を書き換えられる形で返す\n/// - 変える: slots\nfn slot_of(slots: &mut [u32]) -> Option<&mut u32> { slots.first_mut() }\n/// 立てる。\n///\n/// # 契約\n/// - 前: なし\n/// - 後: 先頭が 1\n/// - 変える: なし\nfn raise(slots: &mut [u32]) { if let Some(slot) = slot_of(slots) { *slot = 1; } }"),
+            // 開いたファイル (`File::create`) へ書くのに、「変える」に `外のファイル` を挙げない。
+            |repo| repo.append("crates/kome-host-std/src/lib.rs", "/// 残す。\n///\n/// # 契約\n/// - 前: なし\n/// - 後: 書いた\n/// - 変える: なし\nfn keep() { if let Ok(mut file) = std::fs::File::create(\"x\") { let _ = file.write_all(b\"x\"); } }"),
+            // 必ず `return` で抜けるのではない枝の書き込みは、その後の失敗の経路へ続く。
+            |repo| repo.append(STORE_RS, "struct Gate { open: bool }\nimpl Gate {\n    /// 通す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: 閉じていれば `None`\n    /// - 後: 通した\n    /// - 変える: self.open\n    /// - 失敗: 何も変えない\n    fn pass(&mut self, now: bool) -> Option<()> { if now { self.open = true; } if !self.open { return None; } Some(()) }\n}"),
+            // `iter_mut()` から取り出した要素 (`find`) を通して、入れ物の欄を書く。
+            |repo| repo.append(STORE_RS, "struct Marks { items: Vec<u32> }\nimpl Marks {\n    /// 消す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 最初の 1 を 0 にする\n    /// - 変える: なし\n    fn clear_one(&mut self) { if let Some(item) = self.items.iter_mut().find(|item| **item == 1) { *item = 0; } }\n}"),
         ],
     },
 ];
