@@ -962,6 +962,10 @@ pub const RULES: &[Rule] = &[
         check: contracts,
         keeps: &[],
         breaks: &[
+            // 二つある名前の試験を、名前だけで指す (どちらが確かめるか決まらない)。
+            |repo| repo.edit(HOST_RS, |text| text.replacen("@test(kome-host-std::host a_host_finished_from_the_start_lets_its_workers_go) @test(kome-host-std::loom a_host_finished_from_the_start_lets_its_workers_go)", "@test(a_host_finished_from_the_start_lets_its_workers_go)", 1)),
+            // 無い試験の識別で指す (binary が違う)。
+            |repo| repo.edit(HOST_RS, |text| text.replacen("@test(kome-host-std::host a_host_finished_from_the_start_lets_its_workers_go)", "@test(kome-host-std::shuttle a_host_finished_from_the_start_lets_its_workers_go)", 1)),
             // 契約が無い。
             |repo| repo.edit(KERNEL_RS, |text| text.replacen("    /// # 契約\n    /// - 前: なし\n    /// - 後: この状態の実行インスタンス", "    /// - 前: なし\n    /// - 後: この状態の実行インスタンス", 1)),
             // 条項が足りない。
@@ -1055,7 +1059,7 @@ pub(crate) fn contract_files(repo: &Repo) -> Vec<(&str, &str)> {
 fn contracts(repo: &Repo, report: &mut Report) {
     let demands = contract::Demands { invariant_owners: &["Kernel"], ordered_owners: &["Kernel"] };
     let frames = crate::frames::framed_ops(repo);
-    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, demands, frames: &frames };
+    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, demands, frames: contract::Frames { owner: "Kernel", methods: &frames } };
     contract::check_all(repo, &contract_files(repo), &setting, report);
 }
 

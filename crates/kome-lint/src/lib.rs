@@ -7,7 +7,7 @@
 //! 型や API で防げる誤りはそちらで防ぐ。ここにあるのは、型では表せない約束である:
 //! 依存を持たないこと、OS の語彙を持ち込まないこと、台帳と実装と検証が食い違わないこと。
 
-pub mod contract;
+pub use kome_contract as contract;
 pub mod cover;
 pub mod dup;
 mod frames;
@@ -137,6 +137,22 @@ impl Report {
     pub fn add_at(&mut self, repo: &Repo, path: &str, needle: &str, message: impl Into<String>) {
         let line = repo.text(path).lines().position(|line| line.contains(needle)).map_or(1, |at| at.saturating_add(1));
         self.add(path, line, message);
+    }
+}
+
+impl contract::Sink for Report {
+    fn finding(&mut self, path: &str, line: usize, message: String) {
+        self.add(path, line, message);
+    }
+}
+
+impl contract::Source for Repo {
+    fn files(&self) -> Vec<(&str, &str)> {
+        self.all().collect()
+    }
+
+    fn text(&self, path: &str) -> &str {
+        Repo::text(self, path)
     }
 }
 

@@ -31,6 +31,15 @@ pub(super) fn last_name(ty: &syn::Type) -> String {
         syn::Type::Paren(paren) => last_name(&paren.elem),
         syn::Type::Group(group) => last_name(&group.elem),
         syn::Type::Slice(_) => "[]".to_owned(),
+        // trait の object (`dyn Meter`) は、その trait の名前 (メソッドはその trait の宣言で読む)。
+        syn::Type::TraitObject(object) => object
+            .bounds
+            .iter()
+            .find_map(|bound| match bound {
+                syn::TypeParamBound::Trait(bound) => bound.path.segments.last().map(|segment| segment.ident.to_string()),
+                syn::TypeParamBound::Lifetime(_) | syn::TypeParamBound::PreciseCapture(_) | syn::TypeParamBound::Verbatim(_) | _ => None,
+            })
+            .unwrap_or_default(),
         syn::Type::Array(_)
         | syn::Type::BareFn(_)
         | syn::Type::ImplTrait(_)
@@ -38,7 +47,6 @@ pub(super) fn last_name(ty: &syn::Type) -> String {
         | syn::Type::Macro(_)
         | syn::Type::Never(_)
         | syn::Type::Ptr(_)
-        | syn::Type::TraitObject(_)
         | syn::Type::Tuple(_)
         | syn::Type::Verbatim(_) => String::new(),
         _ => String::new(),
@@ -392,12 +400,17 @@ fn use_leaves(tree: &syn::UseTree, root: Option<&str>, found: &mut impl FnMut(St
 }
 
 impl Funcs {
+    /// 名前が `name` の関数 (読んだ順)。
+    pub(super) fn named<'s>(&'s self, name: &str) -> impl Iterator<Item = &'s Func> + Clone + 's {
+        self.by_name.get(name).into_iter().flatten().filter_map(|at| self.funcs.get(*at))
+    }
+
     /// `files` を読む。読めないファイルは `report` に書く。
     pub fn read<'a>(files: impl Iterator<Item = (&'a str, &'a str)>, report: &mut Report) -> Funcs {
         let mut all = Funcs::default();
         let mut uses: Vec<(String, String, String)> = Vec::new();
         for (path, text) in files {
-            let file = match syn::parse_file(text) {
+            let file = match report.parsed(text) {
                 Ok(file) => file,
                 Err(error) => {
                     report.add(path, 1, format!("構文を読めない: {error}"));
@@ -417,6 +430,12 @@ impl Funcs {
                 if let syn::Item::Use(item) = item {
                     use_leaves(&item.tree, None, &mut |root, name| uses.push((path.to_owned(), root, name)));
                 }
+            }
+        }
+        for (at, func) in all.funcs.iter().enumerate() {
+            all.by_name.entry(func.name.clone()).or_default().push(at);
+            if let Some(owner) = func.type_name() {
+                all.owners.insert(owner.to_owned());
             }
         }
         let scope: BTreeSet<String> = all.funcs.iter().map(|func| crate_of(&func.path).replace('-', "_")).collect();
@@ -440,7 +459,7 @@ impl Funcs {
         if self.imported(from, ty) {
             return None;
         }
-        let mut found = self.funcs.iter().filter(|func| func.type_name() == Some(ty) && func.name == name && !matches!(func.owner, Owner::TraitImpl(..)));
+        let mut found = self.named(name).filter(|func| func.type_name() == Some(ty) && !matches!(func.owner, Owner::TraitImpl(..)));
         let same = found.clone().find(|func| crate_of(&func.path) == crate_of(from));
         same.or_else(|| {
             let first = found.next()?;
@@ -484,7 +503,7 @@ impl Funcs {
     /// `path` (ファイル) から呼んだ関数 `name`。同じファイルのものを先に探し、無ければ同じ crate に一つだけの
     /// もの、それも無ければ全体に一つだけのものを使う。
     pub(super) fn free(&self, path: &str, name: &str) -> Option<&Func> {
-        let named = || self.funcs.iter().filter(move |func| func.owner == Owner::Free && func.name == name);
+        let named = || self.named(name).filter(|func| func.owner == Owner::Free);
         named()
             .find(|func| func.path == path)
             .or_else(|| only(named().filter(|func| crate_of(&func.path) == crate_of(path))))

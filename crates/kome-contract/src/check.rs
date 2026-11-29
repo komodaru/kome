@@ -5,11 +5,19 @@ use super::*;
 impl Evidence {
     /// リポジトリから集める。`ledger` は不変条件の台帳、`verus` は Verus の一覧。
     #[must_use]
-    pub fn gather(repo: &Repo, ledger: &str, verus: &str) -> Evidence {
+    pub fn gather(repo: &Repo, ledger: &str, verus: &str, report: &mut Report) -> Evidence {
         let mut found = Evidence::default();
-        for (path, text) in repo.all() {
+        for (path, text) in repo.files() {
             if path.ends_with(".rs") {
-                found.tests.extend(marked_fns(text, "#[test]"));
+                let ids = match report.parsed(text) {
+                    Ok(file) => test_ids::ids(path, &file),
+                    // 読めないファイルの試験は、置き場で識別する (名前だけで指せるのは一つだけのとき)。
+                    Err(_) => marked_fns(text, "#[test]").into_iter().map(|name| (name.clone(), format!("{path} {name}"))).collect(),
+                };
+                for (name, id) in ids {
+                    found.test_ids.insert(id.clone());
+                    found.tests.entry(name).or_default().push(id);
+                }
                 found.proofs.extend(marked_fns(text, "#[kani::proof]"));
             } else if path.ends_with(".lean") {
                 for word in ["theorem ", "lemma "] {
@@ -45,10 +53,10 @@ impl Evidence {
     }
 
     /// 印が実在するものを指すか。指さなければ理由。
-    pub(super) fn check(&self, kind: &str, arg: &str, key: Key, func: &Func, frames: &BTreeSet<String>) -> Result<(), String> {
+    pub(super) fn check(&self, kind: &str, arg: &str, key: Key, func: &Func, frames: Frames<'_>) -> Result<(), String> {
         let known = |set: &BTreeSet<String>, what: &str| if set.contains(arg) { Ok(()) } else { Err(format!("{what} `{arg}` が無い")) };
         match kind {
-            "test" => known(&self.tests, "試験"),
+            "test" => self.test(arg),
             "kani" => known(&self.proofs, "Kani の証明"),
             "verus" => known(&self.verus, "Verus の一覧の関数"),
             "lean" => known(&self.lean, "Lean の定理"),
@@ -56,12 +64,30 @@ impl Evidence {
             "inv" => arg.split(',').map(str::trim).try_for_each(|id| if self.invariants.contains(id) { Ok(()) } else { Err(format!("台帳の不変条件 `{id}` が無い")) }),
             "flux" if func.flux.is_some() => Ok(()),
             "flux" => Err("篩型の仕様 (flux::spec) が無いのに @flux としている".to_owned()),
-            "frame" if frames.contains(&func.name) && func.type_name() == Some("Kernel") => Ok(()),
+            "frame" if frames.methods.contains(&func.name) && func.type_name() == Some(frames.owner) => Ok(()),
             "frame" => Err("操作ごとの変える範囲の検査 (Operation::frame) に無いのに @frame としている".to_owned()),
             "type" | "caller" if key == Key::Pre => Ok(()),
             "type" => Err("@type は「前」(型が守る呼ぶ側の責任) にだけ使う".to_owned()),
-            "caller" => Err("@caller は「前」(kome が確かめない、呼ぶ側の責任) にだけ使う".to_owned()),
+            "caller" => Err("@caller は「前」(確かめずに呼ぶ側に任せること) にだけ使う".to_owned()),
             other => Err(format!("知らない証拠の種類 @{other}")),
+        }
+    }
+}
+
+impl Evidence {
+    /// `@test(arg)` が一つの試験を指すか。`arg` は試験の関数の名前か、試験の識別 (`crate::binary module::name`)。
+    /// 同じ名前の試験が複数あれば、名前だけでは指さない。
+    fn test(&self, arg: &str) -> Result<(), String> {
+        if arg.contains(' ') {
+            return if self.test_ids.contains(arg) { Ok(()) } else { Err(format!("試験 `{arg}` が無い (crate::binary module::name で書く)")) };
+        }
+        match self.tests.get(arg).map(Vec::as_slice).unwrap_or_default() {
+            [] => Err(format!("試験 `{arg}` が無い")),
+            [_] => Ok(()),
+            many => {
+                let some: Vec<&str> = many.iter().take(3).map(String::as_str).collect();
+                Err(format!("試験 `{arg}` は {} 個ある。crate・binary・module を含む識別で一つを指す (例: {some:?})", many.len()))
+            }
         }
     }
 }
@@ -92,7 +118,7 @@ pub(super) fn marked_fns(text: &str, mark: &str) -> Vec<String> {
 
 /// 範囲の中の trait の実装 `func` の本体が変えうる場所が、trait `name` の宣言の「変える」の中にあるか。
 fn check_impl_frame(funcs: &Funcs, func: &Func, name: &str, unique: &BTreeSet<String>, report: &mut Report) {
-    let declared = funcs.funcs.iter().find(|decl| matches!(&decl.owner, Owner::TraitDecl(owner) if owner == name) && decl.name == func.name);
+    let declared = funcs.named(&func.name).find(|decl| matches!(&decl.owner, Owner::TraitDecl(owner) if owner == name));
     // 宣言に契約がまだ無ければ、宣言の側で知らせる。
     let Some(declared) = declared.filter(|declared| declared.contract.is_some()) else { return };
     let places = match frame_of(declared).map(frame_places) {
@@ -255,7 +281,7 @@ pub(super) fn check_fail(func: &Func, flow: &Flow<'_>, frame: Option<&Clause>, f
 }
 
 /// 証拠の印が実在し、公開の関数の約束には確かめているものの印がある。
-pub(super) fn check_evidence(func: &Func, contract: &Contract, evidence: &Evidence, frames: &BTreeSet<String>, clauses: [Option<&Clause>; 3], report: &mut Report) {
+pub(super) fn check_evidence(func: &Func, contract: &Contract, evidence: &Evidence, frames: Frames<'_>, clauses: [Option<&Clause>; 3], report: &mut Report) {
     let [pre, post, fail] = clauses;
     for clause in &contract.clauses {
         for (kind, arg) in clause.evidence() {
@@ -303,7 +329,7 @@ pub(super) fn check_places(func: &Func, funcs: &Funcs, places: &[Place], line: u
 /// 無い: 契約を書き終えたファイルを、契約を外して例外へ戻すことはできない。
 pub fn check_all(repo: &Repo, files: &[(&str, &str)], setting: &Setting<'_>, report: &mut Report) {
     let funcs = Funcs::read(files.iter().copied(), report);
-    let evidence = Evidence::gather(repo, setting.ledger, setting.verus);
+    let evidence = Evidence::gather(repo, setting.ledger, setting.verus, report);
     let unique = funcs.unique_methods();
     for func in &funcs.funcs {
         check_func(&funcs, func, &evidence, setting, &unique, report);
@@ -329,8 +355,8 @@ pub(super) fn minimal(places: BTreeSet<Place>) -> Vec<Place> {
 /// 契約を書くときの下調べに使う。
 #[must_use]
 pub fn facts(files: &[(&str, &str)], only: &str) -> Vec<String> {
-    let mut report = Report { rule: "facts", findings: Vec::new() };
-    let funcs = Funcs::read(files.iter().copied(), &mut report);
+    let mut discard = Discard;
+    let funcs = Funcs::read(files.iter().copied(), &mut discard);
     let unique = funcs.unique_methods();
     // 呼んだ関数の「変える」を、契約ではなく本体から推定して、変わらなくなるまで繰り返す。
     let mut inferred: Inferred = funcs.funcs.iter().map(|func| ((func.path.clone(), func.line), Vec::new())).collect();

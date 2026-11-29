@@ -150,7 +150,7 @@ impl<'a> Flow<'a> {
         // それではない (範囲の中の trait をその型に実装していればそれを見る)。
         let head = ty.map(|ty| ty.split(['<', ' ']).next().unwrap_or(ty));
         if let Some(head) = head.filter(|head| STD_TYPES.contains(head) || head.starts_with('[')) {
-            let extended = self.funcs.funcs.iter().find(|func| func.type_name() == Some(head) && func.name == method);
+            let extended = self.funcs.named(method).find(|func| func.type_name() == Some(head));
             return extended.map_or(STD_UNIQUE.contains(&method), |func| func.receiver == Receiver::Unique);
         }
         STD_UNIQUE.contains(&method) || self.unique_methods.contains(method) || ty.is_some_and(|ty| self.external(ty))
@@ -162,7 +162,7 @@ impl<'a> Flow<'a> {
         let head = ty.split(['<', ' ']).next().unwrap_or(ty);
         let generic = head.len() <= 1 || ty.starts_with("impl ") || ty.starts_with("dyn ") || ty.starts_with('[') || ty.starts_with('(');
         let imported = self.funcs.imported(&self.func.path, head);
-        imported || !generic && !STD_TYPES.contains(&head) && self.funcs.fields_of(&self.func.path, head).is_none() && !self.funcs.funcs.iter().any(|func| func.type_name() == Some(head))
+        imported || !generic && !STD_TYPES.contains(&head) && self.funcs.fields_of(&self.func.path, head).is_none() && !self.funcs.owners.contains(head)
     }
 
     /// 欄をたどる式 (`self.a.b`、`x.a`) の型の名前 (分かる範囲で)。場所の根より深い欄の型を知るのに使う。

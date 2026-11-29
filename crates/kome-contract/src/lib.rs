@@ -1,4 +1,8 @@
-//! 関数の契約 (`# 契約` の節) を読み、本体と食い違わないことを確かめる。
+//! 関数の契約 (`# 契約` の節) を読み、本体と食い違わないことを確かめる (kome-lint と sake-lint が共有する、
+//! 開発のときだけの解析。kome の本体は依存しない)。
+//!
+//! 読むファイルは [`Source`] から、見つけた違反は [`Sink`] へ渡す。どの関数に契約を求めるか、どの
+//! 台帳を見るかは [`Setting`] で決め、規則の自己試験 (壊し方) は使う側の lint が持つ。
 //!
 //! 契約は関数の文書の `# 契約` の見出しの下に、一行に一つの条項として書く:
 //!
@@ -25,7 +29,7 @@
 //! - 失敗: 「何も変えない」なら、どの経路でも、失敗で抜ける位置 (`?`、`return Err`、末尾の
 //!   失敗) より前に書き込みが無い。呼んだ関数が「何も変えない」なら、その失敗は書き込みの前に数える。
 //!   書き込んだ後で戻す作りなら、戻すことを確かめる試験を `@test(..)` で添える。内部の不変条件の
-//!   違反 (`Error::Broken`) だけで抜ける位置は数えない (`Broken` は kome の誤りを表し、状態の保証は無い)。
+//!   違反 (`Error::Broken`) だけで抜ける位置は数えない (`Broken` は内部の誤りを表し、状態の保証は無い)。
 //! - 拒む: 失敗で抜ける位置が無い関数は「なし」、ある関数は「なし」にしない。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,17 +38,56 @@ use proc_macro2::{TokenStream, TokenTree};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
-use crate::scan::{Holds, holds_outside_tests};
-use crate::{Repo, Report};
-
-
+mod cfg;
 mod check;
+mod test_ids;
 mod expr;
 mod flow;
 mod read;
 mod walk;
 
+pub use cfg::{Holds, holds_outside_tests};
 pub use check::{check_all, facts};
+
+/// 解析が読むファイル (パスと中身)。
+pub trait Source {
+    /// 全てのファイル (パスの順)。
+    fn files(&self) -> Vec<(&str, &str)>;
+    /// `path` の中身 (無ければ空)。
+    fn text(&self, path: &str) -> &str;
+}
+
+/// 解析が見つけた違反を受け取る所。
+pub trait Sink {
+    /// 違反を一つ受け取る。
+    fn finding(&mut self, path: &str, line: usize, message: String);
+    /// `text` を読んだ構文木。読み直さない作り (同じ内容の木を覚える) は受け取る側が持てる。
+    ///
+    /// # Errors
+    /// Rust として読めなければ、その誤り。
+    fn parsed(&mut self, text: &str) -> syn::Result<std::rc::Rc<syn::File>> {
+        syn::parse_file(text).map(std::rc::Rc::new)
+    }
+}
+
+impl dyn Sink + '_ {
+    /// 違反を一つ記録する。
+    pub fn add(&mut self, path: &str, line: usize, message: impl Into<String>) {
+        self.finding(path, line, message.into());
+    }
+}
+
+/// 読む側。
+type Repo = dyn Source;
+/// 知らせる側。
+type Report = dyn Sink;
+
+/// 何も覚えない受け取り手 (下調べの [`facts`] が使う)。
+struct Discard;
+
+impl Sink for Discard {
+    fn finding(&mut self, _: &str, _: usize, _: String) {}
+}
 use expr::*;
 use flow::call_path;
 use read::*;
@@ -284,11 +327,11 @@ impl Place {
 }
 
 /// 「変える」に書く、プログラムの外の場所 (ホストのファイル)。引数でも `self` でもない。
-pub(super) const OUTSIDE_FILES: &str = "外のファイル";
+pub(crate) const OUTSIDE_FILES: &str = "外のファイル";
 
 /// ホストのファイルに触れる局所変数の種類。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FileLocal {
+pub(crate) enum FileLocal {
     /// 開いたファイル (`File`): [`FILE_WRITES`] のメソッドが中身を変える。
     Handle,
     /// 開き方 (`OpenOptions`): `open` が作る・切り詰める。
@@ -393,9 +436,9 @@ impl Func {
 
 /// 受け手の要素をそのまま渡す、繰り返しの組み替え。`a.iter_mut().zip(b)` の要素は `a` の中を指す。
 /// 貸す繰り返し (`iter_mut()` など) から要素を一つ取り出すメソッド。取り出した要素は受け手の中を指す。
-pub(super) const ELEMENT_TAKERS: [&str; 9] = ["next", "next_back", "last", "nth", "find", "min_by_key", "max_by_key", "min_by", "max_by"];
+pub(crate) const ELEMENT_TAKERS: [&str; 9] = ["next", "next_back", "last", "nth", "find", "min_by_key", "max_by_key", "min_by", "max_by"];
 
-pub(super) const ADAPTERS: [&str; 16] = [
+pub(crate) const ADAPTERS: [&str; 16] = [
     "zip", "enumerate", "rev", "skip", "step_by", "chain", "filter", "filter_map", "map", "take_while", "skip_while", "peekable",
     "flat_map", "flatten", "into_iter", "by_ref",
 ];
@@ -425,6 +468,10 @@ pub struct Funcs {
     /// ファイルごとの、範囲の外の crate から `use` した名前 (`wasmi::Memory` の `Memory` など)。同じ名前の
     /// 範囲の中の型と取り違えないために使う。
     pub imported: BTreeMap<String, BTreeSet<String>>,
+    /// 名前ごとの関数の位置 (`funcs` の添字)。同じ名前の関数だけを探す (全ての関数を毎回なめない)。
+    pub by_name: BTreeMap<String, Vec<usize>>,
+    /// メソッドを持つ型の名前 (`Func::type_name`)。
+    pub owners: BTreeSet<String>,
     /// 欄の型の全体の書き方 (型の位置付きの名前と欄の名前から)。入れ物の要素の型 (`BTreeMap<K, V>` の `V`) と、
     /// 開いたファイル (`File`) を持つか (その中身への書き込みはホストのファイルを変える) を読むのに使う。
     pub full_fields: BTreeMap<(String, String), String>,
@@ -442,21 +489,21 @@ const STD_UNIQUE: [&str; 59] = [
 ];
 
 /// 貸すメソッドのうち、空きなら初めの値を入れるもの (貸す関数の外では書き込みと数える)。
-pub(super) const STD_FILLS: [&str; 2] = ["get_or_insert", "get_or_insert_with"];
+pub(crate) const STD_FILLS: [&str; 2] = ["get_or_insert", "get_or_insert_with"];
 
 /// 標準ライブラリの、書き換えられる参照を貸すだけのメソッド。`get_or_insert` は空きなら初めの値を
 /// 入れてから貸す (入れることは貸す先を用意することで、貸す関数の中の書き込みとは数えない)。
-pub(super) const STD_LENDS: [&str; 15] = [
+pub(crate) const STD_LENDS: [&str; 15] = [
     "get_or_insert", "get_or_insert_with", "get_mut", "iter_mut", "values_mut", "last_mut", "first_mut", "as_mut", "as_mut_slice", "chunks_mut",
     "split_at_mut", "borrow_mut", "try_borrow_mut", "lock", "try_lock",
 ];
 
 /// `&self` のままで、中身を書き換えられる guard を貸すメソッド (`Mutex::lock`)。guard を通した書き込みは
 /// 錠の持ち主の書き込みである。
-pub(super) const GUARD_LENDS: [&str; 2] = ["lock", "try_lock"];
+pub(crate) const GUARD_LENDS: [&str; 2] = ["lock", "try_lock"];
 
 /// 標準ライブラリと基本の型 (メソッドが受け手を変えるかは STD_UNIQUE で決める)。
-pub(super) const STD_TYPES: [&str; 41] = [
+pub(crate) const STD_TYPES: [&str; 41] = [
     "Vec", "VecDeque", "String", "str", "BTreeMap", "BTreeSet", "HashMap", "HashSet", "BinaryHeap", "Option", "Result", "Box", "Rc",
     "Arc", "Cell", "RefCell", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool", "char",
     "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroUsize", "Duration", "Ordering", "Instant", "SystemTime", "PathBuf",
@@ -513,7 +560,11 @@ type Inferred = BTreeMap<(String, usize), Vec<Place>>;
 /// 証拠の印が指すものの一覧。
 #[derive(Debug, Default)]
 pub struct Evidence {
-    tests: BTreeSet<String>,
+    /// `#[test]` の関数の名前から、その名前の試験の識別 (`crate::binary module::name`、cargo nextest の名前)。
+    /// 同じ名前の試験が crate・試験の binary・module の違う所に複数あれば、名前だけでは一つを指さない。
+    tests: BTreeMap<String, Vec<String>>,
+    /// 全ての試験の識別。
+    test_ids: BTreeSet<String>,
     proofs: BTreeSet<String>,
     verus: BTreeSet<String>,
     lean: BTreeSet<String>,
@@ -539,6 +590,15 @@ pub struct Setting<'a> {
     pub verus: &'a str,
     /// どの条項を求めるか。
     pub demands: Demands<'a>,
-    /// 操作ごとの変える範囲の検査が見る `Kernel` のメソッド。
-    pub frames: &'a BTreeSet<String>,
+    /// 操作ごとの変える範囲の検査が見るメソッド (`@frame`)。
+    pub frames: Frames<'a>,
+}
+
+/// 操作ごとの変える範囲の検査 (`@frame`) が見る型と、そのメソッド。
+#[derive(Debug, Clone, Copy)]
+pub struct Frames<'a> {
+    /// メソッドを持つ型 (kome の `Kernel`)。
+    pub owner: &'a str,
+    /// 検査が実際に呼んで照らすメソッドの名前。
+    pub methods: &'a BTreeSet<String>,
 }

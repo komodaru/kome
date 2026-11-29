@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kome", "crates/kome-testkit", "crates/kome-lint", "crates/kome-host-std", "crates/kome-bench", "crates/kome-trace", "crates/kome-trace-diff"]
+members = ["crates/kome", "crates/kome-testkit", "crates/kome-lint", "crates/kome-contract", "crates/kome-host-std", "crates/kome-bench", "crates/kome-trace", "crates/kome-trace-diff"]
 exclude = ["fuzz", "checks/noalloc"]
 
 [workspace.package]

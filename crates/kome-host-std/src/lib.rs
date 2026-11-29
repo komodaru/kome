@@ -54,7 +54,7 @@ pub trait Personality<C> {
     ///
     /// # 契約
     /// - 前: 錠の中で呼ばれる @caller
-    /// - 後: 真ならホストは自分を閉じ、worker は戻る @test(the_host_closes_itself_when_the_personality_is_finished) @test(a_host_finished_from_the_start_lets_its_workers_go)
+    /// - 後: 真ならホストは自分を閉じ、worker は戻る @test(the_host_closes_itself_when_the_personality_is_finished) @test(kome-host-std::host a_host_finished_from_the_start_lets_its_workers_go) @test(kome-host-std::loom a_host_finished_from_the_start_lets_its_workers_go)
     fn finished(&self) -> bool {
         false
     }
@@ -194,7 +194,7 @@ impl InterruptSlot {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 何も求めていない置き場。どの実行権にも `requested` は偽 @test(an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
+    /// - 後: 何も求めていない置き場。どの実行権にも `requested` は偽 @test(kome-host-std::host an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker) @test(kome-host-std::loom an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
     #[must_use]
     pub fn new() -> InterruptSlot {
         InterruptSlot { wanted: Arc::new(AtomicU64::new(NO_INTERRUPT)) }
@@ -204,7 +204,7 @@ impl InterruptSlot {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: この置き場を見る全ての口で、`run` の実行権にだけ `requested` が真になり、前の求めは消える @test(an_interrupt_reaches_the_running_worker_without_the_lock) @test(an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
+    /// - 後: この置き場を見る全ての口で、`run` の実行権にだけ `requested` が真になり、前の求めは消える @test(an_interrupt_reaches_the_running_worker_without_the_lock) @test(kome-host-std::host an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker) @test(kome-host-std::loom an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
     /// - 変える: self.wanted
     pub fn ask(&self, run: RunGen) {
         self.wanted.store(run.get(), Ordering::SeqCst);
@@ -238,7 +238,7 @@ impl Interrupt {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 最後の求めが `permit` の実行を名指すときだけ真 @test(an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
+    /// - 後: 最後の求めが `permit` の実行を名指すときだけ真 @test(kome-host-std::host an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker) @test(kome-host-std::loom an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
     #[must_use]
     pub fn requested(&self, permit: &RunPermit) -> bool {
         self.wanted.load(Ordering::SeqCst) == permit.run().get()

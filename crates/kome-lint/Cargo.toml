@@ -9,6 +9,7 @@ publish = false
 description = "kome の設計上の規則を、後戻りしないように機械で確かめる"
 
 [dependencies]
+kome-contract = { path = "../kome-contract" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 syn = { version = "2", features = ["full", "visit"] }

@@ -1,0 +1,17 @@
+[package]
+name = "kome-contract"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+description = "関数の契約を本体と照らす解析 (kome-lint と sake-lint が共有する開発用の crate。kome の本体は依存しない)"
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "visit"] }
+
+[lints]
+workspace = true
