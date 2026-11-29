@@ -2553,19 +2553,64 @@ fn trimming_a_mapping_needs_no_extra_slot() {
     assert_eq!(k.unmap(p, range(0x2000, PAGE)), Err(Error::Exhausted(Resource::Mappings)));
 }
 
+/// マッピング数の割り当てを今の数より下げても、数を増やさない操作 (全体の属性の変更、端の削り、
+/// 結合する変更) は拒まず、増やす操作だけを拒む。減るがまだ割り当てより多い場合も受理する
+/// (レビュー cfdfa0a §1.3)。
 #[test]
-fn a_split_may_fill_the_mapping_limit_exactly() {
-    let mut k = kernel_with(Limits::DEFAULT.with_workers(2).with_mappings(3));
+fn a_lowered_mapping_quota_refuses_only_growth() {
+    // 離れた 2 つのマッピング (3 ページずつ) を作り、割り当てを 1 に下げる。
+    let setup = || {
+        let mut k = kernel_with(Limits::DEFAULT.with_workers(2));
+        let (p, _) = process(&mut k);
+        let backing = ok!(k, k.create_backing(p, 6 * PAGE));
+        ok!(k, k.map(p, range(0x1000, 3 * PAGE), backed(backing, 0), Prot::READ));
+        ok!(k, k.map(p, range(0x8000, 3 * PAGE), backed(backing, 3 * PAGE), Prot::READ));
+        ok!(k, k.set_quota(p, Quota::UNLIMITED.with_mappings(1)));
+        assert_eq!(k.mapping_count(p), Ok(2));
+        (k, p)
+    };
+    // 片方全体の属性の変更: 2 → 2。
+    let (mut k, p) = setup();
+    ok!(k, k.protect(p, range(0x8000, 3 * PAGE), Prot::READ_WRITE));
+    assert_eq!(k.mapping_count(p), Ok(2));
+    // 端を削る: 2 → 2。片方を外す: 2 → 1。
+    let (mut k, p) = setup();
+    ok!(k, k.unmap(p, range(0x1000, PAGE)));
+    ok!(k, k.unmap(p, range(0x8000, 3 * PAGE)));
+    assert_eq!(k.mapping_count(p), Ok(1));
+    // 分ける変更は増やすので拒み、何も変えない。
+    let (mut k, p) = setup();
+    assert_eq!(k.protect(p, range(0x2000, PAGE), Prot::NONE), Err(Error::Exhausted(Resource::Mappings)));
+    assert_eq!(k.unmap(p, range(0x2000, PAGE)), Err(Error::Exhausted(Resource::Mappings)));
+    assert_eq!(k.map(p, range(0x5000, PAGE), MapSource::Reserved, Prot::NONE), Err(Error::Exhausted(Resource::Mappings)));
+    assert_eq!(k.mapping_count(p), Ok(2));
+    // 減るがまだ割り当てより多い: 3 つを割り当て 1 の下で 2 つに結合する。
+    let (mut k, p) = three_backed_pages(Limits::DEFAULT.with_workers(2));
+    ok!(k, k.protect(p, range(0x2000, PAGE), Prot::NONE));
+    ok!(k, k.map(p, range(0x8000, PAGE), MapSource::Reserved, Prot::NONE));
+    assert_eq!(k.mapping_count(p), Ok(4));
+    ok!(k, k.set_quota(p, Quota::UNLIMITED.with_mappings(1)));
+    ok!(k, k.protect(p, range(0x2000, PAGE), Prot::READ));
+    assert_eq!(k.mapping_count(p), Ok(2));
+    k.audit().unwrap();
+}
+
+/// 0x1000 から 3 ページを、3 ページの実体へ読み取りだけで対応づけたプロセス。
+fn three_backed_pages(limits: Limits) -> (Kernel, ProcessId) {
+    let mut k = kernel_with(limits);
     let (p, _) = process(&mut k);
     let backing = ok!(k, k.create_backing(p, 3 * PAGE));
     ok!(k, k.map(p, range(0x1000, 3 * PAGE), backed(backing, 0), Prot::READ));
+    (k, p)
+}
+
+#[test]
+fn a_split_may_fill_the_mapping_limit_exactly() {
+    let (mut k, p) = three_backed_pages(Limits::DEFAULT.with_workers(2).with_mappings(3));
     ok!(k, k.protect(p, range(0x2000, PAGE), Prot::NONE));
     assert_eq!(k.mapping_count(p), Ok(3));
     // もう一度分けると上限を超える。
-    let mut k = kernel_with(Limits::DEFAULT.with_workers(2).with_mappings(2));
-    let (p, _) = process(&mut k);
-    let backing = ok!(k, k.create_backing(p, 3 * PAGE));
-    ok!(k, k.map(p, range(0x1000, 3 * PAGE), backed(backing, 0), Prot::READ));
+    let (mut k, p) = three_backed_pages(Limits::DEFAULT.with_workers(2).with_mappings(2));
     assert_eq!(k.protect(p, range(0x2000, PAGE), Prot::NONE), Err(Error::Exhausted(Resource::Mappings)));
 }
 

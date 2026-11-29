@@ -302,8 +302,18 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 拒む: `worker` がこのホストに無ければ `NoWorker` @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     /// - 後: `worker` の割り込みの求めを見る口 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     pub fn interrupt(&self, worker: WorkerId) -> Result<Interrupt, HostFault> {
-        let wanted = usize::try_from(worker.get()).ok().and_then(|at| self.inner.interrupts.get(at));
-        Ok(wanted.ok_or(HostFault::NoWorker)?.watch())
+        Ok(self.slot(worker)?.watch())
+    }
+
+    /// `worker` の割り込みの置き場。ホストの入口 ([`Host::work`]・[`Host::interrupt`]) と、
+    /// 割り込みを届ける処理は、worker の番号をここだけで確かめる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `worker` がこのホストの worker の数以上なら `NoWorker` @test(every_entry_refuses_a_worker_the_host_does_not_have)
+    /// - 後: `worker` の置き場 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
+    fn slot(&self, worker: WorkerId) -> Result<&InterruptSlot, HostFault> {
+        usize::try_from(worker.get()).ok().and_then(|at| self.inner.interrupts.get(at)).ok_or(HostFault::NoWorker)
     }
 
     /// 時刻を進め、kome が外へ頼んだ仕事を全て処理する。錠の中で、状態を変えた後に必ず呼ぶ。
@@ -312,29 +322,69 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// # 契約
     /// - 前: 錠の中で呼ぶ @caller
     /// - 拒む: kome か Personality の失敗は `Kernel`。名指しの worker が無ければ `NoWorker`
-    /// - 後: kome の時刻が時計に追いつき、頼まれた仕事が全て処理され、Personality が終わったならホストは閉じる。期限が来たか仕事があったか閉じたとき真 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(a_thread_ended_while_not_running_leaves_no_context_behind)
+    /// - 後: kome の時刻が時計に追いつき、今の時刻までの期限も頼まれた仕事も (仕事の処理が足した期限と仕事も含めて) 残っておらず、Personality が終わったならホストは閉じる。期限が来たか仕事があったか閉じたとき真 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(a_deadline_set_by_an_effect_at_the_current_time_fires_before_the_host_returns) @test(a_thread_ended_while_not_running_leaves_no_context_behind)
     /// - 変える: state.kernel, state.contexts, state.personality, state.closed
     /// - 失敗: 変えうる state.kernel, state.contexts, state.personality — 仕事を途中まで処理した後に失敗しうる。呼んだ worker はホストを閉じる @test(a_failing_worker_closes_the_host_for_the_others)
     fn settle(&self, state: &mut State<C, P>) -> Result<bool, HostFault> {
         let now = self.inner.clock.now();
         let mut changed = false;
-        // 時刻が進まなくても、今の時刻までの期限 (今設定された期限、区切って残った期限) は処理する。
-        // 区切って返った続きは、advance が more を偽で返すまで同じ時刻で呼んで処理し終える。
-        // 時計が kome の時刻より遅れているときは、追いつくまで進めない。
+        // Personality の effect も Kernel を変える (今の時刻の期限を設定しうる) ので、期限の処理と
+        // 頼まれた仕事の処理を、同じ時刻でどちらにも残りが無くなるまで繰り返す。仕事を一つも処理
+        // しなかった周では、期限を処理した後に誰も Kernel を変えていないので、ここで終わる。
+        loop {
+            changed |= self.fire_due(state, now)?;
+            if !self.drain_effects(state)? {
+                break;
+            }
+            changed = true;
+        }
+        if !state.closed && state.personality.finished() {
+            state.closed = true;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// 時刻を `now` まで進め、その時刻までの期限を全て処理する。期限が来たとき真。
+    ///
+    /// 時刻が進まなくても、今の時刻までの期限 (今設定された期限、区切って残った期限) は処理する。
+    /// 区切って返った続きは、advance が more を偽で返すまで同じ時刻で呼んで処理し終える。
+    /// 時計が kome の時刻より遅れているときは、追いつくまで進めない。
+    ///
+    /// # 契約
+    /// - 前: 錠の中で呼ぶ @caller
+    /// - 拒む: kome の失敗は `Kernel`
+    /// - 後: kome の時刻が `now` 以上で、`now` までの期限が残っていない (時計が遅れていれば何もしない)。期限が来たとき真 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving)
+    /// - 変える: state.kernel
+    /// - 失敗: 変えうる state.kernel — 区切った途中で失敗しうる。呼んだ worker はホストを閉じる
+    fn fire_due(&self, state: &mut State<C, P>, now: Instant) -> Result<bool, HostFault> {
+        let mut fired = false;
         if now >= state.kernel.now() {
             loop {
                 let advanced = state.kernel.advance(now)?;
-                changed |= advanced.fired() != 0;
+                fired |= advanced.fired() != 0;
                 if !advanced.more() {
                     break;
                 }
             }
         }
+        Ok(fired)
+    }
+
+    /// kome が外へ頼んだ仕事を、残りが無くなるまで処理する。一つでも処理したとき真。
+    ///
+    /// # 契約
+    /// - 前: 錠の中で呼ぶ @caller
+    /// - 拒む: kome か Personality の失敗は `Kernel`。名指しの worker が無ければ `NoWorker`
+    /// - 後: 頼まれた仕事が残っていない。割り込みは名指しの worker の置き場へ、他は Personality へ渡した。一つでも処理したとき真 @test(a_deadline_set_by_an_effect_at_the_current_time_fires_before_the_host_returns) @test(a_thread_ended_while_not_running_leaves_no_context_behind)
+    /// - 変える: state.kernel, state.contexts, state.personality
+    /// - 失敗: 変えうる state.kernel, state.contexts, state.personality — 仕事を途中まで処理した後に失敗しうる。呼んだ worker はホストを閉じる
+    fn drain_effects(&self, state: &mut State<C, P>) -> Result<bool, HostFault> {
+        let mut drained = false;
         while let Some(effect) = state.kernel.poll_effect() {
-            changed = true;
+            drained = true;
             if let Effect::Interrupt { worker, run, .. } = effect {
-                let wanted = usize::try_from(worker.get()).ok().and_then(|at| self.inner.interrupts.get(at));
-                wanted.ok_or(HostFault::NoWorker)?.ask(run);
+                self.slot(worker)?.ask(run);
                 continue;
             }
             if let Effect::ThreadExited { thread, .. } = effect {
@@ -347,11 +397,7 @@ impl<C, P: Personality<C>> Host<C, P> {
             }
             state.personality.effect(&mut state.kernel, effect)?;
         }
-        if !state.closed && state.personality.finished() {
-            state.closed = true;
-            changed = true;
-        }
-        Ok(changed)
+        Ok(drained)
     }
 
     /// 状態を変えた後に、起きる理由のある者だけを起こす。`before` は変える前の最も近い期限。
@@ -472,12 +518,14 @@ impl<C, P: Personality<C>> Host<C, P> {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、名指しの worker が無ければ `NoWorker` @test(a_failing_worker_closes_the_host_for_the_others)
+    /// - 拒む: `worker` がこのホストの worker の数以上なら、何も変えずに `NoWorker` @test(every_entry_refuses_a_worker_the_host_does_not_have)。kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、割り込みの名指しの worker が無ければ `NoWorker` @test(a_failing_worker_closes_the_host_for_the_others)
     /// - 後: ホストが閉じるまで、貸されたスレッドを `executor` で実行して返す @test(workers_run_every_thread_to_its_end) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
     /// - 変える: executor, self.inner
     /// - 失敗: 変えうる executor, self.inner — ゲストを実行した後に失敗しうる。ホストを閉じ、他の worker も戻る @test(a_failing_worker_closes_the_host_for_the_others)
     /// - 順序: 取りこぼした通知や二重の実行は起こらない @test(two_workers_share_one_thread) @test(two_workers_run_two_threads_to_their_ends)
     pub fn work<E: Executor<Context = C>>(&self, worker: WorkerId, executor: &mut E) -> Result<(), HostFault> {
+        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。
+        self.slot(worker)?;
         let result = self.work_until_closed(worker, executor);
         if result.is_err() {
             // 錠が壊れていても、待っている全員を起こす。

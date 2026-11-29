@@ -148,7 +148,7 @@ fn the_generator_reaches_every_quota() {
     for seed in 0..200 {
         reached.extend(drive(&noise(seed, 3000)).unwrap().reached.into_iter().filter(|tag| tag.starts_with("quota:")));
     }
-    assert_eq!(reached, BTreeSet::from(["quota:threads", "quota:ios", "quota:mapped"]));
+    assert_eq!(reached, BTreeSet::from(["quota:threads", "quota:ios", "quota:mapped", "quota:mappings", "quota:mappings-kept", "quota:whole-protect"]));
 }
 
 /// ゲストのアドレスでの読み書きが空回りしていないこと: 書き込み、読み出し、ページの境界をまたぐ

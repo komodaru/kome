@@ -328,6 +328,36 @@ quota! {
     mapped_bytes / with_mapped_bytes: u64;
 }
 
+/// 数の上限。中の数は読めず、比べられるのは操作の前後の数 ([`Ceiling::refuses`]) だけである。
+///
+/// 割り当ては使用量より下げてもよく、既にあるものは取り上げない。そのため上限は「操作の後の数」と
+/// 比べるのではなく、数を増やす操作にだけ当てる (レビュー cfdfa0a §1.3)。後の数だけと比べる書き方は、
+/// 中の数を読めないので書けない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ceiling(u32);
+
+impl Ceiling {
+    /// Kani の証明だけが、任意の上限から作る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 上限 `limit` @kani(a_ceiling_refuses_only_growth_past_it)
+    #[cfg(kani)]
+    pub(crate) const fn of(limit: u32) -> Ceiling {
+        Ceiling(limit)
+    }
+
+    /// 数を `before` から `after` に変える操作を、この上限で拒むか。増やす操作で、後の数が上限を
+    /// 超えるときだけ拒む。同じか減らす操作は、上限が今の数より小さくても拒まない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `after > before` かつ `after` が上限を超えるときだけ真 @test(a_lowered_mapping_quota_refuses_only_growth) @kani(a_ceiling_refuses_only_growth_past_it)
+    pub(crate) fn refuses(self, before: usize, after: usize) -> bool {
+        after > before && u64::try_from(after).unwrap_or(u64::MAX) > u64::from(self.0)
+    }
+}
+
 impl Kernel {
     /// プロセスへの割り当てを変える。変える前の値を返す。
     ///
@@ -397,9 +427,9 @@ impl Kernel {
     /// # 契約
     /// - 前: なし
     /// - 後: 状態全体の上限と、プロセスの割り当ての小さい方 (プロセスが無ければ状態全体の上限) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
-    pub(crate) fn mappings_limit(&self, process: ProcessId) -> u32 {
+    pub(crate) fn mappings_limit(&self, process: ProcessId) -> Ceiling {
         let quota = self.processes.get(process).map_or(u32::MAX, |entry| entry.quota.mappings);
-        self.limits.mappings().min(quota)
+        Ceiling(self.limits.mappings().min(quota))
     }
 
     /// プロセスと、その終了時に数が 1 になる資源を作る。

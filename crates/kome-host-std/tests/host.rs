@@ -438,3 +438,97 @@ fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {
         .unwrap();
     }
 }
+
+/// Effect を受け取るたびに、今の時刻にタイマを設定する Personality (レビュー cfdfa0a §1.2 の再現)。
+struct ArmOnExit {
+    /// 設定するタイマ。終了したスレッドの順に一つずつ使う。
+    timers: Vec<kome::TimerId>,
+    /// 今より後へ設定するタイマの番号 (それより前は今の時刻)。
+    later_from: usize,
+}
+
+impl Personality<support::Guest> for ArmOnExit {
+    fn stopped(&mut self, _kernel: &mut Kernel, _contexts: &mut Contexts<support::Guest>, _ran: &Ran) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn effect(&mut self, kernel: &mut Kernel, effect: Effect) -> Result<(), Error> {
+        if let Effect::ThreadExited { .. } = effect
+            && let Some(timer) = self.timers.pop()
+        {
+            let due = if self.timers.len() >= self.later_from { kernel.now() } else { Instant::from_nanos(kernel.now().nanos().saturating_add(1000)) };
+            kernel.arm_timer(timer, due, None)?;
+        }
+        Ok(())
+    }
+}
+
+/// `exits` 本のスレッドを外から終了させ、そのたびに Effect の処理が今の時刻 (`now` 本) か後の
+/// 時刻のタイマを設定する。`with` が戻った時には、今の時刻のタイマが全て処理されている。
+/// `with` が戻った後の状態: 最も近い期限、通知先の数、kome の時刻。
+struct Left {
+    next: Option<Instant>,
+    count: Result<u64, Error>,
+    now: Instant,
+}
+
+fn arm_from_effects(exits: usize, now: usize, page: PageSize) -> Result<Left, HostFault> {
+    let at = Instant::from_nanos(0);
+    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1))?;
+    let (process, _) = kernel.create_process(AddrWidth::Bits32, page)?;
+    let object = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 64))?;
+    let timers = (0..exits).map(|_| kernel.create_timer(process, object)).collect::<Result<Vec<_>, _>>()?;
+    let threads = (0..exits).map(|_| kernel.create_thread(process, Start::Ready).map(|made| made.0)).collect::<Result<Vec<_>, _>>()?;
+    // 最後のスレッドが終わるとプロセスも終わり、タイマが無くなる。終わらせないスレッドを一本残す。
+    kernel.create_thread(process, Start::Ready)?;
+    let personality = ArmOnExit { timers, later_from: exits.saturating_sub(now) };
+    let host: Host<support::Guest, ArmOnExit> = Host::new(kernel, personality, 1, Clock::manual(at).0);
+    host.with(|state| threads.iter().try_for_each(|thread| state.kernel.terminate_thread(*thread, kome::ExitCode::new(1))))??;
+    host.with(|state| Left { next: state.kernel.next_deadline(), count: state.kernel.signal_count(object), now: state.kernel.now() })
+}
+
+/// Effect の処理の中で設定された今の時刻のタイマも、`with` が戻る前に処理する。
+#[test]
+fn a_deadline_set_by_an_effect_at_the_current_time_fires_before_the_host_returns() {
+    let Left { next, count, now } = arm_from_effects(1, 1, PageSize::new(4096).unwrap()).unwrap();
+    assert_eq!(next, None);
+    assert_eq!(count, Ok(1));
+    assert_eq!(now, Instant::from_nanos(0));
+}
+
+/// 何本のスレッドが終わり、そのうち何本が今の時刻のタイマを設定しても、戻った時には今の時刻の
+/// 期限が残っておらず、今の時刻のタイマの数だけ通知が来ている。後の時刻のタイマは残る。
+/// 小さな範囲の全ての組み合わせを試す。
+#[test]
+fn deadlines_set_by_effects_never_outlive_the_call() {
+    for exits in 1usize..8 {
+        for now in 0..=exits {
+            let Left { next, count, now: at } = arm_from_effects(exits, now, PageSize::new(4096).unwrap()).unwrap();
+            assert!(next.is_none_or(|due| due > at), "{exits} {now}: {next:?} at {at:?}");
+            assert_eq!(next.is_some(), now < exits, "{exits} {now}");
+            assert_eq!(count, Ok(u64::try_from(now).unwrap()), "{exits} {now}");
+        }
+    }
+}
+
+/// worker の番号を確かめる全ての入口が、ホストに無い番号を同じく拒む (レビュー cfdfa0a §1.6)。
+#[test]
+fn every_entry_refuses_a_worker_the_host_does_not_have() {
+    for workers in 1..4u32 {
+        let (host, _, _) = support::host(workers, 1, 0, clock());
+        for id in [workers, workers.saturating_add(1), 99, u32::MAX] {
+            let worker = WorkerId::new(id);
+            assert_eq!(host.interrupt(worker).err(), Some(HostFault::NoWorker));
+            assert_eq!(host.work(worker, &mut support::Stepper), Err(HostFault::NoWorker));
+            // 拒んだ入口はホストを閉じず、何も進めない。
+            host.with(|state| {
+                assert_eq!(state.contexts.len(), 1);
+                state.kernel.audit().unwrap();
+            })
+            .unwrap();
+        }
+        for id in 0..workers {
+            assert!(host.interrupt(WorkerId::new(id)).is_ok());
+        }
+    }
+}

@@ -173,6 +173,19 @@ struct Waiting {
     deadline: Deadline,
 }
 
+/// 自分で設定したプロセスへの割り当て。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Share {
+    threads: u32,
+    ios: u32,
+    mapped: u64,
+    mappings: u32,
+}
+
+impl Share {
+    const UNLIMITED: Share = Share { threads: u32::MAX, ios: u32::MAX, mapped: u64::MAX, mappings: u32::MAX };
+}
+
 struct Sim {
     k: Kernel,
     probe: Probe,
@@ -197,7 +210,7 @@ struct Sim {
     since: BTreeMap<ThreadId, usize>,
     steps: usize,
     /// 自分で設定した、プロセスへの割り当て (スレッドの数、I/O 要求の数、実体つきのバイト数)。
-    quotas: BTreeMap<ProcessId, (u32, u32, u64)>,
+    quotas: BTreeMap<ProcessId, Share>,
     /// I/O 要求を作ったプロセス。
     io_owner: BTreeMap<IoId, ProcessId>,
     /// 登録中の待機。
@@ -581,8 +594,59 @@ impl Sim {
     }
 
     /// 自分で設定した割り当て。設定していなければ、割り当てなし。
-    fn share(&self, process: ProcessId) -> (u32, u32, u64) {
-        self.quotas.get(&process).copied().unwrap_or((u32::MAX, u32::MAX, u64::MAX))
+    fn share(&self, process: ProcessId) -> Share {
+        self.quotas.get(&process).copied().unwrap_or(Share::UNLIMITED)
+    }
+
+    /// マッピングの数を変えうる操作の結果 `result` が、マッピング数の割り当てに合っているか (レビュー cfdfa0a §1.3)。
+    /// `before` は操作の前の数。受理したなら、数が増えたときだけ割り当てに収まっている。Mappings で拒んだなら、
+    /// 割り当てを外した写しで同じ操作 (`redo`) をすると数が増え、その数が割り当てを超える (増やさない操作を、
+    /// 下げた割り当てだけを理由に拒んでいない)。
+    fn mappings_within(
+        &mut self,
+        process: ProcessId,
+        before: Option<usize>,
+        result: Result<(), Error>,
+        redo: impl FnOnce(&mut Kernel) -> Result<(), Error>,
+    ) -> Result<(), String> {
+        let Some(before) = before else { return Ok(()) };
+        let quota = u64::from(self.share(process).mappings);
+        let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        match result {
+            Ok(()) => {
+                let after = self.k.mapping_count(process).map_err(|error| format!("{error:?}"))?;
+                if after > before && wide(after) > quota {
+                    return Err(format!("マッピング数の割り当て {quota} を超えて {before} から {after} に増やす操作を受理した"));
+                }
+                if after <= before && wide(before) > quota {
+                    self.reached.insert("quota:mappings-kept");
+                }
+                Ok(())
+            }
+            Err(Error::Exhausted(Resource::Mappings)) => {
+                // 写しを復元できるのは、実行権も I/O も外に無いときだけ。
+                if !(self.held.is_empty() && self.in_flight.is_empty()) {
+                    return Ok(());
+                }
+                let snapshot = self.k.snapshot().map_err(|error| format!("写しを取れない: {error:?}"))?;
+                let mut copy = snapshot.restore(InstanceId::new(u64::MAX)).map_err(|error| format!("写しを復元できない: {error:?}"))?;
+                let open = copy.quota(process).map_err(|error| format!("{error:?}"))?.with_mappings(u32::MAX);
+                copy.set_quota(process, open).map_err(|error| format!("{error:?}"))?;
+                match redo(&mut copy) {
+                    Ok(()) => {
+                        let after = copy.mapping_count(process).map_err(|error| format!("{error:?}"))?;
+                        if after <= before || wide(after) <= quota {
+                            return Err(format!("割り当て {quota} を理由に、マッピングの数を {before} から {after} にする操作を拒否した"));
+                        }
+                        self.reached.insert("quota:mappings");
+                        Ok(())
+                    }
+                    // 状態全体の上限に当たったか、数を確かめた後の別の理由で拒まれる (どちらでも受理はされない)。
+                    Err(_) => Ok(()),
+                }
+            }
+            Err(_) => Ok(()),
+        }
     }
 
     /// 作る操作の結果が、割り当て `quota` と今の使用量 `used` (作った後の量は `after`) に合っているか。
@@ -852,6 +916,53 @@ impl Sim {
 
     /// 権限を変えた範囲とその両隣に、一つにまとめられる項目が分かれたまま残っていないか。
     /// 変更を繰り返しても、項目の数は見え方の違いの数を超えない。
+    /// `process` の `first` ページから `count` ページの権限を `perm` に変え、モデルと照合する。
+    fn protect_step(&mut self, process: ProcessId, first: u64, count: u64, perm: Perm) -> Result<Outcome, String> {
+        let prot = prot_of(perm);
+        let range = pages(first, count).ok_or("範囲")?;
+        let coverable = self.spaces.get(&process).is_some_and(|space| space.all_backed(first, count));
+        let before = self.k.map_generation(process);
+        let pending = self.k.pending_effects();
+        let count_before = self.k.mapping_count(process).ok();
+        let result = protect_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, prot);
+        self.mappings_within(process, count_before, result.map(|_| ()), |k| k.protect(process, range, prot).map(|_| ()))?;
+        Ok(match result {
+            Ok(_) if !coverable => {
+                return Err(format!("実体の無い部分を含む範囲の権限変更を受理した: {range:?}"));
+            }
+            Err(Error::Refused(Refusal::NotMapped | Refusal::NotBacked)) if coverable => {
+                return Err(format!("モデルではすべて実体のある範囲を拒否した: {range:?}"));
+            }
+            Ok(generation) => {
+                let space = self.spaces.get_mut(&process).ok_or("モデル")?;
+                let (changed, lost) = space.protect(first, count, perm);
+                // 何も変わらない変更は世代を進めない。変わる変更は進める。
+                if (Ok(generation) != before) != changed {
+                    return Err(format!("権限の変更 (変化 {changed}) の前後の世代: {before:?} → {generation:?}"));
+                }
+                // 権限が減らない変更は、実行中のスレッドへ中断を要求しない。
+                if !lost && self.k.pending_effects() != pending {
+                    return Err(format!("権限が減らない変更で Effect が出た: {range:?}"));
+                }
+                if changed {
+                    self.check_merged(process, first, count)?;
+                }
+                self.space_changed(process, lost)?;
+                Outcome::Accepted
+            }
+            Err(error) => Outcome::Refused(error),
+        })
+    }
+
+    /// `page` を含むマッピングが全て実体つきなら、その最初のページとページ数。
+    fn whole_backed_mapping(&self, process: ProcessId, page: u64) -> Option<(u64, u64)> {
+        let mapping = self.k.mapping_at(process, GuestAddr::new(page.saturating_mul(PAGE))).ok()??;
+        let range = mapping.range();
+        let first = range.start().get() / PAGE;
+        let count = (range.last().get() / PAGE).checked_sub(first)?.checked_add(1)?;
+        self.spaces.get(&process).is_some_and(|space| space.all_backed(first, count)).then_some((first, count))
+    }
+
     fn check_merged(&self, process: ProcessId, first: u64, count: u64) -> Result<(), String> {
         let model = self.spaces.get(&process).ok_or("モデル")?;
         let mut from = GuestAddr::new(0);
@@ -911,7 +1022,7 @@ impl Sim {
                 let live = self.threads.iter().filter(|thread| self.k.process_of(**thread) == Ok(process)).count();
                 let after = u64::try_from(live).map_err(|e| e.to_string())?.saturating_add(1);
                 let made = self.loud("create_thread", |k| k.create_thread(process, start));
-                self.within(made.map(|_| ()), Resource::ProcessThreads, after, u64::from(self.share(process).0), "quota:threads")?;
+                self.within(made.map(|_| ()), Resource::ProcessThreads, after, u64::from(self.share(process).threads), "quota:threads")?;
                 match made {
                     Ok((thread, exit)) => {
                         fresh(&self.gone_threads, thread)?;
@@ -1181,7 +1292,7 @@ impl Sim {
                 let live = self.io_owner.iter().filter(|(io, owner)| **owner == process && self.k.io_phase(**io).is_ok()).count();
                 let after = u64::try_from(live).map_err(|e| e.to_string())?.saturating_add(1);
                 let made = self.loud("prepare_io", |k| k.prepare_io(process, links));
-                self.within(made.map(|_| ()), Resource::ProcessIos, after, u64::from(self.share(process).1), "quota:ios")?;
+                self.within(made.map(|_| ()), Resource::ProcessIos, after, u64::from(self.share(process).ios), "quota:ios")?;
                 match made {
                     Ok(io) => {
                         self.ios.push(io);
@@ -1384,11 +1495,13 @@ impl Sim {
                 };
                 let range = pages(first, count).ok_or("範囲")?;
                 let overlap = self.spaces.get(&process).is_some_and(|space| space.any(first, count));
+                let count_before = self.k.mapping_count(process).ok();
                 let result = map_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, map_source, prot);
+                self.mappings_within(process, count_before, result.map(|_| ()), |k| k.map(process, range, map_source, prot).map(|_| ()))?;
                 if source.is_some() {
                     let used = self.spaces.get(&process).map_or(0, Pages::backed_pages);
                     let after = used.saturating_add(count).saturating_mul(PAGE);
-                    self.within(result.map(|_| ()), Resource::MappedBytes, after, self.share(process).2, "quota:mapped")?;
+                    self.within(result.map(|_| ()), Resource::MappedBytes, after, self.share(process).mapped, "quota:mapped")?;
                 }
                 match result {
                     Ok(_) if overlap => return Err(format!("MEM-2: 重なる範囲へのマッピングを受理した: {range:?}")),
@@ -1408,7 +1521,10 @@ impl Sim {
                 let Some(process) = r.prefer(&self.processes, self.alive()) else { return Ok(Outcome::Skipped) };
                 let (first, count) = (r.below(PAGES), r.below(6).saturating_add(1));
                 let range = pages(first, count).ok_or("範囲")?;
-                match unmap_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range) {
+                let count_before = self.k.mapping_count(process).ok();
+                let result = unmap_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range);
+                self.mappings_within(process, count_before, result.map(|_| ()), |k| k.unmap(process, range).map(|_| ()))?;
+                match result {
                     Ok(bytes) => {
                         let space = self.spaces.get_mut(&process).ok_or("モデルに無いプロセスの unmap を受理した")?;
                         let (removed, backed) = space.unmap(first, count);
@@ -1424,37 +1540,7 @@ impl Sim {
             48..=50 => {
                 let Some((process, first, count)) = self.process_and_pages(r) else { return Ok(Outcome::Skipped) };
                 let perm = Perm::from_bits(r.byte() & 7);
-                let prot = prot_of(perm);
-                let range = pages(first, count).ok_or("範囲")?;
-                let coverable = self.spaces.get(&process).is_some_and(|space| space.all_backed(first, count));
-                let before = self.k.map_generation(process);
-                let pending = self.k.pending_effects();
-                match protect_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, prot) {
-                    Ok(_) if !coverable => {
-                        return Err(format!("実体の無い部分を含む範囲の権限変更を受理した: {range:?}"));
-                    }
-                    Err(Error::Refused(Refusal::NotMapped | Refusal::NotBacked)) if coverable => {
-                        return Err(format!("モデルではすべて実体のある範囲を拒否した: {range:?}"));
-                    }
-                    Ok(generation) => {
-                        let space = self.spaces.get_mut(&process).ok_or("モデル")?;
-                        let (changed, lost) = space.protect(first, count, perm);
-                        // 何も変わらない変更は世代を進めない。変わる変更は進める。
-                        if (Ok(generation) != before) != changed {
-                            return Err(format!("権限の変更 (変化 {changed}) の前後の世代: {before:?} → {generation:?}"));
-                        }
-                        // 権限が減らない変更は、実行中のスレッドへ中断を要求しない。
-                        if !lost && self.k.pending_effects() != pending {
-                            return Err(format!("権限が減らない変更で Effect が出た: {range:?}"));
-                        }
-                        if changed {
-                            self.check_merged(process, first, count)?;
-                        }
-                        self.space_changed(process, lost)?;
-                        Outcome::Accepted
-                    }
-                    Err(error) => Outcome::Refused(error),
-                }
+                self.protect_step(process, first, count, perm)?
             }
             51 => {
                 // 写しを取り、別の実行インスタンスとして復元して、以後はそちらを動かす。
@@ -1680,13 +1766,32 @@ impl Sim {
                     1 => 4 * PAGE,
                     _ => u64::MAX,
                 };
-                let quota = Quota::UNLIMITED.with_threads(threads).with_ios(ios).with_mapped_bytes(mapped);
+                // マッピングの数は、今の数の前後か、それより下に設定することが多い (下げた後の分割・結合・属性の変更を通す)。
+                let used = self.k.mapping_count(process).ok().and_then(|count| u32::try_from(count).ok()).unwrap_or(0);
+                let mappings = match r.below(5) {
+                    0 => used.saturating_sub(1).max(1),
+                    1 => used.max(1),
+                    2 => 1,
+                    3 => used.saturating_add(1),
+                    _ => u32::MAX,
+                };
+                let quota = Quota::UNLIMITED.with_threads(threads).with_ios(ios).with_mapped_bytes(mapped).with_mappings(mappings);
                 match self.quiet("set_quota", |k| k.set_quota(process, quota)) {
                     Ok(previous) => {
-                        if (previous.threads(), previous.ios(), previous.mapped_bytes()) != self.share(process) {
+                        let had = Share { threads: previous.threads(), ios: previous.ios(), mapped: previous.mapped_bytes(), mappings: previous.mappings() };
+                        if had != self.share(process) {
                             return Err(format!("変える前の割り当てが {previous:?}、自分で設定した値は {:?}", self.share(process)));
                         }
-                        self.quotas.insert(process, (threads, ios, mapped));
+                        self.quotas.insert(process, Share { threads, ios, mapped, mappings });
+                        // 下げた割り当ての下で、あるマッピング全体の権限を変える。数を増やさない (結合で減りうる)
+                        // ので、割り当てを理由に拒んではならない (レビュー cfdfa0a §1.3)。
+                        if let Some((first, count)) = self.whole_backed_mapping(process, r.below(PAGES)) {
+                            let perm = Perm::from_bits(r.byte() & 7);
+                            if let Outcome::Refused(Error::Exhausted(Resource::Mappings)) = self.protect_step(process, first, count, perm)? {
+                                return Err(format!("数を増やさない、ページ {first} からの {count} ページ全体の権限の変更を割り当て {mappings} で拒否した"));
+                            }
+                            self.reached.insert("quota:whole-protect");
+                        }
                         Outcome::Accepted
                     }
                     Err(error) => Outcome::Refused(error),

@@ -18,7 +18,7 @@ use crate::id::{Arena, IoId, kind};
 use crate::ipc::ChannelSpec;
 use crate::io::{HostError, IoEmit, IoEvent, IoOutcome, IoState, io_step};
 use crate::mem::{MemFault, MemFaultKind};
-use crate::process::ExitCode;
+use crate::process::{Ceiling, ExitCode};
 use crate::runq::lent_before;
 use crate::sched::{Budget, Next, Priority, Stop, after_stop, stop_allowed};
 use crate::time::{Duration, Instant, Period};
@@ -476,4 +476,18 @@ fn a_code_page_is_the_one_granule_that_holds_the_byte() {
     let other: u64 = kani::any();
     let same = page_base(granule, other) == at;
     assert!(same == (other >= at && other - at < granule.bytes()));
+}
+
+/// 数の上限は、数を増やして上限を超える操作だけを拒む。上限を今の数より下げても、同じか減らす操作は拒まない。
+#[kani::proof]
+fn a_ceiling_refuses_only_growth_past_it() {
+    let limit: u32 = kani::any();
+    let before: usize = kani::any();
+    let after: usize = kani::any();
+    let refused = Ceiling::of(limit).refuses(before, after);
+    let past = u128::try_from(after).is_ok_and(|after| after > u128::from(limit));
+    assert_eq!(refused, after > before && past);
+    if after <= before {
+        assert!(!refused);
+    }
 }

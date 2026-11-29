@@ -563,7 +563,7 @@ impl Kernel {
         if !lookup::free_at(space.maps.as_slice(), place, last) {
             return Err(Error::Refused(Refusal::Overlap));
         }
-        if u64::try_from(space.maps.len()).unwrap_or(u64::MAX) >= u64::from(self.mappings_limit(process)) {
+        if self.mappings_limit(process).refuses(space.maps.len(), space.maps.len().saturating_add(1)) {
             return Err(Error::Exhausted(Resource::Mappings));
         }
         let generation = space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
@@ -619,6 +619,7 @@ impl Kernel {
         let mut cut_bytes = 0u64;
         let mut cut_backed = 0u32;
         let mut split = false;
+        let mut removed = 0usize;
         for mapping in space.maps.iter().skip(first).take_while(|mapping| mapping.start <= last) {
             let from = mapping.start.max(start);
             let to = mapping.last.min(last);
@@ -626,6 +627,9 @@ impl Kernel {
             bytes = bytes.saturating_add(piece).saturating_add(1);
             if mapping.start < start && mapping.last > last {
                 split = true;
+            }
+            if mapping.start >= start && mapping.last <= last {
+                removed = removed.saturating_add(1);
             }
             if let Some(backing) = mapping.backing() {
                 cut_bytes = cut_bytes
@@ -645,7 +649,8 @@ impl Kernel {
         }
         let generation = space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
         let backed = space.backed.checked_sub(cut_bytes).ok_or(Error::Broken(Invariant::MemLayout))?;
-        if split && u64::try_from(space.maps.len()).unwrap_or(u64::MAX) >= u64::from(self.mappings_limit(process)) {
+        let count = space.maps.len().saturating_add(usize::from(split)).saturating_sub(removed);
+        if self.mappings_limit(process).refuses(space.maps.len(), count) {
             return Err(Error::Exhausted(Resource::Mappings));
         }
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
@@ -783,7 +788,7 @@ impl Kernel {
             merges = merges.saturating_add(usize::from(piece.continues_into(after)));
         }
         let count = space.maps.len().saturating_add(extra).saturating_sub(merges);
-        if u64::try_from(count).unwrap_or(u64::MAX) > u64::from(self.mappings_limit(process)) {
+        if self.mappings_limit(process).refuses(space.maps.len(), count) {
             return Err(Error::Exhausted(Resource::Mappings));
         }
         let generation = space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;

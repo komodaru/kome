@@ -178,6 +178,11 @@ impl Personality<Actor> for Town {
                     WaitOutcome::Signaled { .. } => "wait:signaled",
                     WaitOutcome::AllSignaled | WaitOutcome::Interrupted => "wait:other",
                 });
+                if outcome == WaitOutcome::TimedOut {
+                    // Effect の処理の中から、今の時刻のタイマを設定する (レビュー cfdfa0a §1.2)。
+                    kernel.arm_timer(self.bell, kernel.now(), None)?;
+                    self.seen.insert("effect:ring");
+                }
                 kernel.continue_thread(thread)
             }
             Effect::ThreadExited { thread, code, .. } => {
@@ -453,6 +458,7 @@ fn any_schedule_of_the_storm_runs_every_thread_to_its_end() {
     let all = [
         "call:open",
         "call:ring",
+        "effect:ring",
         "meddle:kill",
         "meddle:nudge",
         "meddle:pause",
