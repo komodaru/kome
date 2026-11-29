@@ -157,7 +157,7 @@ impl Kernel {
     /// - 拒む: 上限が 0 か最初の数が上限を超えれば `Refused(BadSignalSpec)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。保持の割り当て・資源の表・`Effect` の席が尽きれば `Exhausted(..)` @test(spec_must_be_consistent) @test(limits_are_refusals)
     /// - 後: `process` が一つ保持する、数が最初の数の新しい資源を返す @test(a_satisfied_wait_does_not_register)
     /// - 変える: self.objects, self.processes, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(a_full_effect_queue_refuses_before_accepting)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(a_full_effect_queue_refuses_before_accepting) @frame
     /// - 順序: 資源は保持と固定が全て外れたときに一度だけ `ObjectReclaimed` を出して消える @test(a_closed_object_lives_until_its_waiters_leave)
     /// - 不変: 保持の数と保持者の数が一致する @inv(OBJ-1) @inv(FX-1)
     pub fn create_object(&mut self, process: ProcessId, spec: SignalSpec) -> Result<ObjectId, Error> {
@@ -182,7 +182,7 @@ impl Kernel {
     /// - 拒む: `object` か `process` が生きていなければ `Stale`/`Foreign`。保持の数が `u32` を超えれば `Refused(HoldOverflow)`。`process` の割り当てが尽きれば `Exhausted(..)`
     /// - 後: `process` の保持と資源の保持の数が一つずつ増える @test(exit_signal_outlives_the_thread_while_someone_holds_it)
     /// - 変える: self.objects, self.processes
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: なし
     /// - 不変: 保持の数と保持者の数が一致する @inv(OBJ-1)
     pub fn retain_object(&mut self, process: ProcessId, object: ObjectId) -> Result<(), Error> {
@@ -202,7 +202,7 @@ impl Kernel {
     /// - 拒む: `object` か `process` が生きていなければ `Stale`/`Foreign`。`process` が `object` を保持していなければ `Refused`
     /// - 後: 保持が一つ減る。保持も固定も無くなれば資源を破棄し、`ObjectReclaimed` を出す @test(a_closed_object_lives_until_its_waiters_leave)
     /// - 変える: self.objects, self.processes, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 待機者がいる間は固定が残るので、破棄は待機者が去った後になる @test(a_closed_object_lives_until_its_waiters_leave)
     /// - 不変: 使用中の資源を破棄しない @inv(OBJ-1) @inv(FX-1)
     pub fn release_object(&mut self, process: ProcessId, object: ObjectId) -> Result<(), Error> {
@@ -219,7 +219,7 @@ impl Kernel {
     /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`。kome が数を決める資源なら `Refused(DrivenObject)`。新しい数が上限を超えれば `Refused(SignalOverflow)` @test(limits_are_refusals)
     /// - 後: 変更前の数を返し、数を変え、成立した待機を登録順に確定する @test(waiters_are_woken_in_registration_order) @test(wait_all_takes_everything_at_once_or_nothing)
     /// - 変える: self.objects, self.threads, self.due, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 成立した待機は登録順に起きる @test(waiters_are_woken_in_registration_order)
     /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2) @inv(WAIT-1)
     pub fn signal(&mut self, object: ObjectId, op: SignalOp) -> Result<u64, Error> {

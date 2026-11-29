@@ -278,7 +278,7 @@ impl Kernel {
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused(ProcessExiting)`。I/O の数が割り当てを超えれば `Exhausted(ProcessIos)`。資源が生きていないか通知先にできなければ拒み、固定の数が溢れれば `Exhausted(Pins)`。表か `Effect` の席が取れなければ `Exhausted(..)` @test(process_exit_drains_in_flight_io_before_reclaim) @test(limits_are_refusals)
     /// - 後: 準備中の要求を返し、対象と通知先を一度ずつ固定し、開始と取消の席を予約する @test(io_keeps_its_target_and_notify_alive) @test(distinct_io_links_are_pinned_once_each)
     /// - 変える: self.ios, self.objects, self.processes, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 要求は回収されるまで対象と通知先を破棄させない @test(io_keeps_its_target_and_notify_alive)
     /// - 不変: 固定は実際の固定者の数と一致し、席は出す `Effect` と一致する @inv(OBJ-1) @inv(FX-1)
     pub fn prepare_io(&mut self, process: ProcessId, links: IoLinks) -> Result<IoId, Error> {
@@ -317,7 +317,7 @@ impl Kernel {
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`、準備中でなければ `Refused(..)` @test(completion_is_accepted_only_while_in_flight)
     /// - 後: 発行済みになり、予約した席で `IoSubmit` を出す @test(completion_wakes_the_waiter_only_after_publication)
     /// - 変える: self.ios, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: `IoSubmit` は一つの要求に一度だけ出る @lean(an_io_is_submitted_at_most_once)
     /// - 不変: 終端は一度だけ確定する @inv(IO-1) @inv(FX-1)
     pub fn issue_io(&mut self, io: IoId) -> Result<(), Error> {
@@ -331,7 +331,7 @@ impl Kernel {
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`、確定済みなら `Refused(IoSettled)` @test(cancel_after_issue_is_a_request_not_an_outcome)
     /// - 後: 準備中なら取消として確定して `Withdrawn`、発行済みなら `IoCancel` を出して `Requested`、取消要求済みなら `AlreadyRequested` @test(cancel_after_issue_is_a_request_not_an_outcome)
     /// - 変える: self.ios, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 取消は要求で、その後に正常完了することがある。`IoCancel` は一度だけ出る @lean(a_cancel_reaches_the_host_at_most_once) @tla(IoLifecycle:SettlesOnce)
     /// - 不変: 終端は一度だけ確定する @inv(IO-1) @inv(FX-1)
     pub fn cancel_io(&mut self, io: IoId) -> Result<CancelReply, Error> {
@@ -356,7 +356,7 @@ impl Kernel {
     /// - 拒む: 別のインスタンスの通知なら `Foreign`、回収済みなら `Stale`、発行していないか確定済みなら `Refused(..)` @test(a_second_or_late_or_foreign_completion_changes_nothing)
     /// - 後: 終端を確定する。持ち主が終端待ちなら要求を回収して `Orphaned`、そうでなければ `Held` @test(completion_wakes_the_waiter_only_after_publication) @test(process_exit_drains_in_flight_io_before_reclaim)
     /// - 変える: self.ios, self.processes, self.objects, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(a_second_or_late_or_foreign_completion_changes_nothing)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(a_second_or_late_or_foreign_completion_changes_nothing) @frame
     /// - 順序: 完了しても通知先は変えず、公開で初めて起こす @tla(IoLifecycle:NoWakeBeforeOutput)
     /// - 不変: 終端は一度だけ確定する @inv(IO-1) @inv(PROC-1)
     pub fn complete(&mut self, completion: Completion) -> Result<IoSettled, Error> {
@@ -389,7 +389,7 @@ impl Kernel {
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`、確定していないか公開済みなら `Refused(IoNotPublishable)` @test(completion_is_accepted_only_while_in_flight)
     /// - 後: 公開済みになり、確定した結果を返し、通知先があればその数を一つ増やして待機を確定する @test(completion_wakes_the_waiter_only_after_publication)
     /// - 変える: self.ios, self.objects, self.threads, self.due, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 起こされたスレッドは書き終えた結果だけを読む @tla(IoLifecycle:NoWakeBeforeOutput)
     /// - 不変: 成立した待機を残さない @inv(IO-1) @inv(WAIT-2)
     pub fn publish_io(&mut self, io: IoId) -> Result<IoOutcome, Error> {
@@ -410,7 +410,7 @@ impl Kernel {
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`、ホストの応答を待っていれば `Refused(IoInFlight)` @test(process_exit_drains_in_flight_io_before_reclaim)
     /// - 後: 要求の記録を消し、残った席と固定を返す @test(io_keeps_its_target_and_notify_alive)
     /// - 変える: self.ios, self.processes, self.objects, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: ホストの応答を待つ間は回収しない @tla(IoLifecycle:NoReleaseInFlight)
     /// - 不変: 回収した要求は何も固定しない @inv(IO-1) @inv(OBJ-1) @inv(FX-1)
     pub fn release_io(&mut self, io: IoId) -> Result<(), Error> {

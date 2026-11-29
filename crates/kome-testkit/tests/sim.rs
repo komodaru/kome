@@ -237,3 +237,22 @@ fn the_generator_reaches_every_fast_path_outcome() {
     ];
     assert_eq!(reached, BTreeSet::from(all));
 }
+
+/// 変える範囲の照合が、契約に無い欄の変化と、拒否した操作の変化を見つける。
+#[test]
+fn the_frame_check_rejects_a_field_outside_the_contract() {
+    use kome::{AddrWidth, Kernel, PageSize};
+    use kome_testkit::frame::{FRAMES, check};
+
+    let mut k = Kernel::new(kome::InstanceId::new(1), kome_testkit::sim::limits()).unwrap();
+    let before = k.snapshot().unwrap();
+    k.create_process(AddrWidth::Bits32, PageSize::new(0x1000).unwrap()).unwrap();
+    assert_eq!(check("create_process", false, &before, &k), Ok(()));
+    // set_quota の契約は processes だけを変える。objects と effects の変化は範囲の外。
+    let narrow = check("set_quota", false, &before, &k).unwrap_err();
+    assert!(narrow.contains("objects") && narrow.contains("effects"), "{narrow}");
+    // 拒否した操作は何も変えてはならない。
+    assert!(check("create_process", true, &before, &k).is_err());
+    assert!(check("no_such_operation", false, &before, &k).is_err());
+    assert!(FRAMES.windows(2).all(|pair| pair[0].op < pair[1].op), "FRAMES は名前の順");
+}

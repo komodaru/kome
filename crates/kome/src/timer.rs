@@ -85,7 +85,7 @@ impl Kernel {
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`object` が生きていないか kome が数を決める資源なら拒み、固定の数が溢れれば `Exhausted(Pins)`。表が尽きれば `Exhausted(..)` @test(limits_are_refusals)
     /// - 後: `object` を固定した、止まったタイマを返す @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 変える: self.timers, self.objects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: なし
     /// - 不変: タイマの通知先は破棄されない @inv(OBJ-1)
     pub fn create_timer(&mut self, process: ProcessId, object: ObjectId) -> Result<TimerId, Error> {
@@ -106,7 +106,7 @@ impl Kernel {
     /// - 拒む: `timer` が生きていなければ `Stale`/`Foreign`、周期が `min_period` より短ければ `Refused(PeriodTooShort)`。期限の列の席が取れなければ `Exhausted(..)` @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 後: 前の設定を外し、`at` と新しい登録順で期限の列へ入る。`at` が現在以前なら次の `advance` で通知する @test(a_timer_set_in_the_past_fires_at_the_current_time) @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 変える: self.timers, self.due, self.seq
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 同じ時刻の期限は設定した順に来る @test(same_instant_deadlines_fire_in_registration_order)
     /// - 不変: 期限の列は (時刻, 登録順) の順で、タイマと一対一 @inv(TIME-1)
     pub fn arm_timer(&mut self, timer: TimerId, at: Instant, period: Option<Period>) -> Result<(), Error> {
@@ -132,7 +132,7 @@ impl Kernel {
     /// - 拒む: `timer` が生きていなければ `Stale`/`Foreign`
     /// - 後: 設定されていたかを返し、期限の列から外れる。増やした数は戻さない @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 変える: self.timers, self.due
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 止めた後は通知しない @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 不変: 期限の列はタイマと一対一 @inv(TIME-1)
     pub fn disarm_timer(&mut self, timer: TimerId) -> Result<bool, Error> {
@@ -149,7 +149,7 @@ impl Kernel {
     /// - 拒む: `timer` が生きていなければ `Stale`/`Foreign` @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 後: タイマが消え、期限の列から外れ、通知先の固定が外れる。固定も保持も無くなった資源は破棄される @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 変える: self.timers, self.due, self.objects, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: なし
     /// - 不変: 期限の列はタイマと一対一で、固定は実際の固定者の数と一致する @inv(TIME-1) @inv(OBJ-1) @inv(FX-1)
     pub fn drop_timer(&mut self, timer: TimerId) -> Result<(), Error> {
@@ -175,7 +175,7 @@ impl Kernel {
     /// - 拒む: `to` が現在より前なら `Refused(TimeReversed)` @test(a_wait_times_out_exactly_once_at_its_deadline)
     /// - 後: `to` までの期限を (時刻, 登録順) の順に処理する。待機は時間切れで確定し、タイマは通知して周期があれば次回を登録する。目安の数に達したら同じ時刻を処理し終えて `more` を真で返し、そうでなければ時刻が `to` になる @test(splitting_an_advance_changes_no_outcome) @test(a_long_jump_returns_after_a_bounded_amount_of_work) @test(a_period_that_leaves_the_time_range_stops_the_timer) @kani(a_period_moves_the_deadline_forward)
     /// - 変える: self.now, self.due, self.seq, self.timers, self.threads, self.objects, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 時刻は減らず、同じ時刻の期限は一度の呼び出しの中で全て処理する @test(deadlines_of_one_instant_are_never_split) @test(same_instant_deadlines_fire_in_registration_order)
     /// - 不変: 期限の列は (時刻, 登録順) の順で、成立した待機を残さない @inv(TIME-1) @inv(WAIT-1) @inv(WAIT-2) @inv(FX-1)
     pub fn advance(&mut self, to: Instant) -> Result<Advanced, Error> {

@@ -335,7 +335,7 @@ impl Kernel {
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`
     /// - 後: 変える前の割り当てを返し、割り当てが `quota` になる。既にあるものは取り上げない @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
     /// - 変える: self.processes
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 以後の操作だけが新しい割り当てで拒まれる @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
     /// - 不変: 割り当ては使用量を変えない @inv(PROC-1)
     pub fn set_quota(&mut self, process: ProcessId, quota: Quota) -> Result<Quota, Error> {
@@ -411,7 +411,7 @@ impl Kernel {
     /// - 拒む: 表か `Effect` の席が取れなければ `Exhausted(..)` @test(limits_are_refusals)
     /// - 後: スレッドも保持も無い生きたプロセスと、誰も保持していない終了の資源を返す @test(process_is_created_run_exited_and_reclaimed)
     /// - 変える: self.processes, self.objects, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 終了の資源の破棄・`ProcessExited`・`ProcessReclaimed` の席を作るときに予約する @test(a_full_effect_queue_refuses_before_accepting)
     /// - 不変: 予約した席は出す `Effect` の数と一致する @inv(FX-1) @inv(PROC-1) @inv(OBJ-1)
     pub fn create_process(&mut self, width: AddrWidth, page: PageSize) -> Result<ProcessCreated, Error> {
@@ -444,7 +444,7 @@ impl Kernel {
     /// - 拒む: `process` が無ければ `Stale`/`Foreign`、既に終了が決まっていれば `Refused(ProcessExiting)` @test(exit_process_waits_for_running_threads_to_stop)
     /// - 後: 終了が決まる。実行中でないスレッドはここで終わり、実行中のスレッドには終了と中断を求める。スレッドが残らなければ資源を手放して `ProcessExited` を出す @test(exit_process_waits_for_running_threads_to_stop) @test(process_exit_releases_holds_and_mappings) @test(process_exit_closes_its_ends)
     /// - 変える: self.processes, self.threads, self.objects, self.ready, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 終了は一度だけで、未完了の I/O が終端してから回収する @tla(ProcessExit:ExitsOnce) @tla(ProcessExit:NoReclaimInFlight) @test(process_exit_drains_in_flight_io_before_reclaim)
     /// - 不変: 終了したプロセスは資源を持たない @inv(PROC-1) @inv(OBJ-1) @inv(MEM-1) @inv(IPC-1) @inv(FX-1)
     pub fn exit_process(&mut self, process: ProcessId, code: ExitCode) -> Result<(), Error> {

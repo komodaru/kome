@@ -131,7 +131,7 @@ impl Kernel {
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。プロセスのスレッドが割り当てに達していれば `Exhausted(ProcessThreads)`。表・実行待ちの列・`Effect` の席が取れなければ `Exhausted(..)` @test(limits_are_refusals) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
     /// - 後: `process` に属する新しいスレッドと、終了時に数が 1 になる資源を返す。`Start::Ready` なら実行待ちの列に入り、`Start::Suspended` なら停止要求を一つ持つ @test(process_is_created_run_exited_and_reclaimed) @test(suspension_combines_with_every_run_state)
     /// - 変える: self.processes, self.threads, self.objects, self.ready, self.seq, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 終了の通知 `ThreadExited` と資源の破棄の席を、作るときに予約する @test(a_full_effect_queue_refuses_before_accepting)
     /// - 不変: プロセスとスレッドの所属は相互に一致する @inv(PROC-1) @inv(RUN-2) @inv(OBJ-1) @inv(FX-1)
     pub fn create_thread(&mut self, process: ProcessId, start: Start) -> Result<ThreadCreated, Error> {
@@ -179,7 +179,7 @@ impl Kernel {
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、サービス中でなければ `Refused(NotServicing)` @test(continue_requires_a_servicing_thread)
     /// - 後: スレッドが実行待ちになり、停止要求が無ければ列の末尾に入る @test(continue_requires_a_servicing_thread) @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
     /// - 変える: self.threads, self.ready, self.seq
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 同じ優先度のスレッドは実行待ちになった順に貸す @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
     /// - 不変: 列はいま貸せるスレッドをちょうど一度ずつ含む @inv(RUN-2)
     pub fn continue_thread(&mut self, thread: ThreadId) -> Result<(), Error> {
@@ -200,7 +200,7 @@ impl Kernel {
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、停止要求の数が溢れれば `Refused(SuspendOverflow)` @test(a_foreign_id_is_refused_in_every_position)
     /// - 後: 増やす前の数を返し、停止要求が一つ増える。実行待ちなら列から外れ、実行中なら中断を一度だけ要求する @test(suspension_combines_with_every_run_state) @test(a_second_suspension_of_a_waiting_to_run_thread_only_counts)
     /// - 変える: self.threads, self.ready, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 実行中のスレッドが止まるのは実行権が返った時点 @test(each_stop_reason_decides_where_the_thread_goes)
     /// - 不変: 停止要求のあるスレッドは列に無い @inv(RUN-2) @inv(FX-1)
     pub fn suspend_thread(&mut self, thread: ThreadId) -> Result<u32, Error> {
@@ -223,7 +223,7 @@ impl Kernel {
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、停止要求が無ければ `Refused(NotSuspended)` @test(suspension_combines_with_every_run_state)
     /// - 後: 減らす前の数を返し、停止要求が一つ減る。0 になった実行待ちのスレッドは列の末尾に入る @test(suspension_combines_with_every_run_state) @test(threads_held_back_by_old_runs_return_in_their_original_order)
     /// - 変える: self.threads, self.ready, self.seq
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: なし
     /// - 不変: 列はいま貸せるスレッドをちょうど一度ずつ含む @inv(RUN-2)
     pub fn unsuspend_thread(&mut self, thread: ThreadId) -> Result<u32, Error> {
@@ -245,7 +245,7 @@ impl Kernel {
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign` @test(a_foreign_id_is_refused_in_every_position)
     /// - 後: 実行中でなければすぐ終わり、待機・列から外れ、終了の資源の数が 1 になり `ThreadExited` を出す。最後のスレッドならプロセスも同じ終了コードで終わる。実行中なら終了を要求し、中断を一度だけ求める @test(terminating_a_blocked_thread_removes_its_wait) @test(process_is_created_run_exited_and_reclaimed) @test(each_stop_reason_decides_where_the_thread_goes)
     /// - 変える: self.threads, self.processes, self.objects, self.ready, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 実行中のスレッドは実行権が返った時点で終わり、終わるのは一度だけ @test(each_stop_reason_decides_where_the_thread_goes) @tla(ProcessExit:KilledAreInterrupted)
     /// - 不変: 終了したスレッドは所属・待機・列のどこにも残らない @inv(PROC-1) @inv(WAIT-1) @inv(RUN-1) @inv(RUN-2) @inv(OBJ-1) @inv(FX-1)
     pub fn terminate_thread(&mut self, thread: ThreadId, code: ExitCode) -> Result<(), Error> {

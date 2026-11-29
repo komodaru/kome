@@ -276,6 +276,41 @@ impl Kernel {
         }
     }
 
+    /// 写し `before` を取った時から、欄ごとに変わったか (欄の名前と、変わったら `true`)。
+    ///
+    /// 操作の契約の「変える」が、実際に変わる欄を全て挙げていることを、シミュレーションが
+    /// 操作ごとに確かめるのに使う (docs/contracts.md の @frame)。欄を足すと、ここの分解が
+    /// 型の誤りになる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `Kernel` の欄の全てを宣言の順に一度ずつ挙げ、写しと等しくない欄だけが `true` @test(changed_fields_name_every_field_once_and_flag_only_the_moved_ones)
+    /// - 順序: なし
+    #[must_use]
+    pub fn changed_fields(&self, before: &Snapshot) -> [(&'static str, bool); 17] {
+        let Kernel { lineage, limits, now, seq, processes, threads, objects, backings, timers, ios, channels, ready, running, due, effects, backing_bytes, channel_bytes } = self;
+        let Kernel { lineage: was_lineage, limits: was_limits, now: was_now, seq: was_seq, processes: was_processes, threads: was_threads, objects: was_objects, backings: was_backings, timers: was_timers, ios: was_ios, channels: was_channels, ready: was_ready, running: was_running, due: was_due, effects: was_effects, backing_bytes: was_backing_bytes, channel_bytes: was_channel_bytes } = &before.state;
+        [
+            ("lineage", lineage != was_lineage),
+            ("limits", limits != was_limits),
+            ("now", now != was_now),
+            ("seq", seq != was_seq),
+            ("processes", processes != was_processes),
+            ("threads", threads != was_threads),
+            ("objects", objects != was_objects),
+            ("backings", backings != was_backings),
+            ("timers", timers != was_timers),
+            ("ios", ios != was_ios),
+            ("channels", channels != was_channels),
+            ("ready", ready != was_ready),
+            ("running", running != was_running),
+            ("due", due != was_due),
+            ("effects", effects != was_effects),
+            ("backing_bytes", backing_bytes != was_backing_bytes),
+            ("channel_bytes", channel_bytes != was_channel_bytes),
+        ]
+    }
+
     /// 状態の写しを取る。確保に失敗したら `Exhausted(HostMemory)` を返す。
     ///
     /// # 契約

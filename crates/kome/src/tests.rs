@@ -1398,6 +1398,19 @@ fn a_snapshot_differs_from_a_state_that_moved_on() {
 }
 
 #[test]
+fn changed_fields_name_every_field_once_and_flag_only_the_moved_ones() {
+    let mut k = kernel();
+    let before = k.snapshot().unwrap();
+    let names: Vec<&str> = k.changed_fields(&before).iter().map(|(name, _)| *name).collect();
+    let unique: alloc::collections::BTreeSet<&str> = names.iter().copied().collect();
+    assert_eq!(unique.len(), names.len(), "欄の名前が重なる: {names:?}");
+    assert!(k.changed_fields(&before).iter().all(|(_, moved)| !moved), "何もしていないのに変わった欄がある");
+    let _ = process(&mut k);
+    let moved: Vec<&str> = k.changed_fields(&before).iter().filter(|(_, moved)| *moved).map(|(name, _)| *name).collect();
+    assert_eq!(moved, ["processes", "objects", "effects"]);
+}
+
+#[test]
 fn a_second_suspension_of_a_waiting_to_run_thread_only_counts() {
     let mut k = kernel();
     let (p, _) = process(&mut k);

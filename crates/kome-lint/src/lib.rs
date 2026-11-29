@@ -10,6 +10,7 @@
 pub mod contract;
 pub mod cover;
 pub mod dup;
+mod frames;
 mod ran;
 mod rules;
 mod scan;

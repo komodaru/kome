@@ -317,8 +317,8 @@ pub const RULES: &[Rule] = &[
         check: quiet_operations,
         keeps: &[],
         breaks: &[
-            |repo| repo.edit(SIM_RS, |text| text.replace("self.quiet(|k| k.exit_process(", "self.plain(|k| k.exit_process(")),
-            |repo| repo.edit(SIM_RS, |text| text.replace("let made = self.k.create_thread(process, start);", "let made = self.quiet(|k| k.create_thread(process, start));")),
+            |repo| repo.edit(SIM_RS, |text| text.replace("self.quiet(\"exit_process\", |k| k.exit_process(", "self.loud(\"exit_process\", |k| k.exit_process(")),
+            |repo| repo.edit(SIM_RS, |text| text.replace("self.loud(\"create_thread\", |k| k.create_thread(", "self.quiet(\"create_thread\", |k| k.create_thread(")),
             |repo| repo.edit(MEMORY_MD, |text| text.replace("`signal`、`interrupt_wait`、`advance`", "`signal`、`interrupt_wait`")),
             |repo| repo.edit(MEMORY_MD, |text| text.replace("| `arm_timer` | 期限の列 |", "| `arm_timer`、`advance` | 期限の列 |")),
             |repo| repo.append(KERNEL_RS, FRESH_OPERATION),
@@ -904,6 +904,24 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "frames-agree",
+        about: "シミュレーションが操作ごとに照合する変える範囲 (kome-testkit の FRAMES) が、操作の契約の「変える」と一致し、全ての操作を照合つきで呼ぶ",
+        check: crate::frames::frames_agree,
+        keeps: &[],
+        breaks: &[
+            // 表の欄が契約より狭い (契約の「変える」の欄を一つ落とす)。
+            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("Frame { op: \"arm_timer\", changes: &[\"timers\", \"due\", \"seq\"] },", "Frame { op: \"arm_timer\", changes: &[\"timers\", \"due\"] },", 1)),
+            // Kernel に無い欄。
+            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("Frame { op: \"set_quota\", changes: &[\"processes\"] },", "Frame { op: \"set_quota\", changes: &[\"processes\", \"quotas\"] },", 1)),
+            // 契約の「変える」が変わったのに表が古い。
+            |repo| repo.edit("crates/kome/src/timer.rs", |text| text.replacen("    /// - 変える: self.timers, self.due\n", "    /// - 変える: self.timers, self.due, self.seq\n", 1)),
+            // 名前と違う操作を呼ぶ。
+            |repo| repo.edit(crate::frames::SIM_RS, |text| text.replacen("self.quiet(\"set_quota\", |k| k.set_quota(", "self.quiet(\"set_priority\", |k| k.set_quota(", 1)),
+            // 表に無い操作を照合つきで呼ぶ、照合しない操作が表にある。
+            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("    Frame { op: \"drop_timer\", changes: &[\"timers\", \"due\", \"objects\", \"effects\"] },\n", "", 1)),
+        ],
+    },
+    Rule {
         id: "contracts",
         about: "全ての関数 (公開・非公開) が契約 (前・拒む・後・変える・失敗・順序・不変) を持ち、契約が本体と証拠に食い違わない",
         check: contracts,
@@ -925,6 +943,8 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`\n    /// - 後: あと `extra` 個", "    /// - 拒む: なし\n    /// - 後: あと `extra` 個", 1)),
             // 実在しない試験を証拠にする。
             |repo| repo.edit(KERNEL_RS, |text| text.replacen("@test(accessors_return_what_was_stored)", "@test(accessors_are_never_tested)", 1)),
+            // シミュレーションが照合しない関数に @frame。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 失敗: 何も変えない @test(list_keeps_order_and_refuses_bad_insert)\n", "    /// - 失敗: 何も変えない @test(list_keeps_order_and_refuses_bad_insert) @frame\n", 1)),
             // 知らない証拠の種類。
             |repo| repo.edit(KERNEL_RS, |text| text.replacen("@test(accessors_return_what_was_stored)", "@review(accessors_return_what_was_stored)", 1)),
             // 公開の関数の「後」に証拠が無い。
@@ -970,7 +990,7 @@ pub(crate) fn contract_files(repo: &Repo) -> Vec<(&str, &str)> {
 
 fn contracts(repo: &Repo, report: &mut Report) {
     let demands = contract::Demands { invariant_owners: &["Kernel"], ordered_owners: &["Kernel"] };
-    let frames = BTreeSet::new();
+    let frames = crate::frames::framed_ops(repo);
     let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, pending: CONTRACTS_PENDING, demands, frames: &frames };
     contract::check_all(repo, &contract_files(repo), &setting, report);
 }
@@ -2852,7 +2872,7 @@ fn quiet_operations(repo: &Repo, report: &mut Report) {
         if !home.contains(&quoted) || other.contains(&quoted) {
             report.add(MEMORY_MD, 1, format!("操作 {name} は「{kind}操作」の表にだけ載せる"));
         }
-        let marked = sim.contains(&format!("self.quiet(|k| k.{name}("));
+        let marked = sim.contains(&format!("self.quiet(\"{name}\", |k| k.{name}("));
         let bare = sim.contains(&format!("self.k.{name}("));
         if quiet && (!marked || bare) {
             report.add(SIM_RS, 1, format!("確保しない操作 {name} は self.quiet で挟んで呼ぶ (確保を数える印が付く)"));

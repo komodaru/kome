@@ -92,7 +92,7 @@ impl Kernel {
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、サービス中でなければ `Refused(NotServicing)`。対象が上限より多ければ `Exhausted(WaitTargets)`、対象が生きていなければ `Stale`/`Foreign`、固定の数が溢れれば `Exhausted(Pins)`、同じ対象が二度あれば `Refused(DuplicateTarget)`。列・期限・`Effect` の席が取れなければ `Exhausted(..)` @test(wait_validates_before_changing_anything) @test(limits_are_refusals)
     /// - 後: 成立していれば対象を消費して `Done` を返す。期限が過ぎていれば `Done(TimedOut)`。どちらでもなければ対象と期限に登録して `Blocked` を返し、結果は `WaitDone` で一度だけ届く @test(a_satisfied_wait_does_not_register) @test(wait_all_takes_everything_at_once_or_nothing) @test(a_wait_times_out_exactly_once_at_its_deadline)
     /// - 変える: self.threads, self.objects, self.due, self.seq, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(wait_validates_before_changing_anything)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(wait_validates_before_changing_anything) @frame
     /// - 順序: 同じ資源を待つ待機は登録順に起き、同じ時刻の期限は登録順に来る @test(waiters_are_woken_in_registration_order) @test(same_instant_deadlines_fire_in_registration_order)
     /// - 不変: 登録は対象・期限と一対一で、成立した待機を登録したまま残さない @inv(WAIT-1) @inv(WAIT-2) @inv(TIME-1) @inv(OBJ-1) @inv(FX-1)
     pub fn wait(
@@ -165,7 +165,7 @@ impl Kernel {
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、待機中でなければ `Refused(NotWaiting)`、割り込みを受け付けない待機なら `Refused(NotInterruptible)` @test(only_interruptible_waits_are_interrupted)
     /// - 後: 待機の登録が対象・期限・固定から外れ、スレッドはサービス中に戻り、`WaitDone` の席を返す @test(only_interruptible_waits_are_interrupted) @test(a_closed_object_lives_until_its_waiters_leave)
     /// - 変える: self.threads, self.objects, self.due, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 中断した待機に `WaitDone` は届かない @test(every_property_holds_for_any_operation_sequence)
     /// - 不変: 待機の結果は一つだけ確定する @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1) @inv(FX-1)
     pub fn interrupt_wait(&mut self, thread: ThreadId) -> Result<(), Error> {

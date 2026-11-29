@@ -361,7 +361,7 @@ impl Kernel {
     /// - 拒む: `worker` が実行権を持っていれば `Refused(WorkerBusy)`、worker の数が上限なら `Exhausted(Workers)`。実行の番号か `Effect` の席が尽きれば `Exhausted(..)` @test(a_worker_holds_one_permit_and_a_thread_is_lent_once) @test(lending_without_room_in_the_table_changes_nothing)
     /// - 後: 貸せるスレッドが無ければ `None`。あれば優先度が最も高い中で最も先に実行待ちになったスレッドを実行中にし、その実行権を返す @test(the_highest_priority_runs_first_and_equals_run_in_order) @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
     /// - 変える: self.ready, self.threads, self.running, self.seq, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 一つのスレッドに実行権は一つ、一つの worker にも一つ。古い世代の実行が残るプロセスへは貸さない @tla(RunPermits:OneWorkerOnePermit) @tla(RunPermits:NoOvertake) @tla(MemBarrier:NoLendBehindBarrier)
     /// - 不変: 実行権の数は実行中のスレッドと一致する @inv(RUN-1) @inv(RUN-2) @inv(MEM-3) @inv(FX-1)
     pub fn grant(&mut self, worker: WorkerId) -> Result<Option<RunPermit>, Error> {
@@ -385,7 +385,7 @@ impl Kernel {
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`。`worker` が実行権を持っていれば `Refused(WorkerBusy)`、worker の数が上限なら `Exhausted(Workers)`。実行待ちでないか停止要求があれば `Refused(NotReady)`、古い世代の実行が残るプロセスなら `Refused(Barrier)`。番号か席が尽きれば `Exhausted(..)` @test(a_named_grant_ignores_the_order_but_not_the_rules)
     /// - 後: `thread` を実行中にし、その実行権を返す。優先度と待ち順は見ない @test(a_named_grant_ignores_the_order_but_not_the_rules)
     /// - 変える: self.ready, self.threads, self.running, self.seq, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 一つのスレッドに実行権は一つ @tla(RunPermits:LentWhileRunning)
     /// - 不変: 実行権の数は実行中のスレッドと一致する @inv(RUN-1) @inv(RUN-2) @inv(MEM-3) @inv(FX-1)
     pub fn grant_thread(&mut self, worker: WorkerId, thread: ThreadId) -> Result<RunPermit, Error> {
@@ -421,7 +421,7 @@ impl Kernel {
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、実行中でなければ `Refused(NotRunning)`
     /// - 後: まだ求めていなければ `Interrupt` を一度出す @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
     /// - 変える: self.threads, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 一度の実行につき中断の要求は一度だけ @tla(RunPermits:InterruptOnce)
     /// - 不変: 中断の席は貸すときに予約してある @inv(FX-1) @inv(RUN-1)
     pub fn preempt_thread(&mut self, thread: ThreadId) -> Result<(), Error> {
@@ -438,7 +438,7 @@ impl Kernel {
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
     /// - 後: 変える前の優先度を返し、優先度が `priority` になり、列の中なら正しい位置へ動く。待ち順は変えない @test(the_highest_priority_runs_first_and_equals_run_in_order)
     /// - 変える: self.threads, self.ready
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: なし
     /// - 不変: 列の先頭が最も先に貸すスレッド @inv(RUN-2)
     pub fn set_priority(&mut self, thread: ThreadId, priority: Priority) -> Result<Priority, Error> {
@@ -531,7 +531,7 @@ impl Kernel {
     /// - 拒む: 別のインスタンスの実行権なら `Foreign`、返し済みなら `Refused(StalePermit)`、理由が実行と合わなければ `Refused(BudgetRemains)`/`Refused(NotInterrupted)`。どれも実行権を `Rejected` で返す。受理した後の障害は `Failed` で、実行権は消費する @test(a_stop_that_does_not_fit_the_run_is_refused_and_the_permit_comes_back) @test(a_stale_or_foreign_permit_changes_nothing) @test(a_failure_after_acceptance_consumes_the_permit)
     /// - 後: 実行した量を足し、スレッドを理由と要求で決まる行き先 (実行待ち・サービス中・終了) へ進めて返す。古い世代の最後の実行なら保留を手放してプロセスを列へ戻す @test(each_stop_reason_decides_where_the_thread_goes) @test(a_reducing_change_bars_the_process_until_old_runs_stop)
     /// - 変える: self.threads, self.running, self.ready, self.seq, self.processes, self.objects, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
-    /// - 失敗: 何も変えない @test(a_stale_or_foreign_permit_changes_nothing) @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(a_stale_or_foreign_permit_changes_nothing) @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 一つの実行権は一度だけ返る @tla(RunPermits:LentWhileRunning) @test(a_worker_holds_one_permit_and_a_thread_is_lent_once)
     /// - 不変: 実行権の数は実行中のスレッドと一致し、古い世代の数は実際の実行と一致する @inv(RUN-1) @inv(RUN-2) @inv(MEM-3) @inv(MEM-1) @inv(FX-1)
     pub fn relinquish(

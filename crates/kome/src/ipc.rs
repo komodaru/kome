@@ -352,7 +352,7 @@ impl Kernel {
     /// - 拒む: 形の数か容量が 0 なら `Refused(BadChannelSpec)`。容量の合計が上限を超えれば `Exhausted(ChannelBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
     /// - 後: 空の通信路と、読めない・書ける状態の通知の資源を返す。`process` が両端を一つずつ保持する。容量はここで全て確保する @test(messages_keep_their_boundaries_and_order) @test(readers_and_writers_wait_on_the_channel)
     /// - 変える: self.channels, self.channel_bytes, self.objects, self.processes, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 両端の保持が無くなるまで通信路と通知の資源は残る @test(a_closed_end_is_seen_by_the_other_side)
     /// - 不変: 中身は容量に収まり、端の保持と通知は中身と一致する @inv(IPC-1) @inv(OBJ-1) @inv(FX-1)
     pub fn create_channel(&mut self, process: ProcessId, spec: ChannelSpec) -> Result<ChannelCreated, Error> {
@@ -400,7 +400,7 @@ impl Kernel {
     /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。その端の保持が無くなっていれば `Refused(EndClosed)`、数が溢れれば `Refused(HoldOverflow)`。割り当てが尽きれば `Exhausted(..)` @test(a_closed_end_is_seen_by_the_other_side)
     /// - 後: `process` と通信路の、その端の保持が一つずつ増える @test(a_closed_end_is_seen_by_the_other_side)
     /// - 変える: self.channels, self.processes
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 一度閉じた端は開き直さない @test(a_closed_end_is_seen_by_the_other_side)
     /// - 不変: 端の保持の数は保持者の数と一致する @inv(IPC-1)
     pub fn retain_channel(&mut self, process: ProcessId, channel: ChannelId, end: End) -> Result<(), Error> {
@@ -434,7 +434,7 @@ impl Kernel {
     /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`、その端を保持していなければ `Refused(NotHeld)`
     /// - 後: その端の保持が一つ減る。受ける端が無くなれば中身と運ばれていた保持を捨て、両端が無くなれば通信路を回収する @test(a_channel_without_receivers_drops_its_content) @test(a_carried_backing_is_released_when_nobody_can_receive_it)
     /// - 変える: self.processes, self.channels, self.channel_bytes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 送る端が無くなった後、受け手は残りを読み切ってから `Ended` を受け取る @test(a_closed_end_is_seen_by_the_other_side)
     /// - 不変: 端の保持・運ばれている保持・通知は中身と一致する @inv(IPC-1) @inv(OBJ-1) @inv(MEM-1) @inv(WAIT-2)
     pub fn release_channel(&mut self, process: ProcessId, channel: ChannelId, end: End) -> Result<(), Error> {
@@ -457,7 +457,7 @@ impl Kernel {
     /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`。送る端か運ぶ資源を保持していなければ `Refused(NotHeld)`。長すぎれば `Refused(MessageTooLong)`、流れで資源を運べば `Refused(ParcelOnStream)`。運ぶ資源の固定が溢れれば `Exhausted(Pins)` @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 後: 受ける端が無ければ `NoReceiver`、空きが無ければ `Full` で、どちらも何も変えない。そうでなければメッセージは全部、流れは入るぶんを受け付けて数を返し、運ぶ保持を通信路へ移し、通知を中身に合わせる @test(messages_keep_their_boundaries_and_order) @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 変える: self.channels, self.processes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: メッセージは送った順に受け取られ、読める・書けるの通知は二つとも新しい値にしてから待機を判定する @test(messages_keep_their_boundaries_and_order) @tla(ChannelWait:Truthful) @test(waiting_for_both_ends_never_mixes_old_and_new_levels)
     /// - 不変: 中身は容量に収まり、通知は中身と一致する。確保しない @inv(IPC-1) @inv(WAIT-2) @inv(OBJ-1)
     pub fn send(
@@ -509,7 +509,7 @@ impl Kernel {
     /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`。受ける端を保持していなければ `Refused(NotHeld)`。先頭のメッセージが `buffer` に入らなければ `Refused(BufferTooSmall)`。運ばれた保持を受け取れなければ (割り当て・数の溢れ・終了中) その拒否 @test(messages_keep_their_boundaries_and_order) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 後: 中身が無ければ `Empty` か (送る端が無ければ) `Ended`。そうでなければ先頭のメッセージか入るぶんのバイトを `buffer` の先頭へ写して取り除き、運ばれた保持を受け手へ移し、通知を中身に合わせる @test(messages_keep_their_boundaries_and_order) @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 変える: buffer, self.channels, self.processes, self.objects, self.threads, self.due, self.effects, self.backings
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: メッセージは送った順に一度ずつ受け取られる @test(messages_keep_their_boundaries_and_order) @tla(ChannelWait:NoLostWake)
     /// - 不変: 通知は中身と一致する @inv(IPC-1) @inv(WAIT-2) @inv(OBJ-1)
     pub fn receive(&mut self, process: ProcessId, channel: ChannelId, buffer: &mut [u8]) -> Result<Received, Error> {

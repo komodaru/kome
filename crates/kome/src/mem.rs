@@ -455,7 +455,7 @@ impl Kernel {
     /// - 拒む: `len` が 0 なら `Refused(EmptyBacking)`。合計が上限を超えれば `Exhausted(BackingBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。保持の割り当て・表・`Effect` の席が取れなければ `Exhausted(..)` @test(map_refuses_bad_placements_without_changing_state) @test(limits_are_refusals)
     /// - 後: `process` が一つ保持する長さ `len` の実体を返す @test(a_mapped_backing_outlives_its_last_hold)
     /// - 変える: self.backings, self.backing_bytes, self.processes, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 実体は保持・マッピング・保留・運ばれている保持が全て無くなったとき一度だけ `BackingReclaimed` を出して消える @test(a_mapped_backing_outlives_its_last_hold) @tla(MemBarrier:NothingLeaks)
     /// - 不変: 使用中の実体を解放しない @inv(MEM-1) @inv(FX-1)
     pub fn create_backing(&mut self, process: ProcessId, len: u64) -> Result<BackingId, Error> {
@@ -486,7 +486,7 @@ impl Kernel {
     /// - 拒む: `backing` か `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。数が溢れれば `Refused(HoldOverflow)`。割り当てが尽きれば `Exhausted(..)`
     /// - 後: `process` と実体の保持が一つずつ増える @test(a_mapped_backing_outlives_its_last_hold)
     /// - 変える: self.backings, self.processes
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: なし
     /// - 不変: 保持の数は保持者の数と一致する @inv(MEM-1)
     pub fn retain_backing(&mut self, process: ProcessId, backing: BackingId) -> Result<(), Error> {
@@ -506,7 +506,7 @@ impl Kernel {
     /// - 拒む: `backing` か `process` が生きていなければ `Stale`/`Foreign`、保持していなければ `Refused(NotHeld)`
     /// - 後: 保持が一つ減る。保持・マッピング・保留・運ばれている保持が全て無くなれば実体を回収して `BackingReclaimed` を出す @test(a_mapped_backing_outlives_its_last_hold)
     /// - 変える: self.processes, self.backings, self.backing_bytes, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: マッピングや保留が残る間は回収しない @test(a_mapped_backing_outlives_its_last_hold) @tla(MemBarrier:NoFreeInUse)
     /// - 不変: 使用中の実体を解放しない @inv(MEM-1) @inv(FX-1)
     pub fn release_backing(&mut self, process: ProcessId, backing: BackingId) -> Result<(), Error> {

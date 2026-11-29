@@ -15,6 +15,7 @@ use kome::{
 use kome_host_std::InterruptSlot;
 
 use crate::fast::{Fast, Reached};
+use crate::frame::{self, Verdict};
 use crate::pages::{Expect, Pages, Perm, Touch};
 use crate::pipes::{Got, Pipe, Put, Shape};
 use crate::shadow::{Dropped, Flaky, Shadow, Store};
@@ -227,6 +228,8 @@ struct Sim {
     /// 復元した回数。復元のたびに新しい実行インスタンスの識別を作る。
     restores: u64,
     reached: BTreeSet<&'static str>,
+    /// 操作が契約の変える範囲の外を変えた、最初の破れ ([`Sim::loud`])。
+    frame_broken: Option<String>,
 }
 
 fn fresh<T: Ord + Copy + Debug>(gone: &BTreeSet<T>, id: T) -> Result<(), String> {
@@ -254,11 +257,29 @@ fn pages(first: u64, count: u64) -> Option<GuestRange> {
 }
 
 impl Sim {
-    /// 確保しないと約束している操作を、印で挟んで呼ぶ。
-    fn quiet<T>(&mut self, call: impl FnOnce(&mut Kernel) -> T) -> T {
-        (self.probe.enter)();
+    /// 確保しないと約束している操作 `op` を、印で挟んで呼び、変える範囲を確かめる ([`Sim::loud`])。
+    fn quiet<T: Verdict>(&mut self, op: &'static str, call: impl FnOnce(&mut Kernel) -> T) -> T {
+        let probe = self.probe;
+        self.loud(op, |k| {
+            (probe.enter)();
+            let out = call(k);
+            (probe.leave)();
+            out
+        })
+    }
+
+    /// 操作 `op` を呼び、前後で変わった欄が契約の範囲の中か ([`frame::check`]) を確かめる。
+    /// 外なら最初の破れを [`Sim::frame_broken`] に残し、[`Sim::step`] がその操作の失敗にする。
+    fn loud<T: Verdict>(&mut self, op: &'static str, call: impl FnOnce(&mut Kernel) -> T) -> T {
+        let before = self.k.snapshot();
         let out = call(&mut self.k);
-        (self.probe.leave)();
+        let checked = match &before {
+            Ok(before) => frame::check(op, out.refused(), before, &self.k),
+            Err(error) => Err(format!("{op} の前の写しを取れない: {error:?}")),
+        };
+        if let Err(message) = checked {
+            self.frame_broken.get_or_insert(message);
+        }
         out
     }
 
@@ -303,6 +324,7 @@ impl Sim {
             refused: 0,
             restores: 0,
             reached: BTreeSet::new(),
+            frame_broken: None,
         })
     }
 
@@ -863,7 +885,7 @@ impl Sim {
         Ok(match code {
             0 => {
                 let width = if r.flag() { AddrWidth::Bits32 } else { AddrWidth::Bits64 };
-                match self.k.create_process(width, page) {
+                match self.loud("create_process", |k| k.create_process(width, page)) {
                     Ok((process, exit)) => {
                         fresh(&self.gone_processes, process)?;
                         fresh(&self.gone_objects, exit)?;
@@ -881,14 +903,14 @@ impl Sim {
                     return Ok(Outcome::Skipped);
                 }
                 let Some(process) = r.prefer(&self.processes, self.alive()) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.exit_process(process, ExitCode::new(u64::from(r.byte())))))
+                done(self.quiet("exit_process", |k| k.exit_process(process, ExitCode::new(u64::from(r.byte())))))
             }
             2 => {
                 let Some(process) = r.prefer(&self.processes, self.alive()) else { return Ok(Outcome::Skipped) };
                 let start = if r.below(4) == 0 { Start::Suspended } else { Start::Ready };
                 let live = self.threads.iter().filter(|thread| self.k.process_of(**thread) == Ok(process)).count();
                 let after = u64::try_from(live).map_err(|e| e.to_string())?.saturating_add(1);
-                let made = self.k.create_thread(process, start);
+                let made = self.loud("create_thread", |k| k.create_thread(process, start));
                 self.within(made.map(|_| ()), Resource::ProcessThreads, after, u64::from(self.share(process).0), "quota:threads")?;
                 match made {
                     Ok((thread, exit)) => {
@@ -903,26 +925,26 @@ impl Sim {
             }
             3 => {
                 let Some(thread) = r.prefer(&self.threads, self.in_phase(ThreadPhase::Servicing)) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.continue_thread(thread)))
+                done(self.quiet("continue_thread", |k| k.continue_thread(thread)))
             }
             4 => {
                 let Some(thread) = r.pick(&self.threads) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.suspend_thread(thread)).map(|_| ()))
+                done(self.quiet("suspend_thread", |k| k.suspend_thread(thread)).map(|_| ()))
             }
             5 => {
                 let Some(thread) = r.prefer(&self.threads, |thread| self.k.suspend_count(*thread).is_ok_and(|count| count > 0)) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.unsuspend_thread(thread)).map(|_| ()))
+                done(self.quiet("unsuspend_thread", |k| k.unsuspend_thread(thread)).map(|_| ()))
             }
             6 => {
                 if r.below(3) != 0 {
                     return Ok(Outcome::Skipped);
                 }
                 let Some(thread) = r.pick(&self.threads) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.terminate_thread(thread, ExitCode::new(u64::from(r.byte())))))
+                done(self.quiet("terminate_thread", |k| k.terminate_thread(thread, ExitCode::new(u64::from(r.byte())))))
             }
             7 | 8 => {
                 let worker = WorkerId::new(u32::try_from(r.below(u64::from(WORKERS))).map_err(|e| e.to_string())?);
-                match self.quiet(|k| k.grant(worker)) {
+                match self.quiet("grant", |k| k.grant(worker)) {
                     Ok(Some(permit)) => {
                         self.lent(permit, false)?;
                         Outcome::Accepted
@@ -971,7 +993,7 @@ impl Sim {
                     Err(NotRelinquished::Rejected(permit, Error::Foreign)) => permit,
                     other => return Err(format!("RUN-1: 別の実行インスタンスが実行権を受理した、または返さなかった: {other:?}")),
                 };
-                let (permit, stop) = match (self.quiet(|k| k.relinquish(permit, stop, consumed)), mismatch) {
+                let (permit, stop) = match (self.quiet("relinquish", |k| k.relinquish(permit, stop, consumed)), mismatch) {
                     (Err(NotRelinquished::Rejected(permit, Error::Refused(refusal))), Some((expected, tag))) if refusal == expected => {
                         self.reached.insert(tag);
                         (Some(permit), Stop::Trap)
@@ -992,7 +1014,7 @@ impl Sim {
                     }
                     (result, mismatch) => return Err(format!("RUN-1: 理由 {stop:?} の返却が {result:?}、見込みは {mismatch:?}")),
                 };
-                match permit.map(|permit| self.quiet(|k| k.relinquish(permit, stop, consumed))) {
+                match permit.map(|permit| self.quiet("relinquish", |k| k.relinquish(permit, stop, consumed))) {
                     Some(Ok(ThreadFate::Servicing | ThreadFate::Exited(_))) | None => Outcome::Accepted,
                     Some(other) => return Err(format!("RUN-1: 拒否された後の正当な返却が {other:?}")),
                 }
@@ -1005,7 +1027,7 @@ impl Sim {
                     2 => (SignalMode::Consume, 0, 1),
                     _ => (SignalMode::Consume, r.below(3), 3),
                 };
-                match self.k.create_object(process, SignalSpec::new(mode, max).starting_at(initial)) {
+                match self.loud("create_object", |k| k.create_object(process, SignalSpec::new(mode, max).starting_at(initial))) {
                     Ok(object) => {
                         fresh(&self.gone_objects, object)?;
                         self.objects.push(object);
@@ -1019,16 +1041,16 @@ impl Sim {
             }
             12 => {
                 let Some((process, object)) = self.holder_and(r, &self.objects, self.exists()) else { return Ok(Outcome::Skipped) };
-                done(self.k.retain_object(process, object))
+                done(self.loud("retain_object", |k| k.retain_object(process, object)))
             }
             13 => {
                 let Some((process, object)) = self.holder_and(r, &self.objects, self.exists()) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.release_object(process, object)))
+                done(self.quiet("release_object", |k| k.release_object(process, object)))
             }
             14 | 15 => {
                 let Some(object) = r.prefer(&self.objects, self.exists()) else { return Ok(Outcome::Skipped) };
                 let op = if r.flag() { SignalOp::Add(r.below(3)) } else { SignalOp::Set(r.below(4)) };
-                match self.quiet(|k| k.signal(object, op)) {
+                match self.quiet("signal", |k| k.signal(object, op)) {
                     Ok(previous) => {
                         if let Some(count) = self.counted.get_mut(&object) {
                             *count = match op {
@@ -1055,7 +1077,7 @@ impl Sim {
                     _ => Deadline::At(Instant::from_nanos(now.saturating_add(r.below(5).saturating_mul(40)))),
                 };
                 let interruptible = if r.flag() { Interruptible::Yes } else { Interruptible::No };
-                match self.k.wait(thread, &targets, mode, deadline, interruptible) {
+                match self.loud("wait", |k| k.wait(thread, &targets, mode, deadline, interruptible)) {
                     Ok(WaitStart::Done(outcome)) => {
                         self.consumed(&Waiting { targets, mode, deadline }, outcome)?;
                         Outcome::Accepted
@@ -1072,7 +1094,7 @@ impl Sim {
             }
             19 => {
                 let Some(thread) = r.prefer(&self.threads, self.in_phase(ThreadPhase::Blocked)) else { return Ok(Outcome::Skipped) };
-                match self.quiet(|k| k.interrupt_wait(thread)) {
+                match self.quiet("interrupt_wait", |k| k.interrupt_wait(thread)) {
                     Ok(()) => {
                         self.blocked.remove(&thread).ok_or("WAIT-1: 登録の無い待機を中断した")?;
                         Outcome::Accepted
@@ -1082,7 +1104,7 @@ impl Sim {
             }
             20 => {
                 let Some((process, object)) = self.holder_and(r, &self.objects, self.exists()) else { return Ok(Outcome::Skipped) };
-                match self.k.create_timer(process, object) {
+                match self.loud("create_timer", |k| k.create_timer(process, object)) {
                     Ok(timer) => {
                         self.timers.push(timer);
                         self.counted.remove(&object);
@@ -1100,15 +1122,15 @@ impl Sim {
                     1 => Some(min),
                     _ => Period::new(Duration::from_nanos(min.get().nanos().saturating_sub(1))),
                 };
-                done(self.k.arm_timer(timer, at, period))
+                done(self.loud("arm_timer", |k| k.arm_timer(timer, at, period)))
             }
             22 => {
                 let Some(timer) = r.pick(&self.timers) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.disarm_timer(timer)).map(|_| ()))
+                done(self.quiet("disarm_timer", |k| k.disarm_timer(timer)).map(|_| ()))
             }
             23 => {
                 let Some(timer) = r.pick(&self.timers) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.drop_timer(timer)))
+                done(self.quiet("drop_timer", |k| k.drop_timer(timer)))
             }
             24..=26 => {
                 let now = self.k.now().nanos();
@@ -1120,7 +1142,7 @@ impl Sim {
                 // 区切りごとに、時刻が戻らず、渡した時刻を越えず、仕事が進んでいることを確かめる。
                 loop {
                     let before = self.k.now();
-                    let advanced = match self.quiet(|k| k.advance(to)) {
+                    let advanced = match self.quiet("advance", |k| k.advance(to)) {
                         Ok(advanced) => advanced,
                         Err(error) => break done(Err(error)),
                     };
@@ -1158,7 +1180,7 @@ impl Sim {
                 }
                 let live = self.io_owner.iter().filter(|(io, owner)| **owner == process && self.k.io_phase(**io).is_ok()).count();
                 let after = u64::try_from(live).map_err(|e| e.to_string())?.saturating_add(1);
-                let made = self.k.prepare_io(process, links);
+                let made = self.loud("prepare_io", |k| k.prepare_io(process, links));
                 self.within(made.map(|_| ()), Resource::ProcessIos, after, u64::from(self.share(process).1), "quota:ios")?;
                 match made {
                     Ok(io) => {
@@ -1174,11 +1196,11 @@ impl Sim {
             }
             29 | 30 => {
                 let Some(io) = r.prefer(&self.ios, self.io_in(&[IoPhase::Prepared])) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.issue_io(io)))
+                done(self.quiet("issue_io", |k| k.issue_io(io)))
             }
             31 => {
                 let Some(io) = r.prefer(&self.ios, self.io_in(&[IoPhase::Issued, IoPhase::Prepared])) else { return Ok(Outcome::Skipped) };
-                match self.quiet(|k| k.cancel_io(io)) {
+                match self.quiet("cancel_io", |k| k.cancel_io(io)) {
                     Ok(CancelReply::Withdrawn) => {
                         if !self.settled.insert(io) {
                             return Err(format!("IO-1: 終端済みの I/O を取り下げた: {io:?}"));
@@ -1196,7 +1218,7 @@ impl Sim {
                 let outcome = Sim::outcome(r.byte());
                 let awaited = self.in_flight.contains(&io);
                 let instance = if r.below(16) == 0 { InstanceId::new(2) } else { self.k.instance() };
-                match self.quiet(|k| k.complete(Completion::new(instance, CompletionKind::Io { io, outcome }))) {
+                match self.quiet("complete", |k| k.complete(Completion::new(instance, CompletionKind::Io { io, outcome }))) {
                     Ok(_) => {
                         if !awaited || instance != self.k.instance() {
                             return Err(format!("IO-1: 応答を待っていない I/O の完了を受理した: {io:?}"));
@@ -1218,7 +1240,7 @@ impl Sim {
             35 | 36 => {
                 let Some(io) = r.prefer(&self.ios, self.io_in(&[IoPhase::Settled])) else { return Ok(Outcome::Skipped) };
                 let before = self.k.io_outcome(io);
-                match self.quiet(|k| k.publish_io(io)) {
+                match self.quiet("publish_io", |k| k.publish_io(io)) {
                     Ok(outcome) => {
                         if before != Ok(Some(outcome)) {
                             return Err(format!("IO-1: 公開した結果 {outcome:?} が確定した結果 {before:?} と違う"));
@@ -1231,7 +1253,7 @@ impl Sim {
             37 => {
                 let Some(io) = r.prefer(&self.ios, self.io_in(&[IoPhase::Published, IoPhase::Settled])) else { return Ok(Outcome::Skipped) };
                 let phase = self.k.io_phase(io);
-                match self.quiet(|k| k.release_io(io)) {
+                match self.quiet("release_io", |k| k.release_io(io)) {
                     Ok(()) => {
                         if matches!(phase, Ok(IoPhase::Issued | IoPhase::CancelRequested)) {
                             return Err(format!("応答待ちの I/O を回収した: {io:?}"));
@@ -1244,7 +1266,7 @@ impl Sim {
             38 => {
                 let Some(process) = r.prefer(&self.processes, self.alive()) else { return Ok(Outcome::Skipped) };
                 let len = r.below(4).saturating_add(1).saturating_mul(PAGE);
-                match self.k.create_backing(process, len) {
+                match self.loud("create_backing", |k| k.create_backing(process, len)) {
                     Ok(backing) => {
                         fresh(&self.gone_backings, backing)?;
                         let placed = self.fast.backing_created(backing, len)?;
@@ -1257,11 +1279,11 @@ impl Sim {
             }
             39 => {
                 let Some((process, backing)) = self.holder_and(r, &self.backings, self.backed()) else { return Ok(Outcome::Skipped) };
-                done(self.k.retain_backing(process, backing))
+                done(self.loud("retain_backing", |k| k.retain_backing(process, backing)))
             }
             40 => {
                 let Some((process, backing)) = self.holder_and(r, &self.backings, self.backed()) else { return Ok(Outcome::Skipped) };
-                done(self.quiet(|k| k.release_backing(process, backing)))
+                done(self.quiet("release_backing", |k| k.release_backing(process, backing)))
             }
             44 => {
                 // ゲストのアドレスでの読み書き。ページの境界をまたぎやすい位置を選ぶ。
@@ -1479,7 +1501,7 @@ impl Sim {
                     let shape = Shape::Messages(size(count)?, size(max_len)?);
                     (ChannelSpec::messages(narrow(count)?).each_up_to(narrow(max_len)?), (count != 0).then_some(shape))
                 };
-                match (self.k.create_channel(process, spec), shape) {
+                match (self.loud("create_channel", |k| k.create_channel(process, spec)), shape) {
                     (Ok(created), Some(shape)) => {
                         fresh(&self.gone_objects, created.readable())?;
                         fresh(&self.gone_objects, created.writable())?;
@@ -1506,7 +1528,7 @@ impl Sim {
                 let sending = r.flag();
                 let end = if sending { End::Send } else { End::Receive };
                 let open = self.pipes.get(&channel).is_some_and(|(pipe, ..)| pipe.open(sending));
-                match self.k.retain_channel(process, channel, end) {
+                match self.loud("retain_channel", |k| k.retain_channel(process, channel, end)) {
                     Ok(()) if !open => return Err(format!("IPC-1: 保持の無い端 {end:?} を増やせた: {channel:?}")),
                     Ok(()) => {
                         let (pipe, ..) = self.pipes.get_mut(&channel).ok_or("モデルに無い通信路の保持を受理した")?;
@@ -1526,7 +1548,7 @@ impl Sim {
                 let holder = |process: &ProcessId| self.pipes.get(&channel).is_some_and(|(pipe, ..)| pipe.holds(*process, sending));
                 let Some(process) = r.prefer(&self.processes, holder) else { return Ok(Outcome::Skipped) };
                 let held = holder(&process);
-                match self.quiet(|k| k.release_channel(process, channel, end)) {
+                match self.quiet("release_channel", |k| k.release_channel(process, channel, end)) {
                     Ok(()) if !held => return Err(format!("IPC-1: 保持していない端 {end:?} を手放せた: {process:?} {channel:?}")),
                     Ok(()) => {
                         let (pipe, ..) = self.pipes.get_mut(&channel).ok_or("モデルに無い通信路の解放を受理した")?;
@@ -1559,7 +1581,7 @@ impl Sim {
                         put @ (Put::Accepted(_) | Put::Full | Put::NoReceiver) => Some(put),
                     }
                 });
-                match (self.quiet(|k| k.send(process, channel, &data, parcel)), expected) {
+                match (self.quiet("send", |k| k.send(process, channel, &data, parcel)), expected) {
                     (Ok(sent), Some(put)) => {
                         let got = match sent {
                             Sent::Accepted(bytes) => Put::Accepted(usize::try_from(bytes).map_err(|error| error.to_string())?),
@@ -1603,7 +1625,7 @@ impl Sim {
                 let room = usize::try_from(r.below(7)).map_err(|error| error.to_string())?;
                 let mut buffer = vec![UNTOUCHED; room];
                 let expected = self.pipes.get(&channel).filter(|(pipe, ..)| pipe.holds(process, false)).map(|(pipe, ..)| pipe.peek(room));
-                match (self.k.receive(process, channel, &mut buffer), expected) {
+                match (self.loud("receive", |k| k.receive(process, channel, &mut buffer)), expected) {
                     (Ok(Received::Data { bytes, parcel }), Some(Got::Data(want, carried))) => {
                         let len = usize::try_from(bytes).map_err(|error| error.to_string())?;
                         let (filled, rest) = buffer.split_at_checked(len).ok_or("IPC-1: 受け取ったバイト数がバッファより長い")?;
@@ -1659,7 +1681,7 @@ impl Sim {
                     _ => u64::MAX,
                 };
                 let quota = Quota::UNLIMITED.with_threads(threads).with_ios(ios).with_mapped_bytes(mapped);
-                match self.quiet(|k| k.set_quota(process, quota)) {
+                match self.quiet("set_quota", |k| k.set_quota(process, quota)) {
                     Ok(previous) => {
                         if (previous.threads(), previous.ios(), previous.mapped_bytes()) != self.share(process) {
                             return Err(format!("変える前の割り当てが {previous:?}、自分で設定した値は {:?}", self.share(process)));
@@ -1677,7 +1699,7 @@ impl Sim {
                     1 => Priority::DEFAULT.get(),
                     _ => 200,
                 };
-                match self.quiet(|k| k.set_priority(thread, Priority::new(level))) {
+                match self.quiet("set_priority", |k| k.set_priority(thread, Priority::new(level))) {
                     Ok(previous) => {
                         if previous.get() != self.rank(thread) {
                             return Err(format!("変える前の優先度が {previous:?}、自分で設定した値は {}", self.rank(thread)));
@@ -1693,7 +1715,7 @@ impl Sim {
                 let worker = WorkerId::new(u32::try_from(r.below(u64::from(WORKERS))).map_err(|e| e.to_string())?);
                 let Some(thread) = r.prefer(&self.threads, |thread| self.since.contains_key(thread)) else { return Ok(Outcome::Skipped) };
                 let lendable = self.since.contains_key(&thread) && self.open(thread);
-                match self.quiet(|k| k.grant_thread(worker, thread)) {
+                match self.quiet("grant_thread", |k| k.grant_thread(worker, thread)) {
                     Ok(permit) if permit.thread() != thread => return Err(format!("名指しした {thread:?} と違うスレッドへ貸した: {permit:?}")),
                     Ok(permit) => {
                         self.lent(permit, true)?;
@@ -1709,7 +1731,7 @@ impl Sim {
             63 => {
                 let Some(thread) = r.prefer(&self.threads, self.in_phase(ThreadPhase::Running)) else { return Ok(Outcome::Skipped) };
                 let running = self.k.thread_phase(thread) == Ok(ThreadPhase::Running);
-                match self.quiet(|k| k.preempt_thread(thread)) {
+                match self.quiet("preempt_thread", |k| k.preempt_thread(thread)) {
                     Ok(()) if !running => return Err(format!("実行中でない {thread:?} へ中断を要求できた")),
                     Ok(()) => {
                         self.reached.insert("run:preempted");
@@ -1751,9 +1773,10 @@ impl Sim {
         // 実行権を返したスレッドの古い世代の印は、Held ごと消えている。
         self.check_counts()?;
         if code & 0x40 != 0 {
-            while self.quiet(|k| k.poll_effect()).is_some() {}
+            while self.quiet("poll_effect", |k| k.poll_effect()).is_some() {}
         }
-        Ok(())
+        // 操作が契約の変える範囲の外を変えていない (この周に呼んだ操作の全て)。
+        self.frame_broken.take().map_or(Ok(()), Err)
     }
 }
 
