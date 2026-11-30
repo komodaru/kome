@@ -104,6 +104,18 @@ kome は、複数の OS Personality に共通する状態管理だけを持つ�
   `start_run` だけで、`finish_run` も拒否の値もこの組のまま受け渡す。別々の実行の実行権と文脈を組み合わせて
   終えることも、終える前の拒否から実行権だけを取り出して文脈を失うこともできない。検査: `exec.rs` の
   compile_fail 試験、試験 `two_started_runs_finish_with_their_own_contexts`、lint `executor-contract`。
+- 文脈を取り出すのは `start_run` だけで、置き場 (`Contexts`) の取り出しと戻しは外から呼べない。
+  `start_run` は実行権を受け取るので、一回の実行で取り出すのは一度だけである。取り出しの記録は、実行の
+  番号と、置き場が取り出すたびに発行する番号 (取り除いても戻さない。尽きたら何も変えずに
+  `Exhausted(Identifiers)`) の組で、実行の途中で文脈を取り除いて置き直しても、前に取り出した文脈が
+  置き直した文脈を上書きすることは無い。検査: `exec.rs` の compile_fail 試験、試験
+  `a_context_removed_during_its_run_never_overwrites_the_one_put_in_its_place`、lint `executor-contract`。
+- 置き場は作るときに `Kernel` の実行インスタンスに結びつく (`Contexts::new(&kernel)`)。写しから
+  復元した `Kernel` はスレッドの ID も次の実行の番号も元と同じになりうるが、別の実行インスタンスの
+  置き場では実行を始めも終えもせず、何も変えずに `Foreign` で拒んで実行権 (終えるときは実行) を返す。
+  同じ実行インスタンスの別の置き場へ戻そうとした実行は、取り出しの記録が無いので `NoContext` で拒み、
+  実行権を返す。検査: 試験 `contexts_of_a_restored_kernel_refuse_the_runs_of_the_original`、
+  独立したモデルと比べる property test (`crates/kome-testkit/tests/contexts.rs`)、lint `executor-contract`。
 - 実行権は、実行インスタンス、スレッド、プロセス、worker、実行の番号、アドレス空間の世代、
   実行してよい量を持つ。kome も貸し出しを記録し、返却のときに照合する (台帳 RUN-1)。
 - 実行の番号 (`RunGen`) は、一つの `Kernel` の中でスレッドをまたいで一意である (貸すたびに通し番号を

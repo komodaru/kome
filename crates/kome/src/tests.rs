@@ -52,7 +52,7 @@ fn thread(kernel: &mut Kernel, process: ProcessId) -> (ThreadId, ObjectId) {
 fn one_thread_with_context(kernel: &mut Kernel, context: u32) -> (ThreadId, Contexts<u32>) {
     let (p, _) = process(kernel);
     let (t, _) = thread(kernel, p);
-    let mut contexts = Contexts::new();
+    let mut contexts = Contexts::new(kernel);
     contexts.insert(t, context).unwrap();
     (t, contexts)
 }
@@ -3745,7 +3745,7 @@ impl Executor for Counter {
 fn a_context_follows_its_thread_across_workers() {
     let mut k = kernel();
     let (p, _) = process(&mut k);
-    let mut contexts = Contexts::new();
+    let mut contexts = Contexts::new(&k);
     let mut threads = Vec::new();
     for start in [100, 200, 300] {
         let (t, _) = thread(&mut k, p);
@@ -3785,7 +3785,7 @@ fn a_context_follows_its_thread_across_workers() {
 fn a_context_is_found_by_its_slot_and_never_by_an_earlier_thread() {
     let mut k = kernel();
     let (p, _) = process(&mut k);
-    let mut contexts = Contexts::new();
+    let mut contexts = Contexts::new(&k);
     let (first, _) = thread(&mut k, p);
     let (second, _) = thread(&mut k, p);
     // 後のスロットから置いても、前のスロットは空いたままで数えない。
@@ -3833,12 +3833,95 @@ fn a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one() {
     assert_eq!(contexts.remove(t), Ok(Some(2)));
 }
 
+/// 実行の途中で文脈を取り除き、同じスレッドの文脈を置き直す。取り除く前に取り出した文脈は、
+/// 置き直した文脈を上書きしない。同じ実行権でもう一度取り出しても同じである (e7323e7 レビュー §2.1)。
+/// 置き場の外からは、同じ実行権で二度取り出すこともできない (exec.rs の compile_fail)。
+#[test]
+fn a_context_removed_during_its_run_never_overwrites_the_one_put_in_its_place() {
+    // 公開の入口: start_run が取り出し、finish_run が戻す。
+    let mut k = kernel();
+    let (t, mut contexts) = one_thread_with_context(&mut k, 10);
+    let permit = ok!(k, k.grant_thread(W0, t));
+    let mut run = start_run(&mut k, permit, &mut contexts).unwrap();
+    *run.context() = 11;
+    assert_eq!(contexts.remove(t), Ok(None));
+    contexts.insert(t, 20).unwrap();
+    let lost = finish_run(&mut k, run, Stopped::new(Stop::Yielded, Budget::new(0)), &mut contexts).unwrap_err();
+    assert_eq!((lost.error(), k.running_count(), k.thread_phase(t)), (Error::Refused(Refusal::NoContext), 0, Ok(ThreadPhase::Servicing)));
+    assert_eq!(contexts.remove(t), Ok(Some(20)));
+    // 置き場の中の入口で、同じ実行権のまま取り出し直す (レビューの操作列そのもの)。
+    let (t, mut contexts) = one_thread_with_context(&mut k, 10);
+    let permit = ok!(k, k.grant_thread(W0, t));
+    let stale = contexts.load(&permit).unwrap();
+    assert_eq!(contexts.remove(t), Ok(None));
+    contexts.insert(t, 20).unwrap();
+    let current = contexts.load(&permit).unwrap();
+    assert_eq!(contexts.save(stale), Err(Error::Refused(Refusal::NoContext)));
+    contexts.save(current).unwrap();
+    assert_eq!(contexts.remove(t), Ok(Some(20)));
+    assert_eq!(ok!(k, k.relinquish(permit, Stop::Yielded, Budget::new(0))), ThreadFate::Ready);
+}
+
+/// 取り出しの番号を使い切ったら、何も変えずに取り出しを拒む。番号は取り除いても戻らない。
+#[test]
+fn load_numbers_run_out_before_anything_changes() {
+    let mut k = kernel();
+    let (t, mut contexts) = one_thread_with_context(&mut k, 10);
+    let permit = ok!(k, k.grant_thread(W0, t));
+    contexts.use_up_load_numbers();
+    assert_eq!(contexts.load(&permit).map(|_| ()), Err(Error::Exhausted(Resource::Identifiers)));
+    assert_eq!(contexts.remove(t), Ok(Some(10)), "拒否の後も文脈は置いたまま");
+    contexts.insert(t, 10).unwrap();
+    assert_eq!(contexts.load(&permit).map(|_| ()), Err(Error::Exhausted(Resource::Identifiers)), "取り除いても番号は戻らない");
+    assert_eq!(ok!(k, k.relinquish(permit, Stop::Yielded, Budget::new(0))), ThreadFate::Ready);
+}
+
+/// 写しから復元した Kernel は、スレッドの ID も次の実行の番号も元と同じになりうる。それでも、
+/// 実行を始めた置き場と別の実行インスタンスの置き場へは戻さない。取り違えた組は、始めるときも
+/// 終えるときも何も変えずに `Foreign` で拒み、実行をそのまま返す (e7323e7 レビュー §2.2)。
+#[test]
+fn contexts_of_a_restored_kernel_refuse_the_runs_of_the_original() {
+    let mut a = kernel();
+    let (p, _) = process(&mut a);
+    let (t, _) = thread(&mut a, p);
+    let mut b = restored(&a);
+    let (mut at_a, mut at_b) = (Contexts::new(&a), Contexts::new(&b));
+    assert_eq!((at_a.instance(), at_b.instance()), (a.instance(), b.instance()));
+    at_a.insert(t, 10).unwrap();
+    at_b.insert(t, 20).unwrap();
+    let (pa, pb) = (ok!(a, a.grant(W0)).unwrap(), ok!(b, b.grant(W0)).unwrap());
+    assert_eq!((pa.thread(), pa.run()), (pb.thread(), pb.run()), "取り違えを番号では見分けられない組");
+    // 始めるとき: 実行権は自分の Kernel のものでも、置き場が別なら受け取らない。
+    let before = (a.snapshot().unwrap(), b.snapshot().unwrap());
+    let refused = start_run(&mut a, pa, &mut at_b).unwrap_err();
+    assert_eq!(refused.error(), Error::Foreign);
+    let pa = refused.into_permit().unwrap();
+    let mut run_a = start_run(&mut a, pa, &mut at_a).unwrap();
+    let mut run_b = start_run(&mut b, pb, &mut at_b).unwrap();
+    *run_a.context() = 11;
+    *run_b.context() = 21;
+    // 終えるとき: 戻し先を交換すると、どちらも何も変えずに実行をそのまま返す。
+    let stopped = Stopped::new(Stop::Yielded, Budget::new(1));
+    let refused = finish_run(&mut a, run_a, stopped, &mut at_b).unwrap_err();
+    assert_eq!(refused.error(), Error::Foreign);
+    let run_a = refused.into_run().unwrap();
+    let refused = finish_run(&mut b, run_b, stopped, &mut at_a).unwrap_err();
+    assert_eq!(refused.error(), Error::Foreign);
+    let run_b = refused.into_run().unwrap();
+    assert_eq!((a.running_count(), b.running_count()), (1, 1));
+    // 正しい組で終えると、それぞれの文脈がそれぞれの置き場へ戻る。
+    assert_eq!(ok!(a, finish_run(&mut a, run_a, stopped, &mut at_a)).fate(), ThreadFate::Ready);
+    assert_eq!(ok!(b, finish_run(&mut b, run_b, stopped, &mut at_b)).fate(), ThreadFate::Ready);
+    assert_eq!((at_a.remove(t), at_b.remove(t)), (Ok(Some(11)), Ok(Some(21))));
+    assert_eq!((a.running_count(), b.running_count(), a == before.0, b == before.1), (0, 0, false, false));
+}
+
 #[test]
 fn a_run_that_cannot_proceed_still_returns_its_permit() {
     let mut k = kernel();
     let (p, _) = process(&mut k);
     let (t, _) = thread(&mut k, p);
-    let mut contexts = Contexts::new();
+    let mut contexts = Contexts::new(&k);
     let mut executor = Counter { stops: Vec::new(), runs: Vec::new() };
     // 文脈の無いスレッド: 実行せず、実行権を返してサービス中にし、失敗を返す。
     assert_eq!(run_once(&mut k, W0, &mut executor, &mut contexts).map_err(|refused| refused.error()), Err(Error::Refused(Refusal::NoContext)));
@@ -3869,7 +3952,7 @@ fn a_bad_stop_with_a_pending_exit_ends_the_thread_and_drops_its_context() {
     let (p, _) = process(&mut k);
     let (t, _) = thread(&mut k, p);
     let (other, _) = thread(&mut k, p);
-    let mut contexts = Contexts::new();
+    let mut contexts = Contexts::new(&k);
     contexts.insert(t, 7).unwrap();
     contexts.insert(other, 8).unwrap();
     let permit = ok!(k, k.grant_thread(W0, t));
@@ -4022,7 +4105,7 @@ fn a_permit_of_another_kernel_never_runs_and_comes_back_whole() {
     };
     let (mut ours, _) = setup(1);
     let (mut theirs, t) = setup(2);
-    let mut contexts = Contexts::new();
+    let mut contexts = Contexts::new(&theirs);
     contexts.insert(t, 5).unwrap();
     let mut executor = Counter { stops: vec![Stop::Yielded], runs: Vec::new() };
     let permit = ok!(theirs, theirs.grant(W0)).unwrap();
@@ -4060,7 +4143,7 @@ fn a_permit_of_another_kernel_never_runs_and_comes_back_whole() {
     assert_eq!(NotStarted::Failed(Error::Foreign).into_permit(), None);
     assert!(NotFinished::<u8>::Failed(Error::Foreign).into_run().is_none());
     // 実行の途中で文脈の記録を取り除かれたら、文脈は戻せない。実行権は返り、スレッドはサービス中になる。
-    let mut fresh: Contexts<u8> = Contexts::default();
+    let mut fresh: Contexts<u8> = Contexts::new(&theirs);
     fresh.insert(t, 6).unwrap();
     let permit = ok!(theirs, theirs.grant(W0)).unwrap();
     let run = start_run(&mut theirs, permit, &mut fresh).unwrap();
@@ -4078,7 +4161,7 @@ fn two_started_runs_finish_with_their_own_contexts() {
     let (p, _) = process(&mut k);
     let (a, _) = thread(&mut k, p);
     let (b, _) = thread(&mut k, p);
-    let mut contexts = Contexts::new();
+    let mut contexts = Contexts::new(&k);
     contexts.insert(a, 10u32).unwrap();
     contexts.insert(b, 20u32).unwrap();
     let first = ok!(k, k.grant(W0)).unwrap();

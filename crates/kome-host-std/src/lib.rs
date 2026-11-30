@@ -280,7 +280,8 @@ impl<C, P: Personality<C>> Host<C, P> {
         workers: u32,
         clock: Clock,
     ) -> Host<C, P> {
-        let state = State { kernel, contexts: Contexts::new(), personality, closed: false, idle: 0, watchers: 0 };
+        let contexts = Contexts::new(&kernel);
+        let state = State { kernel, contexts, personality, closed: false, idle: 0, watchers: 0 };
         let interrupts = (0..workers).map(|_| InterruptSlot::new()).collect();
         Host { inner: Arc::new(Inner { state: Mutex::new(state), work: Condvar::new(), watch: Condvar::new(), interrupts, clock }) }
     }

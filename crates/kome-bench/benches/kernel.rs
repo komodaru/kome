@@ -57,7 +57,7 @@ fn scheduling(bench: &Bench) {
     }
     for threads in [1u64, 64, 1024] {
         let (mut k, p) = kernel();
-        let mut contexts = Contexts::new();
+        let mut contexts = Contexts::new(&k);
         for _ in 0..threads {
             let (thread, _) = must(k.create_thread(p, Start::Ready));
             must(contexts.insert(thread, 0));
