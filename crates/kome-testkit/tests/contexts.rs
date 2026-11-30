@@ -12,13 +12,17 @@
 //! - 終えるときは、席に残る名前がその実行の取り出しの名前のときだけ文脈を戻す。そうでなければ
 //!   (取り除いた、置き直した、同じ実行インスタンスの別の置き場へ戻そうとした) `NoContext` で、
 //!   文脈は捨て、実行権は返ってスレッドはサービス中になる。
+//! - 一回ぶんの実行 (`run_once`) は、別の実行インスタンスの置き場なら借りる前に `Foreign` で拒み、
+//!   `Kernel` を変えない。同じ実行インスタンスなら、貸せるスレッドの席が置いてある文脈なら一つ
+//!   進めて戻し、席が無いか取り出し中なら失敗する。どの失敗でも、返った時点で貸している実行権の
+//!   数は呼ぶ前と同じである (レビュー d39ef85 §1.2)。
 #![cfg(test)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use kome::{
-    AddrWidth, Budget, Contexts, Error, InstanceId, Kernel, Limits, NotFinished, NotStarted, PageSize, Refusal, Start, StartedRun, Stop,
-    Stopped, ThreadFate, ThreadId, ThreadPhase, WorkerId, finish_run, start_run,
+    AddrWidth, Budget, Contexts, Error, Executor, InstanceId, Kernel, Limits, NotFinished, NotStarted, PageSize, Refusal, RunPermit, Start,
+    StartedRun, Stop, Stopped, ThreadFate, ThreadId, ThreadPhase, WorkerId, finish_run, run_once, start_run,
 };
 use proptest::prelude::*;
 
@@ -55,7 +59,7 @@ fn text(error: impl core::fmt::Debug) -> String {
 }
 
 fn world() -> Result<World, String> {
-    let mut a = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).map_err(text)?;
+    let mut a = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(3)).map_err(text)?;
     let page = PageSize::new(0x1000).ok_or("頁の大きさ")?;
     let (p, _) = a.create_process(AddrWidth::Bits32, page).map_err(text)?;
     let (t0, _) = a.create_thread(p, Start::Ready).map_err(text)?;
@@ -63,6 +67,21 @@ fn world() -> Result<World, String> {
     let b = a.snapshot().map_err(text)?.restore(InstanceId::new(2)).map_err(text)?;
     let places = [(Contexts::new(&a), 0), (Contexts::new(&a), 0), (Contexts::new(&b), 1)];
     Ok(World { kernels: [a, b], places, threads: [t0, t1], seats: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()], runs: Vec::new(), names: 0, reached: BTreeSet::new() })
+}
+
+/// 一回ぶんの実行 (`run_once`) だけが使う worker。始めたまま残る実行は持たない。
+const ONCE: WorkerId = WorkerId::new(2);
+
+/// 文脈を一つ進めて、譲って止まる実行器。
+struct Step;
+
+impl Executor for Step {
+    type Context = u32;
+
+    fn run(&mut self, permit: &RunPermit, context: &mut u32) -> Stopped {
+        *context = context.saturating_add(1);
+        Stopped::new(Stop::Yielded, Budget::new(permit.budget().get().min(1)))
+    }
 }
 
 fn worker(thread: usize) -> Result<WorkerId, String> {
@@ -191,6 +210,58 @@ impl World {
         Ok(())
     }
 
+    fn once(&mut self, kernel: usize, place: usize) -> Result<(), String> {
+        let bound = self.places[place].1;
+        let running = self.kernels[kernel].running_count();
+        let before = self.kernels[kernel].snapshot().map_err(text)?;
+        let got = run_once(&mut self.kernels[kernel], ONCE, &mut Step, &mut self.places[place].0);
+        if self.kernels[kernel].running_count() != running {
+            return Err(format!("run_once({kernel}, {place}) の後に貸している実行権が {running} から {} になった: {got:?}", self.kernels[kernel].running_count()));
+        }
+        if bound != kernel {
+            if got != Err(Error::Foreign) || self.kernels[kernel] != before {
+                return Err(format!("別の実行インスタンスの置き場で run_once({kernel}, {place}): {got:?}"));
+            }
+            self.reached.insert("once:foreign");
+            return Ok(());
+        }
+        // 失敗したときに選ばれたスレッドは、サービス中になった一つ。
+        let servicing: Vec<usize> = (0..2).filter(|&t| self.kernels[kernel].thread_phase(self.threads[t]) == Ok(ThreadPhase::Servicing)).collect();
+        match (got, servicing.as_slice()) {
+            (Ok(None), []) => {
+                self.reached.insert("once:idle");
+            }
+            (Ok(Some(ran)), []) => {
+                let thread = (0..2).find(|&t| self.threads[t] == ran.thread()).ok_or("実行したスレッドが分からない")?;
+                let Some(Seat::Parked(value)) = self.seats[place].get(&thread).copied() else {
+                    return Err(format!("席に文脈が無いスレッド {thread} を run_once が実行した"));
+                };
+                let after = self.places[place].0.remove(self.threads[thread]).map_err(text)?;
+                let next = value.saturating_add(1);
+                if after != Some(next) || ran.fate() != ThreadFate::Ready {
+                    return Err(format!("run_once の後の文脈が {after:?} ({:?})、モデルは {next}", ran.fate()));
+                }
+                self.places[place].0.insert(self.threads[thread], next).map_err(text)?;
+                self.seats[place].insert(thread, Seat::Parked(next));
+                self.reached.insert("once:ran");
+            }
+            (Err(error), &[thread]) => {
+                let want = match self.seats[place].get(&thread) {
+                    None => Error::Refused(Refusal::NoContext),
+                    Some(Seat::Taken(_)) => Error::Refused(Refusal::ContextBusy),
+                    Some(Seat::Parked(_)) => return Err(format!("置いてある文脈のスレッド {thread} で run_once が {error:?}")),
+                };
+                if error != want {
+                    return Err(format!("run_once が {error:?}、モデルは {want:?}"));
+                }
+                self.reached.insert(if want == Error::Refused(Refusal::NoContext) { "once:no-context" } else { "once:busy" });
+                self.resume(kernel, thread)?;
+            }
+            (other, servicing) => return Err(format!("run_once({kernel}, {place}): {other:?}、サービス中 {servicing:?}")),
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<(), String> {
         for kernel in &self.kernels {
             kernel.audit().map_err(text)?;
@@ -209,13 +280,14 @@ fn drive(ops: &[(u8, u8, u8, u8)]) -> Result<BTreeSet<&'static str>, String> {
     let mut world = world()?;
     for (step, &(code, x, y, z)) in ops.iter().enumerate() {
         let (thread, place, kernel) = (usize::from(x % 2), usize::from(y % 3), usize::from(z % 2));
-        let done = match code % 4 {
+        let done = match code % 5 {
             0 => world.insert(place, thread, u32::from(z)),
             1 => world.remove(place, thread),
             2 => world.start(kernel, place, thread),
-            _ => world.finish(usize::from(x), kernel, place, u32::from(z)),
+            3 => world.finish(usize::from(x), kernel, place, u32::from(z)),
+            _ => world.once(kernel, place),
         };
-        done.and_then(|()| world.check()).map_err(|message| format!("操作 {step} {:?}: {message}", (code % 4, x, y, z)))?;
+        done.and_then(|()| world.check()).map_err(|message| format!("操作 {step} {:?}: {message}", (code % 5, x, y, z)))?;
     }
     Ok(world.reached)
 }
@@ -225,7 +297,7 @@ fn drive(ops: &[(u8, u8, u8, u8)]) -> Result<BTreeSet<&'static str>, String> {
 fn the_generator_reaches_every_contexts_outcome() {
     let mut reached = BTreeSet::new();
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    for _ in 0..300 {
+    for _ in 0..600 {
         let ops: Vec<(u8, u8, u8, u8)> = (0..60)
             .map(|_| {
                 state ^= state << 13;
@@ -253,6 +325,11 @@ fn the_generator_reaches_every_contexts_outcome() {
         "finish:put-again",
         "finish:taken-by-another",
         "finish:same-instance-other-place",
+        "once:foreign",
+        "once:idle",
+        "once:ran",
+        "once:no-context",
+        "once:busy",
     ];
     assert_eq!(reached, BTreeSet::from(all));
 }

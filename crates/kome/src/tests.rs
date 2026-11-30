@@ -3924,14 +3924,14 @@ fn a_run_that_cannot_proceed_still_returns_its_permit() {
     let mut contexts = Contexts::new(&k);
     let mut executor = Counter { stops: Vec::new(), runs: Vec::new() };
     // 文脈の無いスレッド: 実行せず、実行権を返してサービス中にし、失敗を返す。
-    assert_eq!(run_once(&mut k, W0, &mut executor, &mut contexts).map_err(|refused| refused.error()), Err(Error::Refused(Refusal::NoContext)));
+    assert_eq!(run_once(&mut k, W0, &mut executor, &mut contexts), Err(Error::Refused(Refusal::NoContext)));
     assert_eq!((k.running_count(), k.thread_phase(t), executor.runs.len()), (0, Ok(ThreadPhase::Servicing), 0));
     k.audit().unwrap();
     // 状況と合わない理由を返した実行器: 文脈は戻っており、実行権も返っている。
     contexts.insert(t, 7).unwrap();
     ok!(k, k.continue_thread(t));
     executor.stops = vec![Stop::Interrupted];
-    assert_eq!(run_once(&mut k, W0, &mut executor, &mut contexts).map_err(|refused| refused.error()), Err(Error::Refused(Refusal::NotInterrupted)));
+    assert_eq!(run_once(&mut k, W0, &mut executor, &mut contexts), Err(Error::Refused(Refusal::NotInterrupted)));
     assert_eq!((k.running_count(), k.thread_phase(t)), (0, Ok(ThreadPhase::Servicing)));
     k.audit().unwrap();
     // 実行の途中でスレッドの文脈を取り除くと、後から戻した文脈は捨てられる。
@@ -3942,6 +3942,59 @@ fn a_run_that_cannot_proceed_still_returns_its_permit() {
     assert_eq!(contexts.save(loaded), Err(Error::Refused(Refusal::NoContext)));
     assert!(contexts.is_empty());
     let _ = k.relinquish(permit, Stop::Trap, Budget::new(0));
+}
+
+/// `run_once` の失敗は理由だけで、実行権も文脈も持たない。別の実行インスタンスの置き場は借りる前に
+/// 拒むので、何も変わらない (レビュー d39ef85 §1.2)。借りた後の失敗の全ての種類 (文脈が無い、文脈を
+/// 取り出し中、状況と合わない理由、それぞれ終了の要求の有無) でも、失敗を返した時点で貸している
+/// 実行権は無い。
+#[test]
+fn run_once_refuses_foreign_contexts_before_it_borrows() {
+    let mut a = kernel();
+    let (p, _) = process(&mut a);
+    let (t, _) = thread(&mut a, p);
+    let b = restored(&a);
+    let mut foreign = Contexts::new(&b);
+    foreign.insert(t, 3).unwrap();
+    let mut executor = Counter { stops: Vec::new(), runs: Vec::new() };
+    let before = a.snapshot().unwrap();
+    assert_eq!(run_once(&mut a, W0, &mut executor, &mut foreign), Err(Error::Foreign));
+    assert_eq!((a.running_count(), a.thread_phase(t), executor.runs.len()), (0, Ok(ThreadPhase::Ready), 0));
+    assert!(a == before, "借りる前の拒否で Kernel が変わった");
+    assert_eq!(foreign.remove(t), Ok(Some(3)), "別の置き場の文脈に触れた");
+    a.audit().unwrap();
+    // 借りた後の失敗の全ての種類。どれも実行器の結果を待たずに、または受け取った後で実行権を返している。
+    for (case, want) in [
+        ("no-context", Error::Refused(Refusal::NoContext)),
+        ("busy", Error::Refused(Refusal::ContextBusy)),
+        ("bad-stop", Error::Refused(Refusal::NotInterrupted)),
+    ] {
+        let mut k = kernel();
+        let (p, _) = process(&mut k);
+        let (t, _) = thread(&mut k, p);
+        let mut contexts = Contexts::new(&k);
+        let mut executor = Counter { stops: Vec::new(), runs: Vec::new() };
+        match case {
+            "no-context" => {}
+            "busy" => {
+                // 取り出した実行を、同じ実行インスタンスの別の置き場で終える。元の置き場の席は取り出し中のまま残る。
+                let mut other = Contexts::new(&k);
+                contexts.insert(t, 1).unwrap();
+                let permit = ok!(k, k.grant_thread(W1, t));
+                let run = start_run(&mut k, permit, &mut contexts).unwrap();
+                let refused = finish_run(&mut k, run, Stopped::new(Stop::Yielded, Budget::new(0)), &mut other).map(|_| ());
+                assert_eq!(refused.map_err(|refused| refused.error()), Err(Error::Refused(Refusal::NoContext)));
+                ok!(k, k.continue_thread(t));
+            }
+            _ => {
+                contexts.insert(t, 1).unwrap();
+                executor.stops = vec![Stop::Interrupted];
+            }
+        }
+        assert_eq!(run_once(&mut k, W0, &mut executor, &mut contexts), Err(want), "{case}");
+        assert_eq!((k.running_count(), k.thread_phase(t)), (0, Ok(ThreadPhase::Servicing)), "{case}");
+        k.audit().unwrap();
+    }
 }
 
 #[test]

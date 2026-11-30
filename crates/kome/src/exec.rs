@@ -50,6 +50,22 @@
 //! 終えもできない (どちらも何も変えずに `Foreign` で拒む)。
 //!
 //! [`run_once`] は、この約束どおりの一回ぶん (借りる、載せる、実行する、降ろす、返す) である。
+//! 失敗は理由 ([`Error`]) だけで、借りた実行権は失敗を返す前に必ず返している。失敗の値から
+//! 実行権を取り戻す口は型の上で無い (レビュー d39ef85 §1.2)。
+//!
+//! ```compile_fail
+//! fn kept<E: kome::Executor>(
+//!     kernel: &mut kome::Kernel,
+//!     worker: kome::WorkerId,
+//!     executor: &mut E,
+//!     contexts: &mut kome::Contexts<E::Context>,
+//! ) -> Option<kome::RunPermit> {
+//!     match kome::run_once(kernel, worker, executor, contexts) {
+//!         Err(kome::NotRun::NotStarted(refused)) => refused.into_permit(),
+//!         _ => None,
+//!     }
+//! }
+//! ```
 //! worker が一つのホストはこれを繰り返す。worker ごとにホストのスレッドを持つホストは、
 //! 「載せる、実行する、降ろす」を worker の側で行い、実行権と止まった理由を単一 writer へ送る。
 
@@ -526,7 +542,7 @@ impl<C> NotFinished<C> {
     }
 }
 
-/// 一回の実行 ([`run_permit`]、[`run_once`]) が成功しなかった理由。始める所と終える所のどちらで
+/// 一回の実行 ([`run_permit`]) が成功しなかった理由。始める所と終える所のどちらで
 /// 止まったかを分け、それぞれの取り戻し方を使う。
 #[must_use = "拒否された実行権や実行は、中の値から取り戻す"]
 #[derive(Debug)]
@@ -555,34 +571,44 @@ impl<C> NotRun<C> {
 /// worker の一回ぶん: 実行権を借り、文脈を載せ、実行し、文脈を降ろし、実行権を返す。
 /// 貸せるスレッドが無ければ `None`。
 ///
+/// 失敗は理由 ([`Error`]) だけで、実行権も文脈も中に持たない。借りる前に分かる拒否 (`contexts` が
+/// 別の実行インスタンスの置き場) は借りる前に返し、借りた後の失敗では実行権を必ず `kernel` へ返して
+/// いる。だから呼び出した側が失敗から取り戻すものは無い (レビュー d39ef85 §1.2)。
+///
 /// # 契約
 /// - 前: なし
-/// - 拒む: `grant` が拒めば `NotStarted(Failed)`。他は `run_permit` と同じ @test(a_run_that_cannot_proceed_still_returns_its_permit)
-/// - 後: 貸せるスレッドが無ければ `None`。あれば一度実行して結果を返す (`run_permit` と同じ) @test(a_context_follows_its_thread_across_workers)
+/// - 拒む: `contexts` が別の実行インスタンスの置き場なら、借りる前に `Foreign` で何も変えない。`grant` が拒めばその理由で何も変えない。文脈が無いか実行器が状況と合わない理由を返せば、実行権を返してスレッドをサービス中にし (終了の要求が保留されていれば終了させて文脈を取り除き)、その失敗を返す @test(a_run_that_cannot_proceed_still_returns_its_permit) @test(run_once_refuses_foreign_contexts_before_it_borrows)
+/// - 後: 貸せるスレッドが無ければ `None`。あれば文脈を載せて一度実行し、文脈を戻し、止まった理由で実行権を返して結果を返す。終了したスレッドの文脈は取り除く @test(a_context_follows_its_thread_across_workers)
 /// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held, contexts.issued
-/// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held — 借りた後の失敗では実行権を返してスレッドをサービス中にしている。`grant` の拒否では何も変えない @test(a_run_that_cannot_proceed_still_returns_its_permit)
+/// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held — 借りた後の失敗では実行権を返してスレッドをサービス中にしている。`Foreign` と `grant` の拒否では何も変えない @test(a_run_that_cannot_proceed_still_returns_its_permit) @test(run_once_refuses_foreign_contexts_before_it_borrows)
 pub fn run_once<E: Executor>(
     kernel: &mut Kernel,
     worker: WorkerId,
     executor: &mut E,
     contexts: &mut Contexts<E::Context>,
-) -> Result<Option<Ran>, NotRun<E::Context>> {
-    match kernel.grant(worker).map_err(|error| NotRun::NotStarted(NotStarted::Failed(error)))? {
-        Some(permit) => run_permit(kernel, permit, executor, contexts).map(Some),
-        None => Ok(None),
+) -> Result<Option<Ran>, Error> {
+    if contexts.instance != kernel.instance() {
+        return Err(Error::Foreign);
     }
+    let Some(permit) = kernel.grant(worker)? else {
+        return Ok(None);
+    };
+    let mut run = load_lent(kernel, permit, contexts)?;
+    let (permit, context) = run.parts();
+    let stopped = executor.run(permit, context);
+    save_lent(kernel, run, stopped, contexts).map(Some)
 }
 
 /// 借りた実行権で一回実行する。スレッドを名指しして借りた実行権 ([`Kernel::grant_thread`]) にも使う。
 ///
-/// `kernel` が貸している実行権でなければ、実行器を動かさずに、実行権をそのまま返す
-/// ([`NotStarted::Rejected`])。それ以外の失敗を返すときは、実行権を必ず `kernel` へ返している: 文脈が
+/// `kernel` が貸している実行権でないか、`contexts` が別の実行インスタンスの置き場なら (後者は
+/// [`Error::Foreign`])、実行器を動かさずに、実行権をそのまま返す ([`NotStarted::Rejected`])。それ以外の失敗を返すときは、実行権を必ず `kernel` へ返している: 文脈が
 /// 無い、または実行器が状況と合わない理由を返したときは、スレッドをサービス中にして ([`Stop::Trap`])、
 /// その失敗を返す (終了の要求が保留されていれば、スレッドは終了し、その文脈を取り除く)。スレッドが終了したら文脈を取り除く。
 ///
 /// # 契約
 /// - 前: なし
-/// - 拒む: `kernel` が貸していない実行権なら `NotStarted(Rejected)` で実行権を返す。文脈が無いか、実行器が状況と合わない理由を返せば、実行権を返してスレッドをサービス中にし (終了の要求が保留されていれば終了させて文脈を取り除き)、その失敗を返す @test(a_run_that_cannot_proceed_still_returns_its_permit) @test(a_permit_of_another_kernel_never_runs_and_comes_back_whole)
+/// - 拒む: `kernel` が貸していない実行権か、`contexts` が別の実行インスタンスの置き場なら (後者は `Foreign`)、何も変えず `NotStarted(Rejected)` で実行権を返す。文脈が無いか、実行器が状況と合わない理由を返せば、実行権を返してスレッドをサービス中にし (終了の要求が保留されていれば終了させて文脈を取り除き)、その失敗を返す @test(a_run_that_cannot_proceed_still_returns_its_permit) @test(a_permit_of_another_kernel_never_runs_and_comes_back_whole)
 /// - 後: 文脈を載せて一度実行し、文脈を戻し、止まった理由で実行権を返して結果を返す。終了したスレッドの文脈は取り除く @test(a_context_follows_its_thread_across_workers)
 /// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held, contexts.issued
 /// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held — `Rejected` の他の失敗では実行権を返し、スレッドをサービス中にしている @test(a_run_that_cannot_proceed_still_returns_its_permit)
@@ -617,9 +643,22 @@ pub fn start_run<C>(kernel: &mut Kernel, permit: RunPermit, contexts: &mut Conte
     if contexts.instance != permit.instance() {
         return Err(NotStarted::Rejected { permit, error: Error::Foreign });
     }
+    load_lent(kernel, permit, contexts).map_err(NotStarted::Failed)
+}
+
+/// [`start_run`] と [`run_once`] の共通の後半: 所属を確かめ終えた実行権で、合う文脈を取り出す。
+/// 文脈が無ければ、実行権を返してから ([`Stop::Trap`]) その失敗を返す。
+///
+/// # 契約
+/// - 前: `permit` は `kernel` が貸している実行権で、`contexts` はその実行インスタンスの置き場 @caller
+/// - 拒む: 文脈を取り出せなければ実行権を返してスレッドをサービス中にし (終了の要求が保留されていれば終了させ)、その失敗を返す @test(a_run_that_cannot_proceed_still_returns_its_permit)
+/// - 後: 実行権と、その実行のために取り出した文脈の組 @test(two_started_runs_finish_with_their_own_contexts)
+/// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, contexts.slots, contexts.held, contexts.issued
+/// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, contexts.slots, contexts.held — 実行権を返してスレッドをサービス中にしている (終了の要求が保留されていれば終了している) @test(a_run_that_cannot_proceed_still_returns_its_permit)
+fn load_lent<C>(kernel: &mut Kernel, permit: RunPermit, contexts: &mut Contexts<C>) -> Result<StartedRun<C>, Error> {
     match contexts.load(&permit) {
         Ok(loaded) => Ok(StartedRun { permit, loaded }),
-        Err(error) => Err(NotStarted::Failed(hand_back(kernel, contexts, permit, Budget::new(0), error))),
+        Err(error) => Err(hand_back(kernel, contexts, permit, Budget::new(0), error)),
     }
 }
 
@@ -641,21 +680,32 @@ pub fn finish_run<C>(kernel: &mut Kernel, run: StartedRun<C>, stopped: Stopped, 
     if contexts.instance != run.permit.instance() {
         return Err(NotFinished::Rejected { run, error: Error::Foreign });
     }
+    save_lent(kernel, run, stopped, contexts).map_err(NotFinished::Failed)
+}
+
+/// [`finish_run`] と [`run_once`] の共通の後半: 所属を確かめ終えた実行の文脈を置き場へ戻し、止まった
+/// 理由を添えて実行権を返す。失敗を返すときは、実行権を必ず返している。
+///
+/// # 契約
+/// - 前: `run` の実行権は `kernel` が貸しているもので、`contexts` はその実行インスタンスの置き場 @caller
+/// - 拒む: 文脈を戻せないか理由が実行と合わなければ、実行権を返してスレッドをサービス中にし (終了の要求が保留されていれば終了させて文脈を取り除き)、その失敗を返す @test(a_run_that_cannot_proceed_still_returns_its_permit) @test(a_bad_stop_with_a_pending_exit_ends_the_thread_and_drops_its_context)
+/// - 後: 文脈を戻し、止まった理由で実行権を返し、終了したスレッドの文脈を取り除いて結果を返す @test(a_context_follows_its_thread_across_workers)
+/// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, contexts.slots, contexts.held
+/// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, contexts.slots, contexts.held — 実行権を返し、スレッドをサービス中にしている @test(a_run_that_cannot_proceed_still_returns_its_permit)
+fn save_lent<C>(kernel: &mut Kernel, run: StartedRun<C>, stopped: Stopped, contexts: &mut Contexts<C>) -> Result<Ran, Error> {
     let StartedRun { permit, loaded } = run;
     let thread = permit.thread();
     if let Err(error) = contexts.save(loaded) {
-        return Err(NotFinished::Failed(hand_back(kernel, contexts, permit, stopped.consumed, error)));
+        return Err(hand_back(kernel, contexts, permit, stopped.consumed, error));
     }
     let fate = match kernel.relinquish(permit, stopped.stop, stopped.consumed) {
         Ok(fate) => fate,
-        Err(NotRelinquished::Rejected(permit, error)) => {
-            return Err(NotFinished::Failed(hand_back(kernel, contexts, permit, stopped.consumed, error)));
-        }
-        Err(NotRelinquished::Failed(error)) => return Err(NotFinished::Failed(error)),
+        Err(NotRelinquished::Rejected(permit, error)) => return Err(hand_back(kernel, contexts, permit, stopped.consumed, error)),
+        Err(NotRelinquished::Failed(error)) => return Err(error),
     };
     match fate {
         ThreadFate::Exited(_) => {
-            contexts.remove(thread).map_err(NotFinished::Failed)?;
+            contexts.remove(thread)?;
         }
         ThreadFate::Ready | ThreadFate::Servicing => {}
     }
