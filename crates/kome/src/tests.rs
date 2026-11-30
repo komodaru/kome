@@ -2378,6 +2378,70 @@ fn process_exit_closes_its_ends() {
     assert!(is_empty(&k));
 }
 
+/// 通信路の通知を保持して待つスレッド一つと、通信路を持つ別のプロセス。中身は `fill` バイト。
+fn retained_notifications(fill: &[u8]) -> (Kernel, ProcessId, ThreadId, ChannelCreated) {
+    let mut k = kernel();
+    let (owner, _) = process(&mut k);
+    let (watcher, _) = process(&mut k);
+    let (t, _) = thread(&mut k, watcher);
+    let made = ok!(k, k.create_channel(owner, ChannelSpec::stream(2)));
+    ok!(k, k.retain_object(watcher, made.readable()));
+    ok!(k, k.retain_object(watcher, made.writable()));
+    if !fill.is_empty() {
+        assert_eq!(ok!(k, k.send(owner, made.channel(), fill, None)), Sent::Accepted(2));
+    }
+    assert_eq!(trap(&mut k, W0), t);
+    (k, owner, t, made)
+}
+
+/// 両端が無くなった後も、保持された通知は終端の状態 (読める・書ける) を表し、待機は成立する。
+/// 閉じる順、中身の有無、待つ通知のどの組でも同じである (e7323e7 レビュー §1)。
+#[test]
+fn the_last_close_leaves_retained_notifications_at_their_final_levels() {
+    for fill in [&b""[..], &b"xy"[..]] {
+        for order in [[End::Send, End::Receive], [End::Receive, End::Send]] {
+            for (targets, mode) in [(0b01, WaitMode::Any), (0b10, WaitMode::Any), (0b11, WaitMode::All)] {
+                let case = (fill, order, targets, mode);
+                let (mut k, owner, t, made) = retained_notifications(fill);
+                let ends = [made.readable(), made.writable()];
+                let picked: Vec<ObjectId> = (0..2).filter(|i| targets & (1 << i) != 0).map(|i| ends[i]).collect();
+                let started = ok!(k, k.wait(t, &picked, mode, Deadline::Never, Interruptible::No));
+                for end in order {
+                    ok!(k, k.release_channel(owner, made.channel(), end));
+                }
+                assert_eq!(k.census().channels(), 0, "{case:?}");
+                assert_eq!(ends.map(|end| k.signal_count(end)), [Ok(1), Ok(1)], "{case:?}");
+                let woken = drain(&mut k).into_iter().filter(|e| matches!(e, Effect::WaitDone { thread, .. } if *thread == t)).count();
+                let blocked = matches!(started, WaitStart::Blocked);
+                assert_eq!(woken, usize::from(blocked), "{case:?}: 待機者が起きない");
+                assert!(!matches!(k.threads.get(t).map(|thread| &thread.run), Some(crate::thread::Run::Blocked(_))), "{case:?}");
+            }
+        }
+    }
+}
+
+/// 満杯の通信路を持つプロセスが終わると、通知を保持して書けるのを待つスレッドと、両方を待つ
+/// スレッドがどちらも起きる。終了は送る端、受ける端の順に外す (e7323e7 レビュー §1)。
+#[test]
+fn process_exit_wakes_those_waiting_on_retained_notifications() {
+    let (mut k, owner, writer, made) = retained_notifications(b"xy");
+    let watcher = k.threads.get(writer).unwrap().process;
+    let (both, _) = thread(&mut k, watcher);
+    assert_eq!(trap(&mut k, W0), both);
+    assert_eq!(wait_any(&mut k, writer, &[made.writable()]), WaitStart::Blocked);
+    assert_eq!(wait_for_both_ends(&mut k, both, &made), WaitStart::Blocked);
+    ok!(k, k.exit_process(owner, ExitCode::new(0)));
+    assert_eq!([made.readable(), made.writable()].map(|end| k.signal_count(end)), [Ok(1), Ok(1)]);
+    let woken: Vec<Effect> = drain(&mut k).into_iter().filter(|e| matches!(e, Effect::WaitDone { .. })).collect();
+    assert_eq!(
+        woken,
+        vec![
+            Effect::WaitDone { thread: writer, outcome: WaitOutcome::Signaled { index: 0 } },
+            Effect::WaitDone { thread: both, outcome: WaitOutcome::AllSignaled },
+        ]
+    );
+}
+
 #[test]
 fn channels_are_bounded_by_the_limits() {
     let mut k = kernel_with(Limits::DEFAULT.with_channels(2).with_channel_bytes(24));

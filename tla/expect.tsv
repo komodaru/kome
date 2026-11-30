@@ -48,3 +48,5 @@ ChannelWaitNoSettle.cfg	ChannelWait	NoLostWake
 ChannelWaitKeepWritable.cfg	ChannelWait	LevelsMatch
 ChannelWaitReach.cfg	ChannelWait	ReachAllWoken
 ChannelWaitReachFlip.cfg	ChannelWait	ReachBothFlip
+ChannelWaitReachClosed.cfg	ChannelWait	ReachLastClose
+ChannelWaitSkipLastSync.cfg	ChannelWait	NoLostWake

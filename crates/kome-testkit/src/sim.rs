@@ -198,6 +198,9 @@ struct Sim {
     channels: Vec<ChannelId>,
     /// 生きている通信路の独立したモデルと、その通知の資源 (読める、書ける)。
     pipes: BTreeMap<ChannelId, (Pipe<ProcessId, Parcel>, ObjectId, ObjectId)>,
+    /// 回収した通信路の通知の資源で、まだ破棄されていないもの。通知の寿命は通信路の寿命と別に
+    /// 持つ。両端が無いので、どれも終端の状態 (読める・書ける) を表し続けなければならない。
+    outlived: BTreeSet<ObjectId>,
     held: Vec<Held>,
     /// worker ごとの、中断の求めの置き場。参照ホストが使うものと同じ表現で、`Effect::Interrupt` を
     /// 受け取るたびに求めを立てる。前の実行への求めは、消さずに残す (参照ホストも消さない)。
@@ -308,6 +311,7 @@ impl Sim {
             timers: Vec::new(),
             ios: Vec::new(),
             channels: Vec::new(),
+            outlived: BTreeSet::new(),
             pipes: BTreeMap::new(),
             held: Vec::new(),
             slots: (0..WORKERS).map(|_| InterruptSlot::new()).collect(),
@@ -494,6 +498,7 @@ impl Sim {
             Effect::ObjectReclaimed { object } => {
                 retire(&mut self.gone_objects, object)?;
                 self.counted.remove(&object);
+                self.outlived.remove(&object);
                 // 両端の保持が無くなった通信路は回収され、その通知の資源はここで破棄される。
                 for (channel, (pipe, readable, writable)) in self.pipes.iter().filter(|(_, (pipe, ..))| !pipe.gone()) {
                     if *readable == object || *writable == object || pipe.parcels().any(|parcel| parcel == Parcel::Object(object)) {
@@ -755,7 +760,8 @@ impl Sim {
     }
 
     /// モデルとカーネルで、すべての通信路の中身の量、次の長さ、読める・書けるの通知を比べる。
-    /// 両端の保持が無くなった通信路は、回収されていることを確かめてモデルから外す。
+    /// 両端の保持が無くなった通信路は、回収されていることを確かめてモデルから外し、その通知の
+    /// 資源は破棄されるまで `outlived` で追い続ける。
     fn check_pipes(&mut self) -> Result<(), String> {
         let mut reclaimed = Vec::new();
         for (channel, (pipe, readable, writable)) in &self.pipes {
@@ -764,7 +770,7 @@ impl Sim {
                 if queued != Err(Error::Stale(Tag::Channel)) {
                     return Err(format!("IPC-1: 両端の保持が無い通信路が残っている: {channel:?} {queued:?}"));
                 }
-                reclaimed.push(*channel);
+                reclaimed.push((*channel, [*readable, *writable]));
                 self.reached.insert("reclaimed");
                 continue;
             }
@@ -782,8 +788,16 @@ impl Sim {
                 ));
             }
         }
-        for channel in reclaimed {
+        for (channel, ends) in reclaimed {
             self.pipes.remove(&channel);
+            // 破棄の通知が既に来ていれば、もう追わない。
+            self.outlived.extend(ends.into_iter().filter(|end| !self.gone_objects.contains(end)));
+        }
+        for object in &self.outlived {
+            if self.k.signal_count(*object) != Ok(1) {
+                return Err(format!("IPC-1: 回収した通信路の通知 {object:?} が {:?}、終端では 1", self.k.signal_count(*object)));
+            }
+            self.reached.insert("notice-outlived");
         }
         Ok(())
     }

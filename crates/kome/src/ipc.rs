@@ -570,7 +570,7 @@ impl Kernel {
     /// # 契約
     /// - 前: プロセス側の保持の記録は呼んだ側が減らしてある
     /// - 拒む: 通信路が無いか端の保持が 0 なら `Broken(ChannelKept)`。他は呼んだ関数の `Broken`
-    /// - 後: その端の保持が一つ減る。受ける端が無ければ中身と運ばれていた保持を捨て、両端が無ければ通信路を回収して通知の資源の固定を外す。確保しない @test(a_channel_without_receivers_drops_its_content) @test(process_exit_closes_its_ends)
+    /// - 後: その端の保持が一つ減る。受ける端が無ければ中身と運ばれていた保持を捨てる。どの場合も通知を中身と残った端に合わせて待機を確定し、その後で両端が無ければ通信路を回収して通知の資源の固定を外す。確保しない @test(a_channel_without_receivers_drops_its_content) @test(process_exit_closes_its_ends) @test(the_last_close_leaves_retained_notifications_at_their_final_levels) @tla(ChannelWait:LevelsMatch)
     /// - 変える: self.channels, self.channel_bytes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes
     /// - 失敗: 何も変えない
     /// - 不変: 端の保持の数は保持者の数と一致する @inv(IPC-1) @inv(OBJ-1) @inv(MEM-1)
@@ -592,9 +592,11 @@ impl Kernel {
                 }
             }
         }
+        // 最後の端を外したときも通知を最後の状態へ合わせる。通知の資源は通信路より長く保持されうる。
+        self.sync_channel(channel)?;
         let entry = self.channels.get(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;
         if entry.senders != 0 || entry.receivers != 0 {
-            return self.sync_channel(channel);
+            return Ok(());
         }
         let (readable, writable, capacity) = (entry.readable, entry.writable, entry.capacity);
         self.channels.remove(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;

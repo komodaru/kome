@@ -1185,6 +1185,8 @@ enum ChannelOp {
     Send(usize),
     /// 1 か 2 バイトを受け取る。
     Receive(usize),
+    /// 端の保持を外す (`release_channel`)。
+    Close(End),
 }
 
 struct ChannelWait;
@@ -1202,6 +1204,7 @@ impl Driven for ChannelWait {
             }
         }
         ops.extend([ChannelOp::Send(1), ChannelOp::Send(2), ChannelOp::Receive(1), ChannelOp::Receive(2)]);
+        ops.extend([ChannelOp::Close(End::Send), ChannelOp::Close(End::Receive)]);
         ops
     }
 
@@ -1214,6 +1217,10 @@ impl Driven for ChannelWait {
         }
         let made = k.create_channel(p, ChannelSpec::stream(CAP)).unwrap();
         let (c, ends) = (made.channel(), [made.readable(), made.writable()]);
+        // 通知は通信路より長く保持する (モデルの通知の寿命は通信路の寿命と別)。
+        for end in ends {
+            k.retain_object(p, end).unwrap();
+        }
         let levels = |k: &Kernel| ends.map(|end| k.signal_count(end).unwrap());
         let mut want: [Option<(usize, WaitMode)>; 2] = [None; 2];
         let mut result: [Option<(WaitOutcome, [u64; 2])>; 2] = [None; 2];
@@ -1235,13 +1242,21 @@ impl Driven for ChannelWait {
                         Err(other) => panic!("待機が {other:?} で失敗した"),
                     }
                 }
-                ChannelOp::Send(bytes) => {
-                    k.channel_queued(c).unwrap() < u64::from(CAP)
-                        && matches!(k.send(p, c, &b"xy"[..bytes], None).unwrap(), Sent::Accepted(_))
-                }
-                ChannelOp::Receive(room) => {
-                    matches!(k.receive(p, c, &mut [0u8; 2][..room]).unwrap(), Received::Data { .. })
-                }
+                ChannelOp::Send(bytes) => match k.send(p, c, &b"xy"[..bytes], None) {
+                    Ok(Sent::Accepted(_)) => true,
+                    Ok(Sent::Full | Sent::NoReceiver) | Err(Error::Stale(Tag::Channel) | Error::Refused(Refusal::NotHeld)) => false,
+                    other => panic!("送信が {other:?} になった"),
+                },
+                ChannelOp::Receive(room) => match k.receive(p, c, &mut [0u8; 2][..room]) {
+                    Ok(Received::Data { .. }) => true,
+                    Ok(Received::Empty | Received::Ended) | Err(Error::Stale(Tag::Channel) | Error::Refused(Refusal::NotHeld)) => false,
+                    other => panic!("受信が {other:?} になった"),
+                },
+                ChannelOp::Close(end) => match k.release_channel(p, c, end) {
+                    Ok(()) => true,
+                    Err(Error::Stale(Tag::Channel) | Error::Refused(Refusal::NotHeld)) => false,
+                    Err(other) => panic!("端を閉じるのが {other:?} で失敗した"),
+                },
             };
             if !accepted {
                 assert!(last, "受け付けたはずの操作を、やり直したら受け付けなかった: {path:?}");
@@ -1281,8 +1296,15 @@ impl Driven for ChannelWait {
             None => "<<>>".to_owned(),
             Some((_, [r, w])) => format!("<<{r}, {w}>>"),
         };
+        // 回収した通信路は、中身も端も 0 として見る。
+        let (queued, senders, receivers) = match k.channels.get(c) {
+            Some(entry) => (k.channel_queued(c).unwrap(), entry.senders, entry.receivers),
+            None => (0, 0, 0),
+        };
         Some(state_text(vec![
-            format!("queued = {}", k.channel_queued(c).unwrap()),
+            format!("queued = {queued}"),
+            format!("senders = {senders}"),
+            format!("receivers = {receivers}"),
             format!("readable = {readable}"),
             format!("writable = {writable}"),
             format!("phase = {}", per_thread(&phase, |waiting| quoted(if *waiting { "waiting" } else { "idle" }))),

@@ -385,6 +385,9 @@ pub const RULES: &[Rule] = &[
             Keep { path: SIM_RS, needle: "pipe.forget(process);", why: "プロセスの終了で、モデルの端を外す", broken: "" },
             Keep { path: SIM_RS, needle: "if let Some(low) = chosen.iter().find(|target| self.level(**target) == Some(false)) {", why: "確定した待機の対象が、モデルで成立していたことを確かめる (最後の状態ではなく結果を見る)", broken: "if let Some(low) = None::<&ObjectId> {" },
             Keep { path: SIM_RS, needle: "        self.check_waits()?;\n", why: "操作のたびに、成立している待機が残っていないことを確かめる", broken: "" },
+            Keep { path: IPC_RS, needle: "        self.sync_channel(channel)?;\n        let entry = self.channels.get(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;\n        if entry.senders != 0 || entry.receivers != 0 {\n            return Ok(());\n        }", why: "最後の端を外したときも、通信路を回収する前に通知を最後の状態へ合わせて待機を確定する (通知は通信路より長く保持されうる)", broken: "        let entry = self.channels.get(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;\n        if entry.senders != 0 || entry.receivers != 0 {\n            return self.sync_channel(channel);\n        }" },
+            Keep { path: SIM_RS, needle: "            self.outlived.extend(ends.into_iter().filter(|end| !self.gone_objects.contains(end)));\n", why: "回収した通信路の通知を、破棄されるまでモデルで追い続ける (通知の寿命は通信路の寿命と別)", broken: "" },
+            Keep { path: SIM_RS, needle: "            if self.k.signal_count(*object) != Ok(1) {", why: "回収した通信路の残った通知が終端の状態 (1) であることを比べる", broken: "            if false {" },
             Keep { path: "crates/kome/src/ipc.rs", needle: "        for ((object, _), changed) in levels.into_iter().zip(changed) {\n            if changed {\n                self.settle(object)?;", why: "通信路の二つの通知は、両方の数を書いてから待機を判定する", broken: "        for ((object, _), changed) in levels.into_iter().zip(changed) {\n            if changed {\n                self.settle_early(object)?;" },
         ],
         breaks: &[

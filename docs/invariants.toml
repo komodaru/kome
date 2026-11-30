@@ -152,6 +152,8 @@ tests = [
     "crates/kome-testkit/tests/sim.rs::every_property_holds_for_any_operation_sequence",
     "crates/kome-testkit/tests/sim.rs::the_generator_reaches_every_channel_outcome",
     "crates/kome/src/tests.rs::waiting_for_both_ends_never_mixes_old_and_new_levels",
+    "crates/kome/src/tests.rs::the_last_close_leaves_retained_notifications_at_their_final_levels",
+    "crates/kome/src/tests.rs::process_exit_wakes_those_waiting_on_retained_notifications",
 ]
 proofs = [
     "an_admitted_send_fits_the_channel",
@@ -159,9 +161,9 @@ proofs = [
 models = [
     "ChannelWait:LevelsMatch",
 ]
-modelled = "ChannelWait は、容量 2 バイトの流れ一つ・スレッド二つについて、1 か 2 バイトの送信と受信、二つの通知の列を「どれか一つ」か「すべて」で待つ待機の全ての順序で、読める・書けるの通知が中身と合っていることを調べる。調べるのは設計であり、Rust のコードではない。"
-tied = "状態と遷移の全体は、scripts/ci/tla.sh が TLC の状態グラフと実際の Kernel の動きを突き合わせて、過不足なく一致することを確かめる (crates/kome/src/conform.rs、docs/tla-conformance.md)。メッセージの形の通信路と端の保持、資源の受け渡しはモデルに無い。"
-tested = "メッセージの形も同じ sync_channel を通ることは、tests の試験 waiting_for_both_ends_never_mixes_old_and_new_levels が二つの形で見る。端の保持と資源の受け渡しは、tests の試験と、独立したモデルと比べる決定的シミュレーションが見る。"
+modelled = "ChannelWait は、容量 2 バイトの流れ一つ・スレッド二つについて、1 か 2 バイトの送信と受信、送る端と受ける端をどの順でも閉じること (最後の端で回収し、保持された通知は通信路より長く残る)、二つの通知の列を「どれか一つ」か「すべて」で待つ待機の全ての順序で、読める・書けるの通知が中身と残った端に合っていることを調べる。回収の前に通知を合わせない変種では、成立した待機が残る反例が出る。調べるのは設計であり、Rust のコードではない。"
+tied = "状態と遷移の全体は、scripts/ci/tla.sh が TLC の状態グラフと実際の Kernel の動きを突き合わせて、過不足なく一致することを確かめる (crates/kome/src/conform.rs、docs/tla-conformance.md)。メッセージの形の通信路、一つの端を複数で保持すること、プロセスの終了、資源の受け渡しはモデルに無い。"
+tested = "メッセージの形も同じ sync_channel を通ることは、tests の試験 waiting_for_both_ends_never_mixes_old_and_new_levels が二つの形で見る。端の保持と資源の受け渡し、プロセスの終了で閉じる端は、tests の試験と、独立したモデルと比べる決定的シミュレーション (回収した通信路の通知は破棄されるまで終端の値と比べる) が見る。"
 proved = "送信を受け付けるかどうかの判定 (ChannelSpec::admit) について、形・長さ・中身の量の全ての値。前提: 前の状態は audit が確かめる範囲にある。示すのは、メッセージを受け付けるのは長さが上限以下で数が上限より少ないときだけであること、流れは受け付けた後も容量に収まること、受け付けないのは空きが無いときだけであること。メッセージの列の中身が容量 (数 × 長さの上限) に収まることは、この二つから従うが、掛け算は証明の中で計算していない。バイト列の出し入れ、端の保持、通知、資源の受け渡しは示していない。その部分は試験と、独立したモデルと比べる決定的シミュレーションが見る。"
 scope = "一つの Kernel の中の通信路。送信と受信はスレッドを止めない (待つのは通知の資源への wait)。名前、接続、メッセージの書式は Personality が持つ。"
 

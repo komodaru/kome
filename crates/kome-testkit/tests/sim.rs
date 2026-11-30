@@ -109,6 +109,7 @@ fn the_generator_reaches_every_channel_outcome() {
         "too-small",
         "dropped-parcel",
         "reclaimed",
+        "notice-outlived",
     ];
     assert_eq!(reached, BTreeSet::from(all));
 }
