@@ -12,6 +12,7 @@ use core::num::NonZeroU32;
 
 use crate::addr::{GuestAddr, GuestRange, PageSize};
 use crate::effect::{Effect, Effects, Seats};
+use crate::sched::RunGen;
 use crate::error::{Error, Refusal};
 use crate::fast::{CodePages, TlbEntry, TlbPage, TlbWord, landing, page_base};
 use crate::id::{Arena, IoId, kind};
@@ -251,6 +252,36 @@ fn effects_emit_exactly_what_was_promised() {
     assert!(effects.promised() == 0);
     // 出した Effect は取り出されるまで席を使い続ける。
     assert!(effects.promise(1).is_ok() == (count < 2));
+}
+
+/// 中断の要求は、スレッドが予約した席の数までキューに入り、予約を減らさない (台帳 FX-1、レビュー e1a4c2c
+/// §2.5)。`emit` は中断の要求を受け付けない。終わった実行への要求を外すこと (`cancel_interrupt`) は、
+/// キューの途中の要素を外す VecDeque の操作が CBMC には大きすぎるので、試験 (effect.rs、Kernel::audit、
+/// 決定的シミュレーション) が見る。
+#[kani::proof]
+#[kani::unwind(4)]
+fn interrupts_stay_within_the_promised_seats() {
+    let mut effects = match Effects::new(2) {
+        Ok(effects) => effects,
+        Err(_) => return,
+    };
+    let count: u32 = kani::any();
+    kani::assume(count <= 2);
+    assert!(effects.promise(count).is_ok());
+    let mut threads: Arena<kind::Thread, ()> = Arena::new(crate::InstanceId::new(1), 1);
+    let thread = threads.insert(());
+    kani::assume(thread.is_ok());
+    let thread = thread.unwrap();
+    let worker = crate::sched::WorkerId::new(kani::any());
+    assert!(effects.emit(Effect::Interrupt { worker, thread, run: RunGen::new(0) }).is_err());
+    let mut sent = 0u32;
+    while sent < count {
+        assert!(effects.emit_interrupt(worker, thread, RunGen::new(u64::from(sent))).is_ok());
+        sent += 1;
+        assert!(effects.within_limit() && effects.interrupts() == sent && effects.promised() == count);
+    }
+    assert!(effects.emit_interrupt(worker, thread, RunGen::new(9)).is_err());
+    assert!(effects.interrupts() == count && effects.promised() == count);
 }
 
 /// 世代 `first` から始まる Arena で、資源を作って取り除き、もう一つ作る。古い ID と新しい ID を返す。

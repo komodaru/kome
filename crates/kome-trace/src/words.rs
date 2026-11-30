@@ -277,6 +277,11 @@ pub(crate) fn write_input(tables: &Tables, input: &Input<'_>) -> Option<String> 
             let lent = named('g', &tables.permits, permit_key(permit))?;
             format!("Relinquish {lent} {} {}", consumed.get(), stop_words(*stop))
         }
+        Input::AbandonRun(worker, run) => {
+            // 実行の番号は Kernel の中で一意なので、それを貸した実行権の番号で書く。
+            let lent = tables.permits.find(|(_, _, lent)| lent == run)?;
+            format!("AbandonRun {} g{lent}", worker.get())
+        }
         Input::CreateObject(owner, spec) => {
             format!("CreateObject {} {} {} {}", process(*owner)?, mode_word(spec.mode()), spec.initial(), spec.max())
         }
@@ -669,6 +674,15 @@ pub(crate) fn apply_input(
             // 行を読み終えてから取り出す。読めない行で、手元の実行権を失わない。
             let permit = take_permit(held, at).ok_or_else(|| format!("手元に無い実行権: {word}"))?;
             kernel.apply(Input::Relinquish(permit, stop, consumed))
+        }
+        "AbandonRun" => {
+            let worker = w.worker()?;
+            let word = w.word()?;
+            let at: Option<usize> = word.strip_prefix('g').and_then(|at| at.parse().ok());
+            w.end()?;
+            // 実行権そのものは使わない (手元に残る)。表から実行の番号だけを引く。
+            let (_, _, run) = at.and_then(|at| tables.permits.get(at)).ok_or_else(|| format!("貸していない実行権: {word}"))?;
+            kernel.apply(Input::AbandonRun(worker, run))
         }
         "CreateObject" => {
             let process = w.named('p', &tables.processes)?;

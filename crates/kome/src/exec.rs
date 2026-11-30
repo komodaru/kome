@@ -268,18 +268,24 @@ impl<C> Contexts<C> {
         slot.ok_or(Error::Refused(Refusal::NoContext))
     }
 
-    /// `thread` の最初の文脈を置く。既にあれば `Refused(ContextBusy)`。
+    /// `thread` の最初の文脈を置く。
     ///
-    /// 同じスロットを使っていた前のスレッドの文脈が残っているときも `Refused(ContextBusy)` を返す
-    /// (黙って捨てない)。終了したスレッドの文脈は [`Contexts::remove`] で取り除いておく。
+    /// `kernel` は置き場を作ったときと同じ実行インスタンスで、`thread` はその中で生きていなければ
+    /// ならない (別の `Kernel` のスレッドや終了したスレッドの文脈が席を塞ぐのを防ぐ。レビュー e1a4c2c
+    /// §2.4)。同じスロットに、終了した前のスレッドの文脈が残っていれば、それを取り除いて置き換え、
+    /// 置いてあった文脈を返す (実行のために取り出していた記録なら、返す文脈は無い)。黙っては捨てない。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: スロット番号が表せなければ `Exhausted(Identifiers)`、表を伸ばせなければ `Exhausted(HostMemory)`。スロットに文脈が残っていれば `Refused(ContextBusy)` @test(a_context_follows_its_thread_across_workers) @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
-    /// - 後: `thread` の文脈が `context` で、持っている数が一つ増える @test(a_context_follows_its_thread_across_workers)
+    /// - 拒む: `kernel` が置き場と別の実行インスタンスなら `Foreign`。`thread` が `kernel` で生きていなければ `Stale`/`Foreign`。`thread` の文脈が既にあれば `Refused(ContextBusy)`。スロット番号が表せなければ `Exhausted(Identifiers)`、表を伸ばせなければ `Exhausted(HostMemory)` @test(a_context_follows_its_thread_across_workers) @test(contexts_accept_only_live_threads_of_their_own_kernel)
+    /// - 後: `thread` の文脈が `context` になる。スロットに終了したスレッドの文脈が残っていれば取り除いて、置いてあった文脈を返し (取り出し中の記録なら `None`)、持っている数は変わらない。残っていなければ `None` を返し、持っている数が一つ増える @test(a_context_follows_its_thread_across_workers) @test(a_context_left_by_an_ended_thread_gives_way_to_the_next_one)
     /// - 変える: self.slots, self.held
-    /// - 失敗: 変えうる self.slots — 表を空の席で伸ばしてから拒むことがある。置いてある文脈と数は変えない @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
-    pub fn insert(&mut self, thread: ThreadId, context: C) -> Result<(), Error> {
+    /// - 失敗: 変えうる self.slots — 表を空の席で伸ばしてから拒むことがある。置いてある文脈と数は変えない @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread) @test(contexts_accept_only_live_threads_of_their_own_kernel)
+    pub fn insert(&mut self, kernel: &Kernel, thread: ThreadId, context: C) -> Result<Option<C>, Error> {
+        if kernel.instance() != self.instance {
+            return Err(Error::Foreign);
+        }
+        kernel.thread_phase(thread)?;
         let at = usize::try_from(thread.slot()).map_err(|_| Error::Exhausted(Resource::Identifiers))?;
         let missing = at.saturating_add(1).saturating_sub(self.slots.len());
         self.slots.reserve(missing)?;
@@ -287,12 +293,21 @@ impl<C> Contexts<C> {
             self.slots.push(None)?;
         }
         let Some(seat) = self.slots.get_mut(at) else { return Err(Error::Refused(Refusal::ContextBusy)) };
-        if seat.is_some() {
-            return Err(Error::Refused(Refusal::ContextBusy));
-        }
+        // 生きているスレッドはスロットを共有しないので、席の主が `thread` でなければ、終了したスレッドである。
+        let evicted = match seat.take() {
+            None => {
+                self.held = self.held.saturating_add(1);
+                None
+            }
+            Some(occupant) if occupant.thread == thread => {
+                *seat = Some(occupant);
+                return Err(Error::Refused(Refusal::ContextBusy));
+            }
+            Some(Slot { seat: Seat::Parked(old), .. }) => Some(old),
+            Some(Slot { seat: Seat::Loaded(_), .. }) => None,
+        };
         *seat = Some(Slot { thread, seat: Seat::Parked(context) });
-        self.held = self.held.saturating_add(1);
-        Ok(())
+        Ok(evicted)
     }
 
     /// 実行権のスレッドの文脈を取り出す。[`start_run`] だけが、受け取った実行権について一度だけ呼ぶ。

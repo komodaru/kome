@@ -27,7 +27,7 @@ fn explore(workers: u32, threads: usize, yields: u64, preemptions: Option<usize>
                 thread::spawn(move || host.work(WorkerId::new(worker), &mut support::Stepper))
             })
             .collect();
-        host.wait_until(|state| state.personality.process_exited).unwrap();
+        host.wait_until(|state| state.personality().process_exited).unwrap();
         host.close().unwrap();
         for worker in running {
             assert_eq!(worker.join().unwrap(), Ok(()));
@@ -63,7 +63,7 @@ fn an_idle_worker_is_woken_for_new_work() {
             thread::spawn(move || host.work(WorkerId::new(0), &mut support::Stepper))
         };
         host.with(|state| state.kernel.unsuspend_thread(guest)).unwrap().unwrap();
-        host.wait_until(|state| state.personality.process_exited).unwrap();
+        host.wait_until(|state| state.personality().process_exited).unwrap();
         host.close().unwrap();
         assert_eq!(running.join().unwrap(), Ok(()));
         support::check(&host, &made, 0);
@@ -130,8 +130,8 @@ fn a_failed_personality_is_never_called_again_by_another_worker() {
     builder.preemption_bound = Some(3);
     builder.check(|| {
         let (kernel, made) = support::workers_kernel(2, 2);
-        let host = Host::new(kernel, FailFirstStop::default(), 2, Clock::manual(Instant::from_nanos(0)).0);
-        host.with(|state| made.iter().for_each(|thread| state.contexts.insert(*thread, support::Guest { left: 0, steps: 0 }).unwrap())).unwrap();
+        let host = Host::new(kernel, FailFirstStop::default(), Clock::manual(Instant::from_nanos(0)).0);
+        host.with(|state| made.iter().for_each(|thread| { state.contexts.insert(&state.kernel, *thread, support::Guest { left: 0, steps: 0 }).unwrap(); })).unwrap();
         let running: Vec<_> = (0..2)
             .map(|worker| {
                 let host = host.clone();
@@ -144,6 +144,40 @@ fn a_failed_personality_is_never_called_again_by_another_worker() {
         host.with(|state| {
             state.kernel.audit().unwrap();
             assert_eq!((state.phase(), state.kernel.running_count()), (Phase::Failed(refused), 0));
+        })
+        .unwrap();
+    });
+}
+
+/// 一方の worker の実行器が panic しても、ホストはその実行を kome から取り戻して `Failed` に確定し、
+/// どの進み方でも両方の worker が戻り、貸した実行権は全て返るか取り戻されている (レビュー e1a4c2c
+/// §2.1)。取り戻すのを抜いた誤り (`--cfg host_keep_lost_run`) は、この筋書きで見つかる
+/// (`scripts/ci/loom.sh`)。
+#[test]
+fn a_panicking_executor_fails_the_host_and_gives_the_run_back() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let (kernel, made) = support::workers_kernel(2, 2);
+        let host = Host::new(kernel, support::UntilExit::default(), Clock::manual(Instant::from_nanos(0)).0);
+        host.with(|state| made.iter().for_each(|thread| { state.contexts.insert(&state.kernel, *thread, support::Guest { left: 0, steps: 0 }).unwrap(); })).unwrap();
+        let boom = host.clone();
+        let panicking = thread::spawn(move || boom.work(WorkerId::new(0), &mut support::Boom));
+        let calm = host.clone();
+        let stepping = thread::spawn(move || calm.work(WorkerId::new(1), &mut support::Stepper));
+        let panicked = panicking.join().unwrap();
+        let stepped = stepping.join().unwrap();
+        host.with(|state| {
+            state.kernel.audit().unwrap();
+            assert_eq!(state.kernel.running_count(), 0, "panic した実行の実行権が戻っていない");
+            match panicked {
+                // 貸せるスレッドが無くなる前に借りられれば、実行器は panic する。
+                Err(HostFault::ExecutorPanicked) => assert_eq!(state.phase(), Phase::Failed(HostFault::ExecutorPanicked)),
+                // もう一方の worker が先に全てを終えれば、panic する実行器は呼ばれない。
+                Ok(()) => assert!(state.personality().watch.process_exited, "panic しないまま戻ったのに仕事が残っている"),
+                other => panic!("panic する worker が {other:?} で戻った"),
+            }
+            assert_eq!(stepped, Ok(()));
         })
         .unwrap();
     });

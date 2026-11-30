@@ -60,7 +60,7 @@ fn scheduling(bench: &Bench) {
         let mut contexts = Contexts::new(&k);
         for _ in 0..threads {
             let (thread, _) = must(k.create_thread(p, Start::Ready));
-            must(contexts.insert(thread, 0));
+            must(contexts.insert(&k, thread, 0));
         }
         bench.measure(&format!("文脈つきで一回実行する (スレッド {threads} 本)"), || {
             some(must(run_once(&mut k, W0, &mut Yielder, &mut contexts)))
@@ -213,10 +213,10 @@ impl Personality<u64> for Quiet {
 fn host_run(workers: u32, threads: u64, yields: u64) {
     let (mut k, p) = kernel();
     let made: Vec<ThreadId> = (0..threads).map(|_| must(k.create_thread(p, Start::Ready)).0).collect();
-    let host: Host<u64, Quiet> = Host::new(k, Quiet::default(), workers, Clock::manual(Instant::from_nanos(0)).0);
+    let host: Host<u64, Quiet> = Host::new(k, Quiet::default(), Clock::manual(Instant::from_nanos(0)).0);
     must(host.with(|state| {
         for thread in &made {
-            must(state.contexts.insert(*thread, yields / threads));
+            must(state.contexts.insert(&state.kernel, *thread, yields / threads));
         }
     }));
     thread::scope(|scope| {
@@ -225,7 +225,7 @@ fn host_run(workers: u32, threads: u64, yields: u64) {
             scope.spawn(move || must(host.work(WorkerId::new(worker), &mut Countdown)));
         }
     });
-    must(host.with(|state| assert!(state.personality.done && state.contexts.is_empty())));
+    must(host.with(|state| assert!(state.personality().done && state.contexts.is_empty())));
 }
 
 fn hosts(bench: &Bench) {

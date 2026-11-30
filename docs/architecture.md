@@ -81,7 +81,11 @@ kome は、複数の OS Personality に共通する状態管理だけを持つ�
   ある間、同じ時刻で呼び直す。通知をまとめたり間引いたりはしないので、どこで区切っても、起床の
   順序・結果・通知の数は同じである。検査: lint `advance-bounded`。
 - 外への働きかけは `Effect` として出す。受理した操作が出しうる `Effect` の席は受理の前に
-  予約し、足りなければ受理の前に `Exhausted` を返す (台帳 FX-1)。
+  予約し、足りなければ受理の前に `Exhausted` を返す (台帳 FX-1)。実行中のスレッドへの中断の要求
+  (`Effect::Interrupt`) の席は、スレッドを作るときに予約し、スレッドが終わるまで持つ。実行権の貸し出しは
+  席を取らないので、資源を作って席が尽きても `grant` は失敗しない。実行が終われば、取り出されていない
+  中断の要求はキューから外れ、席はスレッドの予約に戻る (レビュー e1a4c2c §2.5)。検査: lint
+  `interrupt-seats`、`Kernel::audit`、Kani `interrupts_stay_within_the_promised_seats`。
 - 同じ初期状態と同じ入力列からは、同じ返答、同じ `Effect` の列、同じ状態になる。走査は ID の
   スロット順か登録順で行う。検査: `kome-testkit` の `the_same_inputs_give_the_same_state_and_effects`。
 
@@ -204,16 +208,19 @@ worker を起こす理由は、閉じた、貸せるスレッドがあるかも�
 既に眠っている者を残さない。外のコードを動かす入口 (`with`、`wait_until`、`work`) は錠を取る前に
 巻き戻しの見張り (`WakeOnUnwind`) を置き、巻き戻すときは、錠が壊れていなければホストを閉じ、眠っている
 worker と待っている者を全て起こす。錠の中の panic では錠が壊れ、起きた者はそれぞれ `Poisoned` で戻る。
-錠の外 (実行器) の panic ではホストが閉じ、起きた者は閉じたホストを見て戻る。`close` も、錠を取れなくても
+錠の外 (実行器) の panic は `work` が捕まえる。実行権と文脈は巻き戻しで失われたものとして捨て、実行は
+`Kernel::abandon_run(worker, 実行の番号)` で kome から取り戻し (スレッドはサービス中か、終了の要求があれば
+終了。worker の席と中断の要求も外れる)、同じ錠の中で段階を `Failed(ExecutorPanicked)` に確定して返す。
+取り戻さなければ、スレッドは実行中のまま、worker も空かないまま残る (レビュー e1a4c2c §2.1)。`close` も、錠を取れなくても
 全員を起こしてから `Poisoned` を返す。壊れた状態の処理を続けることはしない。Loom と Shuttle は錠の壊れを
 扱わないので、これは実スレッドの試験が、待つ者が条件変数で眠ったことを錠で確かめてから、五つの panic の
 場所ごとに確かめる (`a_panic_wakes_those_already_asleep_in_every_entry`、
 `closing_a_poisoned_host_still_wakes_those_already_asleep`)。検査: lint `host-single-writer`。
 
 ホストの段階 (`Phase`) は `Open`、`Closing`、`Failed` の三つで、`Open` から先へだけ進む。`Closing`
-(`close`、`Personality::finished`、実行器の panic) では新しい実行を始めないが、進行中の実行の返却と頼まれた
+(`close`、`Personality::finished`) では新しい実行を始めないが、進行中の実行の返却と頼まれた
 仕事は Personality に任せる (`close` の後に `with` で `preempt_thread` を呼べば、その割り込みも届く)。
-`Failed` は kome か Personality が失敗したときで、最初の失敗を持つ。Personality の契約は途中まで状態を変えて
+`Failed` は kome か Personality が失敗したとき、または実行器が panic したときで、最初の失敗を持つ。Personality の契約は途中まで状態を変えて
 から失敗することを認めているので、`Failed` の後は Personality を一度も呼ばない (レビュー d39ef85 §1.1)。
 
 - 失敗は、失敗を見つけたのと同じ錠の中で確定する。`settle` は失敗を返す前に、worker の一周は錠の中で得た
@@ -245,9 +252,20 @@ worker と待っている者を全て起こす。錠の中の panic では錠が
 | worker 二つ、仕事が最初から終わっているホスト、誰も閉じない | 全て |
 | worker 一つ、スレッド二本を続けて実行する。一本目に中断を求め、二本目が自分への求めまで止まらない | 全て |
 | worker 二つ、スレッド二本 (すぐ終了)、先に戻った方の `stopped` が失敗する。失敗した Personality を呼び直さない | 切り替えが 3 回まで |
+| worker 二つ、スレッド二本 (すぐ終了)、一方の実行器は必ず panic する。実行を取り戻し、貸した実行権が全て返る | 切り替えが 3 回まで |
 
 Loom が見るのは錠と通知の順序で、時刻は進めない (期限で起きる経路は実スレッドの試験が見る)。
-通知を一つ抜いた変種 (`--cfg loom_broken`) が行き詰まりとして見つかることも、同じスクリプトが確かめる。
+通知を一つ抜いた変種 (`--cfg loom_broken`) が行き詰まりとして見つかることも、panic した実行を取り戻さない
+変種 (`--cfg host_keep_lost_run`) が戻らない実行権として見つかることも、同じスクリプトが確かめる。
+検査: lint `lost-runs`。
+
+ホストの入口は、ホストの状態と関係の無い誤りを、閉じずに拒む。worker の席の数は `Kernel` の上限
+(`Limits::workers`) から取り、別に渡す入口は無い (`Host::new(kernel, personality, clock)`)。上限以上の番号は
+`NoWorker`。同じ番号の worker が既に `work` の中にいれば、二人目は `WorkerBusy` で戻る (席は `work` から戻る
+ときに、panic で巻き戻しても空く)。文脈を置く `Contexts::insert` は `Kernel` を受け取り、置き場と別の実行
+インスタンスなら `Foreign`、生きていないスレッドなら `Stale` で、何も置かない。終わったスレッドの文脈が
+同じ席に残っていれば、次のスレッドに席を譲り、残っていた文脈を返す (レビュー e1a4c2c §2.2-2.4)。
+検査: lint `host-entries`。
 眠る者を数え忘れる、起こす理由を一つ落とす、といった誤りも、この筋書きで行き詰まりになる。
 検査: lint `host-single-writer`。
 

@@ -21,7 +21,7 @@ use crate::kernel::Kernel;
 use crate::mem::{MapGen, MapSource};
 use crate::object::{SignalOp, SignalSpec};
 use crate::process::{ExitCode, Quota};
-use crate::sched::{Budget, NotRelinquished, Priority, RunPermit, Stop, ThreadFate, WorkerId};
+use crate::sched::{Budget, NotRelinquished, Priority, RunGen, RunPermit, Stop, ThreadFate, WorkerId};
 use crate::thread::Start;
 use crate::time::{Deadline, Instant, Period};
 use crate::timer::Advanced;
@@ -56,6 +56,8 @@ pub enum Input<'a> {
     SetPriority(ThreadId, Priority),
     /// [`Kernel::relinquish`]
     Relinquish(RunPermit, Stop, Budget),
+    /// [`Kernel::abandon_run`]
+    AbandonRun(WorkerId, RunGen),
     /// [`Kernel::create_object`]
     CreateObject(ProcessId, SignalSpec),
     /// [`Kernel::retain_object`]
@@ -205,6 +207,7 @@ impl Kernel {
                 Err(NotRelinquished::Rejected(permit, reason)) => Reply::Returned(permit, reason),
                 Err(NotRelinquished::Failed(error)) => return Err(error),
             },
+            Input::AbandonRun(worker, run) => Reply::Fate(self.abandon_run(worker, run)?),
             Input::CreateObject(process, spec) => Reply::Object(self.create_object(process, spec)?),
             Input::RetainObject(process, object) => self.retain_object(process, object).map(|()| Reply::Done)?,
             Input::ReleaseObject(process, object) => self.release_object(process, object).map(|()| Reply::Done)?,

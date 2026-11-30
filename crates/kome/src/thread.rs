@@ -144,8 +144,9 @@ impl Kernel {
         self.objects.reserve()?;
         let total = usize::try_from(self.threads.len()).unwrap_or(usize::MAX).saturating_add(1);
         self.ready.reserve_total(total)?;
-        // 終了通知の資源の破棄と、スレッドの終了。
-        self.effects.promise(2)?;
+        // 終了通知の資源の破棄と、スレッドの終了と、実行中のスレッドへの中断の要求 (スレッドが生きて
+        // いる間ずっと持つ。貸すときに取ると、資源で席が尽きたときに貸せなくなる。レビュー e1a4c2c §2.5)。
+        self.effects.promise(3)?;
         let exit_signal = self.objects.insert(Object::new(SignalSpec::new(SignalMode::Keep, 1), 0, 1))?;
         let suspend = match start {
             Start::Ready => 0,
@@ -325,8 +326,8 @@ impl Kernel {
             Run::Running { worker, interrupted, .. } if !*interrupted => {
                 *interrupted = true;
                 let worker = *worker;
-                // 席は実行権を貸すときに予約してある。
-                self.effects.emit(Effect::Interrupt { worker, thread, run })
+                // 席はスレッドを作るときに予約してある。
+                self.effects.emit_interrupt(worker, thread, run)
             }
             Run::Running { .. } | Run::Ready | Run::Servicing | Run::Blocked(_) => Ok(()),
         }
@@ -359,6 +360,8 @@ impl Kernel {
             Run::Servicing => {}
             Run::Running { .. } => return Err(Error::Broken(Invariant::RunOnePermit)),
         }
+        // 中断の要求の席。実行中でないスレッドの要求はキューに無い (実行の終わりに外してある)。
+        self.effects.forgo(1)?;
         let process = entry.process;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.threads.remove_first(|member| *member == thread).ok_or(Error::Broken(Invariant::ProcessTree))?;

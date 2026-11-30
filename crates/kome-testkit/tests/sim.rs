@@ -130,6 +130,7 @@ fn the_generator_reaches_every_scheduling_outcome() {
         "run:interrupted",
         "run:fault",
         "run:exited",
+        "run:abandoned",
         "run:budget-remains",
         "run:not-interrupted",
         "run:outranked",

@@ -14,6 +14,7 @@ a_ceiling_refuses_only_growth_past_it	-	上限 (u32)、前後の数 (usize) は�
 seats_never_promise_beyond_the_limit	-	上限、キューの数 (u64)、予約の数、足す数は全ての値。前提は無い (勘定は整数だけで、確保しない)
 seats_return_only_what_was_promised	-	上限、キューの数 (u64)、予約の数、返す数は全ての値。前提は無い
 effects_emit_exactly_what_was_promised	4	小さな上限での証明。前提: 上限は 2、キューの確保が成功した場合。予約は 2 以下の全ての数。予約した数ちょうどの発行と、その次の 1 回
+interrupts_stay_within_the_promised_seats	4	小さな上限での証明。前提: 上限は 2、キューの確保が成功した場合。予約は 2 以下の全ての数、worker の番号は全ての値。予約した数ちょうどの中断の要求と、その次の 1 回。終わった実行への要求を外すことは試験が見る
 a_removed_id_never_resolves_again	3	小さな上限での証明。前提: 表の上限は 1、確保が成功した場合。最初の世代は最大値を除く全ての値。作成・削除・再作成が 1 回ずつ
 an_exhausted_slot_is_retired	3	小さな上限での証明。前提: 表の上限は 1、確保が成功した場合。最初の世代は最大値。作成・削除・再作成が 1 回ずつ
 an_id_from_another_issuer_never_resolves	3	小さな上限での証明。前提: 表の上限は 1、確保が成功した場合。二つの実行インスタンスの識別は、互いに異なる u64 の全ての値。作成が 1 回ずつ

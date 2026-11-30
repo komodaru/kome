@@ -3,9 +3,10 @@
 //! 写しから復元した `Kernel` は、元とスレッドの ID も実行の番号も同じになりうる。その二つの
 //! `Kernel` と、元に結びついた置き場二つ・復元した方に結びついた置き場一つを用意し、文脈の
 //! 置き・取り除き、実行の開始と終了を、どの `Kernel` とどの置き場の組でも任意の順に行う。
-//! 結果は kome を使わない独立したモデルと比べる (e7323e7 レビュー §2.1・§2.2)。
+//! 結果は kome を使わない独立したモデルと比べる (e7323e7 レビュー §2.1・§2.2、e1a4c2c レビュー §2.4)。
 //!
 //! モデルの規則:
+//! - 文脈を置くときは `Kernel` を渡す。置き場の実行インスタンスと違えば何も置かずに `Foreign`。
 //! - 置き場は作った `Kernel` の実行インスタンスに結びつく。別の実行インスタンスの実行は、始める
 //!   ときも終えるときも何も変えずに `Foreign` で拒み、実行権 (終えるときは実行) をそのまま返す。
 //! - 取り出すたびに、取り出しは新しい名前を持つ。席には最後の取り出しの名前が残る。
@@ -103,15 +104,28 @@ impl World {
         k.continue_thread(self.threads[thread]).map_err(text)
     }
 
-    fn insert(&mut self, place: usize, thread: usize, value: u32) -> Result<(), String> {
-        let got = self.places[place].0.insert(self.threads[thread], value);
-        let want = if self.seats[place].contains_key(&thread) { Err(Error::Refused(Refusal::ContextBusy)) } else { Ok(()) };
+    fn insert(&mut self, kernel: usize, place: usize, thread: usize, value: u32) -> Result<(), String> {
+        let got = self.places[place].0.insert(&self.kernels[kernel], self.threads[thread], value);
+        // 置き場は、結びついた実行インスタンスの `Kernel` を渡したときだけ受け入れる (レビュー e1a4c2c §2.4)。
+        // この筋書きのスレッドは終わらないので、席を譲らせる前のスレッドは無い。
+        let want = if self.places[place].1 != kernel {
+            Err(Error::Foreign)
+        } else if self.seats[place].contains_key(&thread) {
+            Err(Error::Refused(Refusal::ContextBusy))
+        } else {
+            Ok(None)
+        };
         if got != want {
-            return Err(format!("insert({place}, {thread}): {got:?}、モデルは {want:?}"));
+            return Err(format!("insert({kernel}, {place}, {thread}): {got:?}、モデルは {want:?}"));
         }
-        if got.is_ok() {
-            self.seats[place].insert(thread, Seat::Parked(value));
-        }
+        self.reached.insert(match got {
+            Ok(_) => {
+                self.seats[place].insert(thread, Seat::Parked(value));
+                "insert:placed"
+            }
+            Err(Error::Foreign) => "insert:foreign",
+            Err(_) => "insert:busy",
+        });
         Ok(())
     }
 
@@ -241,7 +255,7 @@ impl World {
                 if after != Some(next) || ran.fate() != ThreadFate::Ready {
                     return Err(format!("run_once の後の文脈が {after:?} ({:?})、モデルは {next}", ran.fate()));
                 }
-                self.places[place].0.insert(self.threads[thread], next).map_err(text)?;
+                self.places[place].0.insert(&self.kernels[kernel], self.threads[thread], next).map_err(text)?;
                 self.seats[place].insert(thread, Seat::Parked(next));
                 self.reached.insert("once:ran");
             }
@@ -281,7 +295,7 @@ fn drive(ops: &[(u8, u8, u8, u8)]) -> Result<BTreeSet<&'static str>, String> {
     for (step, &(code, x, y, z)) in ops.iter().enumerate() {
         let (thread, place, kernel) = (usize::from(x % 2), usize::from(y % 3), usize::from(z % 2));
         let done = match code % 5 {
-            0 => world.insert(place, thread, u32::from(z)),
+            0 => world.insert(kernel, place, thread, u32::from(code >> 3)),
             1 => world.remove(place, thread),
             2 => world.start(kernel, place, thread),
             3 => world.finish(usize::from(x), kernel, place, u32::from(z)),
@@ -297,8 +311,10 @@ fn drive(ops: &[(u8, u8, u8, u8)]) -> Result<BTreeSet<&'static str>, String> {
 fn the_generator_reaches_every_contexts_outcome() {
     let mut reached = BTreeSet::new();
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    // 別の置き場に残った古い取り出しの席へ、次の実行を戻す (finish:taken-by-another) には、置き・始め・
+    // 別の置き場で終え・置き直し・始め・終える、の六つの操作が要る。置くときに Kernel も選ぶので長めに回す。
     for _ in 0..600 {
-        let ops: Vec<(u8, u8, u8, u8)> = (0..60)
+        let ops: Vec<(u8, u8, u8, u8)> = (0..120)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -313,6 +329,9 @@ fn the_generator_reaches_every_contexts_outcome() {
         }
     }
     let all = [
+        "insert:placed",
+        "insert:foreign",
+        "insert:busy",
         "start:foreign",
         "start:no-context",
         "start:busy",

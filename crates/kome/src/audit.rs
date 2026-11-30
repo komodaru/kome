@@ -5,6 +5,7 @@
 //! 履歴にかかわる条件 (終端は一度だけ、など) は、遷移規則の網羅試験・Kani・TLA+ と、
 //! testkit の履歴の監視が受け持つ。
 
+use crate::effect::Effect;
 use crate::error::Invariant;
 use crate::id::{BackingId, ObjectId, ProcessId};
 use crate::io::IoState;
@@ -612,9 +613,11 @@ impl Kernel {
         let threads: u64 = self
             .threads
             .iter()
+            // 終了の通知と中断の要求の席はいつも持ち、待っている間は待機の結果の席も持つ。中断の要求の
+            // 席は、要求をキューへ出しても予約に残る (`Effects`)。
             .map(|(_, thread)| match &thread.run {
-                Run::Running { interrupted: false, .. } | Run::Blocked(_) => 2u64,
-                Run::Running { interrupted: true, .. } | Run::Ready | Run::Servicing => 1,
+                Run::Blocked(_) => 3u64,
+                Run::Running { .. } | Run::Ready | Run::Servicing => 2,
             })
             .fold(0u64, u64::saturating_add);
         let ios: u64 =
@@ -636,7 +639,32 @@ impl Kernel {
             Invariant::EffectsKept,
             "Effect の予約数が、状態から数えた数と一致しない",
         )?;
-        ensure(self.effects.within_limit(), Invariant::EffectsKept, "Effect のキューと予約が上限を超えている")
+        ensure(self.effects.within_limit(), Invariant::EffectsKept, "Effect のキューと予約が上限を超えている")?;
+        self.audit_queued_interrupts()
+    }
+
+    /// キューの中の中断の要求を数え直し、どれもいま実行中の実行を指すことを確かめる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: キューの中の中断の要求の数が数えている値と違うか、実行中でない実行・中断を求めていない実行・違う worker を指す要求があれば `EffectsKept` の違反 @test(audit_detects_a_lost_effect_promise)
+    /// - 後: キューの中の中断の要求は、どれも中断を求めた実行中の実行を指し、数は数えている値と一致する @inv(FX-1) @inv(RUN-1)
+    fn audit_queued_interrupts(&self) -> Result<(), Violation> {
+        let mut queued = 0u64;
+        for effect in (0..=usize::MAX).map_while(|at| self.effects.peek(at)) {
+            let Effect::Interrupt { worker, thread, run } = effect else { continue };
+            queued = queued.saturating_add(1);
+            let current = self.threads.get(thread).is_some_and(|entry| {
+                entry.run_gen == run.get()
+                    && matches!(entry.run, Run::Running { worker: lent, interrupted: true, .. } if lent == worker)
+            });
+            ensure(current, Invariant::EffectsKept, "キューの中の中断の要求が、中断を求めた実行中の実行を指していない")?;
+        }
+        ensure(
+            queued == u64::from(self.effects.interrupts()),
+            Invariant::EffectsKept,
+            "キューの中の中断の要求の数が、数えている値と一致しない",
+        )
     }
 }
 

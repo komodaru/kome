@@ -1,5 +1,6 @@
 ---------------------------- MODULE RunPermits ----------------------------
-(* 複数の worker への実行権の貸し出し: 実行待ちの列、貸し出し、返却、中断の要求、停止要求。
+(* 複数の worker への実行権の貸し出し: 実行待ちの列、貸し出し、返却、中断の要求、停止要求、
+   失った実行権の取り戻し。
 
    スレッドは実行待ち・実行中・サービス中のどれかにある。実行権を貸す入口は二つある:
    順序に従う Grant (優先度が高い方、同じなら先に実行待ちになった方) と、ホストが名指しする
@@ -12,6 +13,8 @@
      sent           この実行について出した Effect::Interrupt の数
      suspend        Thread::suspend
      queue          Kernel::ready の席を、実行待ちになった順 (Waiting::turn) に並べたもの
+     lost           Kernel::abandon_run の前の、実行器が実行権を失った (落とした、panic した) 実行。
+                    実装の状態には無く、試験が実行権を手放したかで持つ
      lentSuspended  停止要求があるスレッドの実行権を貸したか
      overtaken      順序に従う貸し出しが、先に貸すべきスレッドを飛ばしたか
 
@@ -24,6 +27,9 @@
      InterruptOnce         一度の実行につき、中断の要求は一度だけ出る。
      SuspendedRunnerAsked  停止要求がある実行中のスレッドには、中断を要求してある。
      NoOvertake            順序に従う貸し出しは、先に貸すべきスレッドを飛ばさない。
+     LostOnlyWhileLent     失った実行権は、実行中のスレッドのものだけである。
+     LostReclaimable       失った実行権の実行は、貸した側がいつでも取り戻せる (レビュー e1a4c2c §2.1)。
+                           取り戻すと Trap で返したのと同じになり、worker は空き、中断の要求は消える。
      Progress              worker が実行権を返し、順序に従う貸し出しが繰り返されるなら、最も高い
                            優先度で列にあるスレッドは、必ず実行権を受け取る (停止要求で列を出る場合を除く)。
                            優先度が低いスレッドには、この保証は無い (高い方が実行待ちに戻り続ければ待ち続ける)。
@@ -45,7 +51,9 @@ CONSTANTS
     RequeueEarly,        \* TRUE: 停止要求が残っていても、一つ減らしたら列へ入れる (誤り)
     AskAgain,            \* TRUE: 中断を要求済みの実行へ、もう一度要求を出す (誤り)
     NoInterruptOnSuspend,\* TRUE: 実行中のスレッドへの停止要求で、中断を要求しない (誤り)
-    Lifo                 \* TRUE: 順序に従う貸し出しが、最後に実行待ちになったスレッドを選ぶ (誤り)
+    Lifo,                \* TRUE: 順序に従う貸し出しが、最後に実行待ちになったスレッドを選ぶ (誤り)
+    NoAbandon,           \* TRUE: 失った実行権の実行を取り戻す手段が無い (誤り。レビュー e1a4c2c の前の形)
+    AbandonKeepsWorker   \* TRUE: 取り戻しても、worker を空けない (誤り)
 
 Threads == {t1, t2, t3}
 Order == <<t1, t2, t3>>
@@ -58,10 +66,11 @@ VARIABLES
     sent,          \* この実行について出した中断の要求の数
     suspend,       \* 停止要求の数
     queue,         \* いま貸せるスレッドを、実行待ちになった順に並べた列
+    lost,          \* 実行器が失った実行権
     lentSuspended, \* 停止要求があるスレッドの実行権を貸したか
     overtaken      \* 順序に従う貸し出しが、先に貸すべきスレッドを飛ばしたか
 
-vars == <<run, on, sent, suspend, queue, lentSuspended, overtaken>>
+vars == <<run, on, sent, suspend, queue, lost, lentSuspended, overtaken>>
 
 TypeOK ==
     /\ run \in [Threads -> {"Ready", "Running", "Servicing"}]
@@ -69,6 +78,7 @@ TypeOK ==
     /\ sent \in [Threads -> 0..2]
     /\ suspend \in [Threads -> 0..MaxSuspend]
     /\ queue \in Seq(Threads)
+    /\ lost \in [Threads -> BOOLEAN]
     /\ lentSuspended \in BOOLEAN /\ overtaken \in BOOLEAN
 
 \* 作った順に実行待ちになる。
@@ -78,6 +88,7 @@ Init ==
     /\ sent = [t \in Threads |-> 0]
     /\ suspend = [t \in Threads |-> 0]
     /\ queue = Order
+    /\ lost = [t \in Threads |-> FALSE]
     /\ lentSuspended = FALSE /\ overtaken = FALSE
 
 InQueue(q) == {q[i] : i \in DOMAIN q}
@@ -107,7 +118,7 @@ Lend(w, t, ordered) ==
     /\ queue' = Without(queue, t)
     /\ lentSuspended' = (lentSuspended \/ suspend[t] > 0)
     /\ overtaken' = (overtaken \/ (ordered /\ \E other \in InQueue(queue) \ {t} : Ahead(queue, other, t)))
-    /\ UNCHANGED <<sent, suspend>>
+    /\ UNCHANGED <<sent, suspend, lost>>
 
 \* ---- worker ----
 \* 順序に従って借りる。
@@ -123,48 +134,66 @@ GrantThread(w, t) ==
 \* 実行権を返す。next は返した後の状態: 実行待ち (使い切った、譲った、中断に応じた) か、
 \* サービス中 (Personality の処理が要る)。停止要求があるスレッドは列へ入れない。
 Return(t, next) ==
-    /\ run[t] = "Running"
+    /\ run[t] = "Running" /\ ~lost[t]
     /\ run' = [run EXCEPT ![t] = next]
     /\ on' = IF KeepPermit THEN on ELSE [on EXCEPT ![t] = None]
     /\ sent' = [sent EXCEPT ![t] = 0]
     /\ queue' = IF next = "Ready" /\ suspend[t] = 0 THEN Append(queue, t) ELSE queue
-    /\ UNCHANGED <<suspend, lentSuspended, overtaken>>
+    /\ UNCHANGED <<suspend, lost, lentSuspended, overtaken>>
+
+\* 実行器が実行権を失う (落とす、panic で巻き戻す)。以後その実行権で返すことはできない。
+Lose(t) ==
+    /\ run[t] = "Running" /\ ~lost[t]
+    /\ lost' = [lost EXCEPT ![t] = TRUE]
+    /\ UNCHANGED <<run, on, sent, suspend, queue, lentSuspended, overtaken>>
+
+\* ---- 貸した側 (ホスト) ----
+\* 失った実行権の実行を取り戻す (Kernel::abandon_run)。Trap で返したのと同じく、サービス中になる。
+Abandon(t) ==
+    /\ ~NoAbandon /\ lost[t]
+    /\ run' = [run EXCEPT ![t] = "Servicing"]
+    /\ on' = IF AbandonKeepsWorker THEN on ELSE [on EXCEPT ![t] = None]
+    /\ sent' = [sent EXCEPT ![t] = 0]
+    /\ lost' = [lost EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<suspend, queue, lentSuspended, overtaken>>
 
 \* ---- Personality ----
 Continue(t) ==
     /\ run[t] = "Servicing"
     /\ run' = [run EXCEPT ![t] = "Ready"]
     /\ queue' = IF suspend[t] = 0 THEN Append(queue, t) ELSE queue
-    /\ UNCHANGED <<on, sent, suspend, lentSuspended, overtaken>>
+    /\ UNCHANGED <<on, sent, suspend, lost, lentSuspended, overtaken>>
 
 Preempt(t) ==
     /\ run[t] = "Running" /\ sent[t] < 2
     /\ sent' = Ask(t)
-    /\ UNCHANGED <<run, on, suspend, queue, lentSuspended, overtaken>>
+    /\ UNCHANGED <<run, on, suspend, queue, lost, lentSuspended, overtaken>>
 
 Suspend(t) ==
     /\ suspend[t] < MaxSuspend
     /\ suspend' = [suspend EXCEPT ![t] = @ + 1]
     /\ queue' = IF KeepSuspendedQueued THEN queue ELSE Without(queue, t)
     /\ sent' = IF run[t] = "Running" /\ ~NoInterruptOnSuspend /\ sent[t] < 2 THEN Ask(t) ELSE sent
-    /\ UNCHANGED <<run, on, lentSuspended, overtaken>>
+    /\ UNCHANGED <<run, on, lost, lentSuspended, overtaken>>
 
 Unsuspend(t) ==
     /\ suspend[t] > 0
     /\ suspend' = [suspend EXCEPT ![t] = @ - 1]
     /\ queue' = IF run[t] = "Ready" /\ (suspend[t] = 1 \/ RequeueEarly) THEN Append(queue, t) ELSE queue
-    /\ UNCHANGED <<run, on, sent, lentSuspended, overtaken>>
+    /\ UNCHANGED <<run, on, sent, lost, lentSuspended, overtaken>>
 
 Next ==
     \/ \E w \in Workers : Grant(w) \/ \E t \in Threads : GrantThread(w, t)
     \/ \E t \in Threads : Return(t, "Ready") \/ Return(t, "Servicing")
     \/ \E t \in Threads : Continue(t) \/ Preempt(t) \/ Suspend(t) \/ Unsuspend(t)
+    \/ \E t \in Threads : Lose(t) \/ Abandon(t)
 
-\* worker は、借りた実行権を必ず返す (実行量には限りがある)。順序に従う貸し出しは、
-\* できる機会が繰り返しあれば、いつかは行われる。
+\* worker は、借りた実行権を返すか失う (実行量には限りがある)。失った実行権の実行は、貸した側が
+\* いつかは取り戻す。順序に従う貸し出しは、できる機会が繰り返しあれば、いつかは行われる。
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ \A t \in Threads : WF_vars(Return(t, "Ready") \/ Return(t, "Servicing"))
+    /\ \A t \in Threads : WF_vars(Return(t, "Ready") \/ Return(t, "Servicing") \/ Lose(t))
+    /\ \A t \in Threads : WF_vars(Abandon(t))
     /\ \A w \in Workers : SF_vars(Grant(w))
 
 \* ---- 性質 ----
@@ -185,6 +214,12 @@ InterruptOnce == \A t \in Threads : sent[t] <= 1 /\ (sent[t] > 0 => run[t] = "Ru
 SuspendedRunnerAsked == \A t \in Threads : (run[t] = "Running" /\ suspend[t] > 0) => sent[t] > 0
 
 NoOvertake == ~overtaken
+
+LostOnlyWhileLent == \A t \in Threads : lost[t] => run[t] = "Running" /\ on[t] # None
+
+\* 失った実行権は、そのままではどの worker も返せない。貸した側が取り戻せなければ、スレッドは
+\* 実行中のまま残り、worker も空かない。
+LostReclaimable == \A t \in Threads : lost[t] => ENABLED Abandon(t)
 
 Progress == \A t \in Top : (t \in InQueue(queue)) ~> (run[t] = "Running" \/ suspend[t] > 0)
 

@@ -33,17 +33,19 @@
 //! [`State::unhandled`] に残る。外の I/O を始めた者や実体の中身を持つ者 (ホストの持ち主) は、
 //! [`State::take_unhandled`] で取り出して自分の資源を片付ける。最初の失敗は [`Phase::Failed`] に残る。
 
+mod stage;
 mod store;
 mod sync;
 
 use std::time::Duration;
 
 use kome::{
-    Contexts, Effect, Error, Executor, Instant, Kernel, Ran, Refusal, RunGen, RunPermit, WorkerId, finish_run, start_run,
+    Contexts, Effect, Error, Executor, Instant, Kernel, Ran, Refusal, RunGen, RunPermit, ThreadFate, WorkerId, finish_run, start_run,
 };
 
+use stage::Stage;
 pub use store::{FlatStore, fault};
-use sync::{Arc, AtomicU64, Condvar, Mutex, MutexGuard, Ordering, panicking};
+use sync::{Arc, AssertUnwindSafe, AtomicBool, AtomicU64, Condvar, Mutex, MutexGuard, Ordering, catch_unwind, panicking};
 
 /// ゲスト OS の側。呼ばれるのは常に錠の中で、`Kernel` を変えられるのはその間だけである。
 pub trait Personality<C> {
@@ -85,8 +87,8 @@ pub trait Personality<C> {
 pub enum Phase {
     /// 開いている。worker は実行権を借りて実行する。
     Open,
-    /// 終わるよう求められた ([`Host::close`]、[`Personality::finished`]、実行器の panic)。新しい実行は
-    /// 始めない。進行中の実行の返却と頼まれた仕事は、Personality に任せる。
+    /// 終わるよう求められた ([`Host::close`]、[`Personality::finished`]、ホストの外のコードの panic)。
+    /// 新しい実行は始めない。進行中の実行の返却と頼まれた仕事は、Personality に任せる。
     Closing,
     /// kome か Personality が失敗した。最初の失敗を持つ。Personality は二度と呼ばない。
     Failed(HostFault),
@@ -101,6 +103,11 @@ pub enum HostFault {
     Poisoned,
     /// その番号の worker は、このホストに無い。
     NoWorker,
+    /// その番号の worker は、既に [`Host::work`] の中にいる。
+    WorkerBusy,
+    /// 実行器が panic した。その実行の実行権と文脈は失われたので、実行は kome から取り戻し
+    /// ([`Kernel::abandon_run`])、続けない (レビュー e1a4c2c §2.1)。
+    ExecutorPanicked,
 }
 
 /// 実行権は、このホストの `Kernel` から借りて同じ `Kernel` へ返す。拒否されるのは内部の誤りである。
@@ -199,10 +206,9 @@ pub struct State<C, P> {
     pub kernel: Kernel,
     /// 実行していないスレッドの文脈。
     pub contexts: Contexts<C>,
-    /// ゲスト OS の側。ホストは、段階が `Failed` でない間だけ、その呼び口 (`stopped`、`effect`、
-    /// `finished`) を呼ぶ ([`Live`] を通す)。
-    pub personality: P,
-    phase: Phase,
+    /// 段階とゲスト OS の側 (Personality)。ホストは、段階が `Failed` でない間だけ、その呼び口
+    /// (`stopped`、`effect`、`finished`) を呼ぶ ([`Live`] を通す。`Live` は [`Stage::live`] からしか作れない)。
+    stage: Stage<P>,
     /// `Failed` の後に、Personality に渡さなかった頼まれた仕事 (出た順)。
     unhandled: Vec<Effect>,
     /// 貸せるスレッドを待って眠っている worker の数。
@@ -219,7 +225,17 @@ impl<C, P: Personality<C>> State<C, P> {
     /// - 後: 今の段階。`Failed` なら最初の失敗を持つ @test(a_failed_personality_is_never_called_again)
     #[must_use]
     pub const fn phase(&self) -> Phase {
-        self.phase
+        self.stage.phase()
+    }
+
+    /// ゲスト OS の側 (Personality) を読む。書き換えはホストだけが、段階が `Failed` でない間に行う。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: Personality への読むだけの参照 @test(workers_run_every_thread_to_its_end)
+    #[must_use]
+    pub const fn personality(&self) -> &P {
+        self.stage.personality()
     }
 
     /// `Failed` の後に Personality に渡さなかった頼まれた仕事 (出た順)。
@@ -249,12 +265,10 @@ impl<C, P: Personality<C>> State<C, P> {
     /// - 前: なし
     /// - 拒む: 段階が `Failed` なら `None` @test(a_failed_personality_is_never_called_again)
     /// - 後: `Kernel`、文脈の置き場、Personality を借りた呼び口 @test(workers_run_every_thread_to_its_end)
-    /// - 変える: self.kernel, self.contexts, self.personality
+    /// - 変える: self.kernel, self.contexts, self.stage
     fn live(&mut self) -> Option<Live<'_, C, P>> {
-        match self.phase {
-            Phase::Failed(_) => None,
-            Phase::Open | Phase::Closing => Some(Live { kernel: &mut self.kernel, contexts: &mut self.contexts, personality: &mut self.personality }),
-        }
+        let personality = self.stage.live()?;
+        Some(Live { kernel: &mut self.kernel, contexts: &mut self.contexts, personality })
     }
 
     /// 終わるよう求める。開いていれば `Closing` にする。`Closing` と `Failed` は変えない。
@@ -262,12 +276,9 @@ impl<C, P: Personality<C>> State<C, P> {
     /// # 契約
     /// - 前: なし
     /// - 後: 段階が `Open` なら `Closing`、他はそのまま @test(workers_run_every_thread_to_its_end) @test(a_failed_host_keeps_its_first_failure)
-    /// - 変える: self.phase
+    /// - 変える: self.stage
     fn close(&mut self) {
-        match self.phase {
-            Phase::Open => self.phase = Phase::Closing,
-            Phase::Closing | Phase::Failed(_) => {}
-        }
+        self.stage.close();
     }
 
     /// 失敗を確定する。最初の失敗だけを残し、渡された失敗をそのまま返す。錠の中でしか呼べない
@@ -276,13 +287,9 @@ impl<C, P: Personality<C>> State<C, P> {
     /// # 契約
     /// - 前: なし
     /// - 後: 段階が `Failed` でなければ `Failed(fault)`、`Failed` なら最初の失敗のまま。`fault` を返す @test(a_failed_personality_is_never_called_again) @test(a_failing_worker_closes_the_host_for_the_others)
-    /// - 変える: self.phase
+    /// - 変える: self.stage
     fn fail(&mut self, fault: HostFault) -> HostFault {
-        match self.phase {
-            Phase::Open | Phase::Closing => self.phase = Phase::Failed(fault),
-            Phase::Failed(_) => {}
-        }
-        fault
+        self.stage.fail(fault)
     }
 
     /// 錠の中で得た結果の失敗を、同じ錠の中で確定してから返す。
@@ -294,8 +301,8 @@ impl<C, P: Personality<C>> State<C, P> {
     /// - 前: なし
     /// - 拒む: `result` の失敗。段階を `Failed` に確定してから返す @test(a_failed_personality_is_never_called_again) @test(kome-host-std::loom a_failed_personality_is_never_called_again_by_another_worker)
     /// - 後: `result` の値
-    /// - 変える: self.phase
-    /// - 失敗: 変えうる self.phase — 最初の失敗なら `Failed` に確定している
+    /// - 変える: self.stage
+    /// - 失敗: 変えうる self.stage — 最初の失敗なら `Failed` に確定している
     fn checked<R, E: Into<HostFault>>(&mut self, result: Result<R, E>) -> Result<R, HostFault> {
         let late = cfg!(host_fail_late);
         result.map_err(|error| if late { error.into() } else { self.fail(error.into()) })
@@ -408,13 +415,36 @@ impl Interrupt {
     }
 }
 
+/// 一つの worker の席: 割り込みの求めの置き場と、[`Host::work`] の中に誰かいるかの印。
+struct Seat {
+    interrupt: InterruptSlot,
+    /// 真の間、この番号の worker は [`Host::work`] の中にいる。二人目は入口で拒む (レビュー e1a4c2c §2.3)。
+    taken: AtomicBool,
+}
+
+/// [`Host::work`] の中にいる間、worker の席を持つ。抜けるとき (巻き戻しでも) 席を放す。
+struct Taken<'a> {
+    seat: &'a Seat,
+}
+
+impl Drop for Taken<'_> {
+    /// # 契約
+    /// - 前: 席はこの値が取った @caller
+    /// - 後: 席が空く @test(a_worker_number_works_once_at_a_time)
+    /// - 変える: self.seat
+    fn drop(&mut self) {
+        self.seat.taken.store(false, Ordering::SeqCst);
+    }
+}
+
 struct Inner<C, P> {
     state: Mutex<State<C, P>>,
     /// 眠っている worker を起こす。
     work: Condvar,
     /// [`Host::wait_until`] で待っている者を起こす。
     watch: Condvar,
-    interrupts: Vec<InterruptSlot>,
+    /// worker の席。数は `Kernel` の worker の上限 ([`kome::Limits::workers`]) と同じ。
+    seats: Vec<Seat>,
     clock: Clock,
 }
 
@@ -458,21 +488,31 @@ impl<C, P: Personality<C>> Drop for WakeOnUnwind<'_, C, P> {
 }
 
 impl<C, P: Personality<C>> Host<C, P> {
-    /// `workers` 個の worker を持つホストを作る。時刻は `clock` から読む。
+    /// `Kernel` の worker の上限 ([`kome::Limits::workers`]) と同じ数の worker を持つホストを作る。
+    /// 時刻は `clock` から読む。
+    ///
+    /// worker の数を別に受け取らないので、ホストの worker が `Kernel` の上限より多くなることは無い
+    /// (多いと、worker が重なった瞬間に `grant` が `Exhausted(Workers)` で失敗する。レビュー e1a4c2c §2.2)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 閉じていない、`workers` 個の割り込みの置き場を持つホスト @test(workers_run_every_thread_to_its_end)
-    pub fn new(
-        kernel: Kernel,
-        personality: P,
-        workers: u32,
-        clock: Clock,
-    ) -> Host<C, P> {
+    /// - 後: 閉じていない、`kernel.limits().workers()` 個の worker の席を持つホスト @test(workers_run_every_thread_to_its_end) @test(the_host_has_as_many_workers_as_the_kernel_allows)
+    pub fn new(kernel: Kernel, personality: P, clock: Clock) -> Host<C, P> {
+        let workers = kernel.limits().workers();
         let contexts = Contexts::new(&kernel);
-        let state = State { kernel, contexts, personality, phase: Phase::Open, unhandled: Vec::new(), idle: 0, watchers: 0 };
-        let interrupts = (0..workers).map(|_| InterruptSlot::new()).collect();
-        Host { inner: Arc::new(Inner { state: Mutex::new(state), work: Condvar::new(), watch: Condvar::new(), interrupts, clock }) }
+        let state = State { kernel, contexts, stage: Stage::new(personality), unhandled: Vec::new(), idle: 0, watchers: 0 };
+        let seats = (0..workers).map(|_| Seat { interrupt: InterruptSlot::new(), taken: AtomicBool::new(false) }).collect();
+        Host { inner: Arc::new(Inner { state: Mutex::new(state), work: Condvar::new(), watch: Condvar::new(), seats, clock }) }
+    }
+
+    /// worker の数 (`Kernel` の worker の上限と同じ)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: worker の席の数 @test(the_host_has_as_many_workers_as_the_kernel_allows)
+    #[must_use]
+    pub fn workers(&self) -> usize {
+        self.inner.seats.len()
     }
 
     /// # 契約
@@ -492,18 +532,32 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 拒む: `worker` がこのホストに無ければ `NoWorker` @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     /// - 後: `worker` の割り込みの求めを見る口 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     pub fn interrupt(&self, worker: WorkerId) -> Result<Interrupt, HostFault> {
-        Ok(self.slot(worker)?.watch())
+        Ok(self.seat(worker)?.interrupt.watch())
     }
 
-    /// `worker` の割り込みの置き場。ホストの入口 ([`Host::work`]・[`Host::interrupt`]) と、
-    /// 割り込みを届ける処理は、worker の番号をここだけで確かめる。
+    /// `worker` の席。ホストの入口 ([`Host::work`]・[`Host::interrupt`]) と、割り込みを届ける処理は、
+    /// worker の番号をここだけで確かめる。
     ///
     /// # 契約
     /// - 前: なし
     /// - 拒む: `worker` がこのホストの worker の数以上なら `NoWorker` @test(every_entry_refuses_a_worker_the_host_does_not_have)
-    /// - 後: `worker` の置き場 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
-    fn slot(&self, worker: WorkerId) -> Result<&InterruptSlot, HostFault> {
-        usize::try_from(worker.get()).ok().and_then(|at| self.inner.interrupts.get(at)).ok_or(HostFault::NoWorker)
+    /// - 後: `worker` の席 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
+    fn seat(&self, worker: WorkerId) -> Result<&Seat, HostFault> {
+        usize::try_from(worker.get()).ok().and_then(|at| self.inner.seats.get(at)).ok_or(HostFault::NoWorker)
+    }
+
+    /// `worker` の席を取る。既に誰かが [`Host::work`] の中でその席を持っていれば拒む。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `worker` が無ければ `NoWorker`、席が取られていれば `WorkerBusy`。どちらも何も変えない @test(a_worker_number_works_once_at_a_time) @test(every_entry_refuses_a_worker_the_host_does_not_have)
+    /// - 後: 席を取った。返した値を落とすと席が空く @test(a_worker_number_works_once_at_a_time)
+    /// - 変える: self.inner
+    /// - 失敗: 何も変えない @test(a_worker_number_works_once_at_a_time)
+    fn take_seat(&self, worker: WorkerId) -> Result<Taken<'_>, HostFault> {
+        let seat = self.seat(worker)?;
+        seat.taken.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).map_err(|_| HostFault::WorkerBusy)?;
+        Ok(Taken { seat })
     }
 
     /// 時刻を進め、kome が外へ頼んだ仕事を全て処理する。錠の中で、状態を変えた後に必ず呼ぶ。
@@ -517,8 +571,8 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 前: 錠の中で呼ぶ @caller
     /// - 拒む: kome か Personality の失敗は `Kernel`。名指しの worker が無ければ `NoWorker`。どれも返す前に `Failed` に確定する @test(a_failing_callback_closes_the_host_through_every_entry) @test(a_failed_personality_is_never_called_again)
     /// - 後: 段階が `Failed` でなければ、kome の時刻が時計に追いつき、今の時刻までの期限も頼まれた仕事も (仕事の処理が足した期限と仕事も含めて) 残っておらず、Personality が終わったなら `Closing`。`Failed` なら時刻は変えず、頼まれた仕事は残っていない (割り込みは届け、終了したスレッドの文脈は捨て、他は `unhandled` へ)。期限が来たか仕事があったか閉じたとき真 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(a_deadline_set_by_an_effect_at_the_current_time_fires_before_the_host_returns) @test(a_thread_ended_while_not_running_leaves_no_context_behind) @test(a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts)
-    /// - 変える: state.kernel, state.contexts, state.personality, state.phase, state.unhandled
-    /// - 失敗: 変えうる state.kernel, state.contexts, state.personality, state.unhandled — 仕事を途中まで処理した後に失敗しうる。段階は `Failed` に確定している @test(a_failing_worker_closes_the_host_for_the_others)
+    /// - 変える: state.kernel, state.contexts, state.stage, state.unhandled
+    /// - 失敗: 変えうる state.kernel, state.contexts, state.stage, state.unhandled — 仕事を途中まで処理した後に失敗しうる。段階は `Failed` に確定している @test(a_failing_worker_closes_the_host_for_the_others)
     fn settle(&self, state: &mut State<C, P>) -> Result<bool, HostFault> {
         let settled = self.settle_phase(state);
         state.checked(settled)
@@ -530,10 +584,10 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 前: 錠の中で呼ぶ @caller
     /// - 拒む: kome か Personality の失敗は `Kernel`。名指しの worker が無ければ `NoWorker`
     /// - 後: [`Host::settle`] の「後」と同じ @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts)
-    /// - 変える: state.kernel, state.contexts, state.personality, state.phase, state.unhandled
-    /// - 失敗: 変えうる state.kernel, state.contexts, state.personality, state.unhandled — 仕事を途中まで処理した後に失敗しうる
+    /// - 変える: state.kernel, state.contexts, state.stage, state.unhandled
+    /// - 失敗: 変えうる state.kernel, state.contexts, state.stage, state.unhandled — 仕事を途中まで処理した後に失敗しうる
     fn settle_phase(&self, state: &mut State<C, P>) -> Result<bool, HostFault> {
-        match state.phase {
+        match state.phase() {
             Phase::Failed(_) => return self.drain_effects(state),
             Phase::Open | Phase::Closing => {}
         }
@@ -549,7 +603,7 @@ impl<C, P: Personality<C>> Host<C, P> {
             }
             changed = true;
         }
-        let finished = match state.phase {
+        let finished = match state.phase() {
             Phase::Open => state.live().is_some_and(|live| live.finished()),
             Phase::Closing | Phase::Failed(_) => false,
         };
@@ -592,14 +646,14 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 前: 錠の中で呼ぶ @caller
     /// - 拒む: kome か Personality の失敗は `Kernel`。名指しの worker が無ければ `NoWorker`
     /// - 後: 頼まれた仕事が残っていない。割り込みは名指しの worker の置き場へ渡し、終了したスレッドの文脈は捨て、他は段階が `Failed` でなければ Personality へ、`Failed` なら `unhandled` へ渡した。一つでも処理したとき真 @test(a_deadline_set_by_an_effect_at_the_current_time_fires_before_the_host_returns) @test(a_thread_ended_while_not_running_leaves_no_context_behind) @test(a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts)
-    /// - 変える: state.kernel, state.contexts, state.personality, state.unhandled
-    /// - 失敗: 変えうる state.kernel, state.contexts, state.personality, state.unhandled — 仕事を途中まで処理した後に失敗しうる。呼んだ側が同じ錠の中で `Failed` に確定する
+    /// - 変える: state.kernel, state.contexts, state.stage, state.unhandled
+    /// - 失敗: 変えうる state.kernel, state.contexts, state.stage, state.unhandled — 仕事を途中まで処理した後に失敗しうる。呼んだ側が同じ錠の中で `Failed` に確定する
     fn drain_effects(&self, state: &mut State<C, P>) -> Result<bool, HostFault> {
         let mut drained = false;
         while let Some(effect) = state.kernel.poll_effect() {
             drained = true;
             if let Effect::Interrupt { worker, run, .. } = effect {
-                self.slot(worker)?.ask(run);
+                self.seat(worker)?.interrupt.ask(run);
                 continue;
             }
             if let Effect::ThreadExited { thread, .. } = effect {
@@ -630,7 +684,7 @@ impl<C, P: Personality<C>> Host<C, P> {
         if state.watchers != 0 {
             self.inner.watch.notify_all();
         }
-        let reason = state.phase != Phase::Open || state.kernel.ready_count() != 0 || state.kernel.next_deadline() != before;
+        let reason = state.phase() != Phase::Open || state.kernel.ready_count() != 0 || state.kernel.next_deadline() != before;
         if state.idle != 0 && reason {
             self.inner.work.notify_all();
         }
@@ -674,7 +728,7 @@ impl<C, P: Personality<C>> Host<C, P> {
     pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {
         let _waker = WakeOnUnwind { host: self };
         let mut guard = self.lock()?;
-        while !done(&guard) && guard.phase == Phase::Open {
+        while !done(&guard) && guard.phase() == Phase::Open {
             guard.watchers = guard.watchers.saturating_add(1);
             guard = self.inner.watch.wait(guard).map_err(|_| HostFault::Poisoned)?;
             guard.watchers = guard.watchers.saturating_sub(1);
@@ -742,15 +796,15 @@ impl<C, P: Personality<C>> Host<C, P> {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `worker` がこのホストの worker の数以上なら、何も変えずに `NoWorker` @test(every_entry_refuses_a_worker_the_host_does_not_have)。kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、割り込みの名指しの worker が無ければ `NoWorker` @test(a_failing_worker_closes_the_host_for_the_others)
+    /// - 拒む: `worker` がこのホストの worker の数以上なら `NoWorker`、同じ番号の worker が既に `work` の中にいれば `WorkerBusy`。どちらも何も変えない (ホストを閉じない) @test(every_entry_refuses_a_worker_the_host_does_not_have) @test(a_worker_number_works_once_at_a_time)。実行器が panic すれば、その実行を kome から取り戻し、段階を `Failed(ExecutorPanicked)` に確定して `ExecutorPanicked` を返す @test(kome-host-std::host a_panicking_executor_fails_the_host_and_gives_the_run_back) @test(kome-host-std::loom a_panicking_executor_fails_the_host_and_gives_the_run_back)。kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、割り込みの名指しの worker が無ければ `NoWorker` @test(a_failing_worker_closes_the_host_for_the_others)
     /// - 後: ホストが閉じるまで、貸されたスレッドを `executor` で実行して返す @test(workers_run_every_thread_to_its_end) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
     /// - 変える: executor, self.inner
     /// - 失敗: 変えうる executor, self.inner — ゲストを実行した後に失敗しうる。段階は `Failed` に確定しており、他の worker も戻る @test(a_failing_worker_closes_the_host_for_the_others)
-    /// - 順序: 取りこぼした通知や二重の実行は起こらない。失敗の確定と、他の worker が次に Personality を呼ぶかの判断は同じ錠で順序づくので、失敗した Personality を他の worker が呼ぶことは無い @test(kome-host-std::loom a_failed_personality_is_never_called_again_by_another_worker)。実行器か Personality が panic で巻き戻すときも、ホストを閉じ、眠っている worker と待っている者を起こす @test(two_workers_share_one_thread) @test(two_workers_run_two_threads_to_their_ends) @test(a_panic_wakes_those_already_asleep_in_every_entry)
+    /// - 順序: 取りこぼした通知や二重の実行は起こらない。失敗の確定と、他の worker が次に Personality を呼ぶかの判断は同じ錠で順序づくので、失敗した Personality を他の worker が呼ぶことは無い @test(kome-host-std::loom a_failed_personality_is_never_called_again_by_another_worker)。実行器の panic は `Failed` に確定し、Personality が panic で巻き戻すときはホストを閉じる。どちらも眠っている worker と待っている者を起こす @test(two_workers_share_one_thread) @test(two_workers_run_two_threads_to_their_ends) @test(a_panic_wakes_those_already_asleep_in_every_entry)
     pub fn work<E: Executor<Context = C>>(&self, worker: WorkerId, executor: &mut E) -> Result<(), HostFault> {
         let _waker = WakeOnUnwind { host: self };
-        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。
-        self.slot(worker)?;
+        // 番号の誤りと同じ番号の二人目は、ホストの状態と関係が無いので、閉じずに拒む。
+        let _seat = self.take_seat(worker)?;
         let result = self.work_until_closed(worker, executor);
         if result.is_err() {
             if cfg!(host_fail_late) && let (Err(fault), Ok(mut guard)) = (result, self.inner.state.lock()) { guard.fail(fault); }
@@ -760,9 +814,36 @@ impl<C, P: Personality<C>> Host<C, P> {
         result
     }
 
+    /// 実行器が panic した実行を終わらせる。実行権と文脈は panic で失われたものとして捨て、実行は
+    /// kome から取り戻し (スレッドはサービス中か、終了の要求があれば終了)、段階を `Failed` に確定する。
+    /// 取り戻すのが失敗すればその失敗を、そうでなければ `ExecutorPanicked` を最初の失敗として残し、
+    /// 確定した失敗を返す。錠が壊れていれば `Poisoned` を返す (壊れた錠の中身は誰も使わない)。
+    ///
+    /// # 契約
+    /// - 前: `run` は `worker` の実行 `lent` で、実行器がその実行の中で panic した @caller
+    /// - 後: 錠が壊れていなければ、実行権の記録は kome から外れ、段階は `Failed` で、頼まれた仕事はホストの内側の後始末だけをして `unhandled` に残る。確定した失敗を返す @test(kome-host-std::host a_panicking_executor_fails_the_host_and_gives_the_run_back)
+    /// - 変える: self.inner
+    fn give_up(&self, worker: WorkerId, lent: RunGen, run: kome::StartedRun<C>) -> HostFault {
+        drop(run);
+        let Ok(mut guard) = self.lock() else { return HostFault::Poisoned };
+        let state = &mut *guard;
+        // `host_keep_lost_run` は、実行を取り戻さない誤り (レビュー e1a4c2c §2.1 の前の形) を Loom が
+        // 見つけることを確かめるためだけにある (`scripts/ci/loom.sh`)。
+        let abandoned = if cfg!(host_keep_lost_run) { Ok(ThreadFate::Servicing) } else { state.kernel.abandon_run(worker, lent) };
+        let fault = match abandoned {
+            Ok(_) => HostFault::ExecutorPanicked,
+            Err(error) => HostFault::Kernel(error),
+        };
+        state.fail(fault);
+        // 段階は `Failed` なので、settle は Personality を呼ばずにホストの内側の後始末だけをする。settle の
+        // 失敗も settle 自身が確定するが、最初の失敗 (`fault`) は変わらないので、ここで扱うものは無い。
+        let _settled = self.settle(state);
+        fault
+    }
+
     /// # 契約
     /// - 前: なし
-    /// - 拒む: kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、名指しの worker が無ければ `NoWorker`
+    /// - 拒む: kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、名指しの worker が無ければ `NoWorker`、実行器が panic すれば `ExecutorPanicked` (実行は取り戻し、`Failed` に確定している)
     /// - 後: 段階が `Open` でなくなるまで、貸されたスレッドを実行して返す @test(workers_run_every_thread_to_its_end)
     /// - 変える: executor, self.inner
     /// - 失敗: 変えうる executor, self.inner — ゲストを実行した後に失敗しうる。錠の中の失敗は、錠を放す前に `Failed` に確定している @test(a_failing_worker_closes_the_host_for_the_others)
@@ -777,7 +858,7 @@ impl<C, P: Personality<C>> Host<C, P> {
             let settled = self.settle(&mut guard)?;
             // 仕事が全て終わったことは settle が見つける。眠る前に確かめないと、起こす者のいない
             // 眠りに入る (最初から終わっているホスト、最後の仕事を自分で片付けた worker)。
-            if guard.phase != Phase::Open {
+            if guard.phase() != Phase::Open {
                 self.wake(&guard, before);
                 return Ok(());
             }
@@ -799,8 +880,12 @@ impl<C, P: Personality<C>> Host<C, P> {
             let started = start_run(&mut state.kernel, permit, &mut state.contexts);
             let mut run = state.checked(started)?;
             drop(guard);
+            let lent = run.permit().run();
             let (permit, context) = run.parts();
-            let stopped = executor.run(permit, context);
+            let stopped = match catch_unwind(AssertUnwindSafe(|| executor.run(permit, context))) {
+                Ok(stopped) => stopped,
+                Err(_panic) => return Err(self.give_up(worker, lent, run)),
+            };
             guard = self.lock()?;
             let before = guard.kernel.next_deadline();
             let state = &mut *guard;

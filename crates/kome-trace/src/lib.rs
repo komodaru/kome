@@ -142,6 +142,14 @@ impl<T: Copy + Ord> Names<T> {
     fn get(&self, at: usize) -> Option<T> {
         self.order.get(at).copied()
     }
+
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `matches` を満たす値が無ければ `None`
+    /// - 後: `matches` を満たす最初の値の番号 @test(every_operation_is_recorded_and_replayed)
+    fn find(&self, matches: impl Fn(&T) -> bool) -> Option<usize> {
+        self.order.iter().position(matches)
+    }
 }
 
 /// 実行権を見分ける組。一つのスレッドの実行の世代は、貸すたびに進む。

@@ -345,6 +345,7 @@ proofs = [
     "seats_never_promise_beyond_the_limit",
     "seats_return_only_what_was_promised",
     "effects_emit_exactly_what_was_promised",
+    "interrupts_stay_within_the_promised_seats",
 ]
 models = []
 proved = "席の勘定 (Seats) は整数だけなので、上限・キューの数・予約の数の全ての値について示す。I/O の遷移が出す Effect が予約に収まることは、全ての状態と出来事について示す。勘定とキューの中身が食い違わないこと (effects_emit_exactly_what_was_promised) は小さな上限での証明。前提: 上限 2、記憶域の確保が成功した場合、予約 2 以下。それより大きい上限では示していない (試験が見る)。"

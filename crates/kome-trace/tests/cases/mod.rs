@@ -17,7 +17,7 @@ use proptest::prelude::*;
 const PAGE: u64 = 0x1000;
 const INSTANCE: InstanceId = InstanceId::new(7);
 /// [`Input`] の項目の数。`step` が全ての項目を作る。
-const KINDS: u64 = 42;
+const KINDS: u64 = 43;
 
 fn limits() -> Limits {
     Limits::DEFAULT.with_workers(2).with_threads(24).with_effects(64)
@@ -156,6 +156,15 @@ fn step(r: &mut Recording, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u
             Input::Send(process?, channel?, &bytes[..len], parcel)
         }
         40 => Input::Receive(process?, channel?, &mut buffer),
+        41 => {
+            // 実行器が実行権を失ったことにして、貸した側が取り戻す。実行権は使わずに捨てる。
+            if pools.permits.is_empty() {
+                return None;
+            }
+            let permit = pools.permits.swap_remove(usize::try_from(a).unwrap() % pools.permits.len());
+            let worker = if c % 5 == 0 { WorkerId::new(permit.worker().get().wrapping_add(1) % 2) } else { permit.worker() };
+            Input::AbandonRun(worker, permit.run())
+        }
         _ => Input::PollEffect,
     };
     match r.apply(input) {
@@ -327,7 +336,7 @@ fn every_operation_is_recorded_and_replayed() {
         "ReleaseObject", "Signal", "Wait", "InterruptWait", "CreateTimer", "ArmTimer", "DisarmTimer", "DropTimer", "Advance",
         "PrepareIo", "IssueIo", "CancelIo", "Complete", "PublishIo", "ReleaseIo", "CreateBacking", "RetainBacking",
         "ReleaseBacking", "Map", "Unmap", "Protect", "CreateChannel", "RetainChannel", "ReleaseChannel", "Send", "Receive",
-        "PollEffect",
+        "AbandonRun", "PollEffect",
     ];
     assert_eq!(u64::try_from(names.len()).unwrap(), KINDS);
     let mut succeeded = std::collections::BTreeSet::new();

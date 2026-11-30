@@ -26,6 +26,8 @@ RunPermitsRequeueEarly.cfg	RunPermits	QueueExact
 RunPermitsAskAgain.cfg	RunPermits	InterruptOnce
 RunPermitsNoInterrupt.cfg	RunPermits	SuspendedRunnerAsked
 RunPermitsLifo.cfg	RunPermits	NoOvertake
+RunPermitsNoAbandon.cfg	RunPermits	LostReclaimable
+RunPermitsAbandonKeepsWorker.cfg	RunPermits	LentWhileRunning
 RunPermitsReach.cfg	RunPermits	ReachBusy
 MemBarrier.cfg	MemBarrier	ok
 MemBarrierLendBehind.cfg	MemBarrier	NoLendBehindBarrier

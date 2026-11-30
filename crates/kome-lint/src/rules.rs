@@ -24,6 +24,7 @@ const IPC_RS: &str = "crates/kome/src/ipc.rs";
 const OBJECT_RS: &str = "crates/kome/src/object.rs";
 const BACKEND_RS: &str = "crates/kome/src/backend.rs";
 const HOST_RS: &str = "crates/kome-host-std/src/lib.rs";
+const STAGE_RS: &str = "crates/kome-host-std/src/stage.rs";
 const LOOM_RS: &str = "crates/kome-host-std/tests/loom.rs";
 const LOOM_SH: &str = "scripts/ci/loom.sh";
 const SHUTTLE_RS: &str = "crates/kome-host-std/tests/shuttle.rs";
@@ -36,6 +37,7 @@ const IO_RS: &str = "crates/kome/src/io.rs";
 const FRESH_OPERATION: &str = "impl Kernel {\n    /// 新しい操作。\n    pub fn fresh_operation(&mut self) {}\n}";
 const NOTIFY_CHECKED: &str = "通知先にする資源を can_notify で確かめていない (通信路の通知の資源は通知先にできない)";
 const FINISHED_HOST_TEST: &str = "fn a_host_finished_from_the_start_lets_its_workers_go()";
+const PANICKING_EXECUTOR_TEST: &str = "fn a_panicking_executor_fails_the_host_and_gives_the_run_back()";
 const LATE_INTERRUPT_TEST: &str = "fn an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker()";
 const SHADOW_CHECKED: &str = "self.space_changed(process, ";
 const STALE_OR_FOREIGN: &str = "if self.includes(id.issuer) { Error::Stale(K::TAG) } else { Error::Foreign }";
@@ -494,12 +496,12 @@ pub const RULES: &[Rule] = &[
             Keep { path: HOST_TESTS_RS, needle: LATE_INTERRUPT_TEST, why: "実スレッド: 前の実行への中断の求めが次のスレッドを止めない", broken: "fn an_interrupt()" },
             Keep { path: SCHED_RS, needle: "        let run_gen = self.seq;\n", why: "実行の番号を、Kernel の通し番号から取る (スレッドごとに数えない)", broken: "        let run_gen = entry.run_gen.saturating_add(1);\n" },
             Keep { path: SCHED_RS, needle: "        self.unqueue(at)?;\n        self.seq = seq;\n", why: "貸すたびに、通し番号を進める", broken: "        self.unqueue(at)?;\n" },
-            Keep { path: HOST_RS, needle: "            if guard.phase != Phase::Open {\n                self.wake(&guard, before);\n                return Ok(());\n            }\n", why: "worker は、頼まれた仕事を処理した後、眠る前に段階が Open でなくなったかを確かめ直す", broken: "" },
+            Keep { path: HOST_RS, needle: "            if guard.phase() != Phase::Open {\n                self.wake(&guard, before);\n                return Ok(());\n            }\n", why: "worker は、頼まれた仕事を処理した後、眠る前に段階が Open でなくなったかを確かめ直す", broken: "" },
             Keep { path: HOST_RS, needle: "        let settled = self.settle(&mut guard);\n        self.wake(&guard, before);\n", why: "外からの操作 (with) の中で Personality が失敗したら、worker の経路と同じく settle が同じ錠の中で Failed に確定し、起こす (レビュー 21f94c7 §5、d39ef85 §1.1)", broken: "        let settled = self.settle_phase(&mut guard);\n        self.wake(&guard, before);\n" },
             Keep { path: HOST_RS, needle: "self.wanted.load(Ordering::SeqCst) == permit.run().get()", why: "中断の求めは、実行の番号が一致するときだけ見える", broken: "self.wanted.load(Ordering::SeqCst) != NO_INTERRUPT" },
-            Keep { path: HOST_RS, needle: "self.slot(worker)?.ask(run);", why: "中断の求めは、Effect::Interrupt が名指しした実行の番号で立てる", broken: "self.slot(worker)?.ask(kome::RunGen::new(0));" },
-            Keep { path: HOST_RS, needle: "        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。\n        self.slot(worker)?;\n        let result = self.work_until_closed(worker, executor);", why: "work は interrupt と同じ worker の番号の検査を入口で通す (レビュー cfdfa0a §1.6)", broken: "        let result = self.work_until_closed(worker, executor);" },
-            Keep { path: HOST_RS, needle: "        usize::try_from(worker.get()).ok().and_then(|at| self.inner.interrupts.get(at)).ok_or(HostFault::NoWorker)\n", why: "worker の番号は、割り込みの置き場の数で確かめる", broken: "        self.inner.interrupts.first().ok_or(HostFault::NoWorker)\n" },
+            Keep { path: HOST_RS, needle: "self.seat(worker)?.interrupt.ask(run);", why: "中断の求めは、Effect::Interrupt が名指しした実行の番号で立てる", broken: "self.seat(worker)?.interrupt.ask(kome::RunGen::new(0));" },
+            Keep { path: HOST_RS, needle: "        // 番号の誤りと同じ番号の二人目は、ホストの状態と関係が無いので、閉じずに拒む。\n        let _seat = self.take_seat(worker)?;\n        let result = self.work_until_closed(worker, executor);", why: "work は interrupt と同じ worker の番号の検査と、同じ番号の二人目を拒む検査を入口で通す (レビュー cfdfa0a §1.6、e1a4c2c §2.3)", broken: "        let result = self.work_until_closed(worker, executor);" },
+            Keep { path: HOST_RS, needle: "        usize::try_from(worker.get()).ok().and_then(|at| self.inner.seats.get(at)).ok_or(HostFault::NoWorker)\n", why: "worker の番号は、席の数で確かめる", broken: "        self.inner.seats.first().ok_or(HostFault::NoWorker)\n" },
             Keep { path: HOST_TESTS_RS, needle: "fn every_entry_refuses_a_worker_the_host_does_not_have() {", why: "実スレッド: work と interrupt が、無い worker の番号を同じく拒む", broken: "fn every_entry()" },
             Keep { path: HOST_RS, needle: "        loop {\n            changed |= self.fire_due(state, now)?;\n            if !self.drain_effects(state)? {\n                break;\n            }\n            changed = true;\n        }\n", why: "Effect の処理が足した今の時刻の期限も処理するまで、期限の処理と仕事の処理を繰り返す (レビュー cfdfa0a §1.2)", broken: "        changed |= self.fire_due(state, now)?;\n        changed |= self.drain_effects(state)?;\n" },
             Keep { path: HOST_TESTS_RS, needle: "fn a_deadline_set_by_an_effect_at_the_current_time_fires_before_the_host_returns() {", why: "実スレッド: Effect の処理の中で設定した今の時刻のタイマも、with が戻る前に処理する", broken: "fn a_deadline_from_effect()" },
@@ -513,6 +515,68 @@ pub const RULES: &[Rule] = &[
         ],
         breaks: &[
             |repo| repo.edit(SIM_TESTS_RS, |text| text.replace("        \"run:other-thread-after-interrupt\",\n", "")),
+        ],
+    },
+    Rule {
+        id: "lost-runs",
+        about: "実行器が実行権を失っても (落とす、panic で巻き戻す)、貸した側が worker と実行の番号で実行を取り戻せる (Kernel::abandon_run)。参照ホストは実行器の panic を捕まえて取り戻し、Failed に確定する。モデル (RunPermits の Lose / Abandon) と突き合わせる (レビュー e1a4c2c §2.1)",
+        check: lost_runs,
+        keeps: &[
+            Keep { path: SCHED_RS, needle: "    pub fn abandon_run(&mut self, worker: WorkerId, run: RunGen) -> Result<ThreadFate, Error> {\n", why: "失った実行権の実行を取り戻す入口", broken: "    pub fn abandon_run_by_thread(&mut self, worker: WorkerId, run: RunGen) -> Result<ThreadFate, Error> {\n" },
+            Keep { path: SCHED_RS, needle: "        if entry.run_gen != run.0 {\n            return Err(Error::Refused(Refusal::StalePermit));\n        }\n", why: "取り戻すのは、名指しの実行の番号が今の実行と一致するときだけ (終わった実行の番号で次の実行を取り戻さない)", broken: "" },
+            Keep { path: HOST_RS, needle: "        let abandoned = if cfg!(host_keep_lost_run) { Ok(ThreadFate::Servicing) } else { state.kernel.abandon_run(worker, lent) };\n", why: "参照ホストは panic した実行器の実行を kome から取り戻す", broken: "        let abandoned: Result<ThreadFate, Error> = Ok(ThreadFate::Servicing);\n" },
+            Keep { path: HOST_RS, needle: "            Ok(_) => HostFault::ExecutorPanicked,\n            Err(error) => HostFault::Kernel(error),\n        };\n        state.fail(fault);\n", why: "実行器の panic は、取り戻したのと同じ錠の中で Failed に確定する", broken: "            Ok(_) => HostFault::ExecutorPanicked,\n            Err(error) => HostFault::Kernel(error),\n        };\n" },
+            Keep { path: LOOM_SH, needle: "if RUSTFLAGS=\"--cfg loom --cfg host_keep_lost_run\" cargo test -p kome-host-std --test loom --release --locked a_panicking_executor_fails_the_host_and_gives_the_run_back >\"$log\" 2>&1; then\n", why: "Loom が、panic した実行を取り戻さない誤りを見つけることを確かめる", broken: "if false; then\n" },
+            Keep { path: LOOM_SH, needle: "if ! grep -q \"panic した実行の実行権が戻っていない\" \"$log\"; then\n", why: "見つかった理由が、戻らない実行権であることを確かめる", broken: "if false; then\n" },
+            Keep { path: LOOM_RS, needle: PANICKING_EXECUTOR_TEST, why: "Loom: panic した実行器の実行を取り戻し、別の worker が残りを実行する", broken: "fn a_panicking_executor()" },
+            Keep { path: HOST_TESTS_RS, needle: PANICKING_EXECUTOR_TEST, why: "実スレッド: panic した実行器の実行を取り戻し、Failed に確定する", broken: "fn a_panicking_executor()" },
+            Keep { path: TESTS_RS, needle: "fn an_abandoned_run_frees_its_thread_and_its_worker() {", why: "取り戻した実行のスレッドと worker が空く試験", broken: "fn an_abandoned_run() {" },
+            Keep { path: SIM_RS, needle: "        self.reached.insert(\"run:abandoned\");\n", why: "決定的シミュレーション: 実行を取り戻す道を通る", broken: "" },
+            Keep { path: SIM_TESTS_RS, needle: "        \"run:abandoned\",\n", why: "決定的シミュレーション: 実行を取り戻す道に到達したことを確かめる", broken: "" },
+            Keep { path: "tla/RunPermits.tla", needle: "LostReclaimable == \\A t \\in Threads : lost[t] => ENABLED Abandon(t)\n", why: "モデル: 失った実行権の実行は、貸した側がいつでも取り戻せる", broken: "LostReclaimable == TRUE\n" },
+            Keep { path: EXPECT, needle: "RunPermitsNoAbandon.cfg\tRunPermits\tLostReclaimable\n", why: "モデル: 取り戻す手段が無い形で LostReclaimable の反例が出ることを確かめる", broken: "" },
+            Keep { path: CONFORM_RS, needle: "                PermitOp::Abandon(at) => lost[at].take().is_some_and(|(worker, run)| {\n", why: "モデルの Abandon を、実装の abandon_run と突き合わせる", broken: "                PermitOp::Abandon(at) => lost[at].is_some_and(|(worker, run)| {\n" },
+        ],
+        breaks: &[
+            |repo| repo.edit(HOST_RS, |text| text.replace("match catch_unwind(AssertUnwindSafe(|| executor.run(permit, context))) {", "match Ok::<Stopped, ()>(executor.run(permit, context)) {")),
+            |repo| repo.append(HOST_RS, "fn again<E: Executor>(executor: &mut E, permit: &RunPermit, context: &mut E::Context) -> Stopped { executor.run(permit, context) }"),
+        ],
+    },
+    Rule {
+        id: "interrupt-seats",
+        about: "中断の要求 (Effect::Interrupt) の席はスレッドを作るときに予約し、スレッドが終わるまで持つ。貸し出しは席を取らないので、資源を作って席が尽きても grant は失敗しない。中断の要求は専用の入口 emit_interrupt からだけ出し、終わった実行への要求は take_back が外す (レビュー e1a4c2c §2.5)",
+        check: interrupt_seats,
+        keeps: &[
+            Keep { path: "crates/kome/src/thread.rs", needle: "        self.effects.promise(3)?;\n        let exit_signal", why: "スレッドを作るとき、終了通知の資源の破棄・スレッドの終了・中断の要求の三つの席を予約する", broken: "        self.effects.promise(2)?;\n        let exit_signal" },
+            Keep { path: EFFECT_RS, needle: "    pub(crate) fn emit(&mut self, effect: Effect) -> Result<(), Error> {\n        if let Effect::Interrupt { .. } = effect {\n            return Err(Error::Broken(Invariant::EffectsKept));\n        }\n", why: "予約を減らす emit は、中断の要求を受け付けない (席はスレッドの予約にある)", broken: "    pub(crate) fn emit(&mut self, effect: Effect) -> Result<(), Error> {\n" },
+            Keep { path: EFFECT_RS, needle: "        let interrupts = self.interrupts.checked_add(1).filter(|count| *count <= self.seats.promised());\n", why: "キューの中の中断の要求は、予約の席の数を超えない", broken: "        let interrupts = self.interrupts.checked_add(1);\n" },
+            Keep { path: SCHED_RS, needle: "        if interrupted {\n            // 終わった実行への、まだ取り出されていない中断の要求は、もう止める相手がいない。外せば\n            // 席はスレッドの予約へ戻る (取り出し済みなら、取り出したときに戻っている)。\n            self.effects.cancel_interrupt(run);\n        }\n", why: "実行の終わりに、取り出されていない中断の要求を外す (キューの中の要求は、いつも実行中の実行を指す)", broken: "" },
+            Keep { path: "crates/kome/src/audit.rs", needle: "fn audit_queued_interrupts(", why: "Kernel::audit が、キューの中の中断の要求が実行中の実行を指すことと数を確かめる", broken: "fn audit_queued_interrupts_unused(" },
+            Keep { path: TESTS_RS, needle: "fn creating_objects_until_the_seats_run_out_never_stops_a_grant() {", why: "資源で席が尽きても grant が失敗しない試験", broken: "fn creating_objects() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(SCHED_RS, |text| text.replacen("        let run_gen = self.seq;\n", "        self.effects.promise(1)?;\n        let run_gen = self.seq;\n", 1)),
+            |repo| repo.append("crates/kome/src/thread.rs", "fn shout(k: &mut Kernel, worker: WorkerId, thread: ThreadId) -> Result<(), Error> { k.effects.emit(Effect::Interrupt { worker, thread, run: RunGen::new(0) }) }"),
+            |repo| repo.append("crates/kome/src/mem.rs", "fn shout(k: &mut Kernel, worker: WorkerId, thread: ThreadId) -> Result<(), Error> { k.effects.emit_interrupt(worker, thread, RunGen::new(0)) }"),
+        ],
+    },
+    Rule {
+        id: "host-entries",
+        about: "ホストの入口は、ホストと関係の無い誤りを閉じずに拒む: worker の数は Kernel の上限から取り (別に渡さない)、同じ番号の worker の二人目は WorkerBusy。文脈の表は、同じ Kernel の生きているスレッドの文脈だけを受け取る (レビュー e1a4c2c §2.2-2.4)",
+        check: host_entries,
+        keeps: &[
+            Keep { path: HOST_RS, needle: "    pub fn new(kernel: Kernel, personality: P, clock: Clock) -> Host<C, P> {\n        let workers = kernel.limits().workers();\n", why: "worker の席の数は Kernel の上限と同じ (上限より多い席を作れない)", broken: "    pub fn new(kernel: Kernel, personality: P, clock: Clock) -> Host<C, P> {\n        let workers = kernel.limits().workers().saturating_add(1);\n" },
+            Keep { path: HOST_RS, needle: "        seat.taken.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).map_err(|_| HostFault::WorkerBusy)?;\n", why: "同じ番号の worker の席は、一人だけが取れる", broken: "        seat.taken.store(true, Ordering::SeqCst);\n" },
+            Keep { path: HOST_RS, needle: "    fn drop(&mut self) {\n        self.seat.taken.store(false, Ordering::SeqCst);\n", why: "work から戻れば (panic で巻き戻しても) 席が空く", broken: "    fn drop(&mut self) {\n" },
+            Keep { path: EXEC_RS, needle: "    pub fn insert(&mut self, kernel: &Kernel, thread: ThreadId, context: C) -> Result<Option<C>, Error> {\n        if kernel.instance() != self.instance {\n            return Err(Error::Foreign);\n        }\n        kernel.thread_phase(thread)?;\n", why: "文脈は、同じ Kernel の生きているスレッドについてだけ受け取る", broken: "    pub fn insert(&mut self, kernel: &Kernel, thread: ThreadId, context: C) -> Result<Option<C>, Error> {\n        let _ = kernel;\n" },
+            Keep { path: HOST_TESTS_RS, needle: "fn a_worker_number_works_once_at_a_time() {", why: "実スレッド: 同じ番号の二人目を、ホストを閉じずに拒む", broken: "fn a_worker_number() {" },
+            Keep { path: HOST_TESTS_RS, needle: "fn the_host_has_as_many_workers_as_the_kernel_allows() {", why: "実スレッド: 上限より大きい番号の worker を拒む", broken: "fn the_host_has() {" },
+            Keep { path: TESTS_RS, needle: "fn contexts_accept_only_live_threads_of_their_own_kernel() {", why: "別の Kernel と終わったスレッドの文脈を拒む試験", broken: "fn contexts_accept() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(HOST_RS, |text| text.replacen("    pub fn new(kernel: Kernel, personality: P, clock: Clock) -> Host<C, P> {", "    pub fn new(kernel: Kernel, personality: P, workers: u32, clock: Clock) -> Host<C, P> {", 1)),
+            |repo| repo.edit(EXEC_RS, |text| text.replacen("    pub fn insert(&mut self, kernel: &Kernel, thread: ThreadId, context: C)", "    pub fn insert(&mut self, thread: ThreadId, context: C)", 1)),
+            |repo| repo.edit(HOST_RS, |text| text.replacen("        let _seat = self.take_seat(worker)?;\n", "        self.seat(worker)?;\n", 1)),
         ],
     },
     Rule {
@@ -562,11 +626,13 @@ pub const RULES: &[Rule] = &[
         about: "参照ホストは、kome か Personality の失敗を見つけたのと同じ錠の中で Failed に確定し、Failed の後は Personality を呼ばない (呼び口は Live だけで、Live は Failed では作れない)。Failed の後もホストの内側の後始末 (実行権の返却、文脈の回収、割り込み) は続け、残りの頼まれた仕事は unhandled に残す (レビュー d39ef85 §1.1)",
         check: host_failed_final,
         keeps: &[
-            Keep { path: HOST_RS, needle: "    fn live(&mut self) -> Option<Live<'_, C, P>> {\n        match self.phase {\n            Phase::Failed(_) => None,\n", why: "Personality の呼び口 (Live) を、Failed のホストでは作らない", broken: "    fn live(&mut self) -> Option<Live<'_, C, P>> {\n        match self.phase {\n            Phase::Failed(_) => Some(Live { kernel: &mut self.kernel, contexts: &mut self.contexts, personality: &mut self.personality }),\n" },
-            Keep { path: HOST_RS, needle: "            Phase::Open | Phase::Closing => self.phase = Phase::Failed(fault),\n            Phase::Failed(_) => {}\n", why: "最初の失敗を残す (後の失敗や close で上書きしない)", broken: "            Phase::Open | Phase::Closing | Phase::Failed(_) => self.phase = Phase::Failed(fault),\n" },
-            Keep { path: HOST_RS, needle: "            Phase::Open => self.phase = Phase::Closing,\n            Phase::Closing | Phase::Failed(_) => {}\n", why: "close は Failed を Closing に戻さない", broken: "            Phase::Open | Phase::Failed(_) => self.phase = Phase::Closing,\n            Phase::Closing => {}\n" },
+            Keep { path: STAGE_RS, needle: "    pub(crate) fn live(&mut self) -> Option<&mut P> {\n        match self.phase {\n            Phase::Failed(_) => None,\n", why: "Personality への書き換えられる参照 (Live の材料) を、Failed のホストでは渡さない", broken: "    pub(crate) fn live(&mut self) -> Option<&mut P> {\n        match self.phase {\n            Phase::Failed(_) => Some(&mut self.personality),\n" },
+            Keep { path: HOST_RS, needle: "    fn live(&mut self) -> Option<Live<'_, C, P>> {\n        let personality = self.stage.live()?;\n", why: "Personality の呼び口 (Live) は、Stage::live が渡す参照からだけ作る", broken: "    fn live(&mut self) -> Option<Live<'_, C, P>> {\n        let personality = self.stage.personality_mut();\n" },
+            Keep { path: STAGE_RS, needle: "pub(crate) struct Stage<P> {\n    phase: Phase,\n    personality: P,\n}\n", why: "段階と Personality の欄は stage.rs の外から見えない (Failed を確かめずに Personality を呼ぶ経路が型の上で無い。レビュー e1a4c2c §2.8)", broken: "pub(crate) struct Stage<P> {\n    pub(crate) phase: Phase,\n    pub(crate) personality: P,\n}\n" },
+            Keep { path: STAGE_RS, needle: "            Phase::Open | Phase::Closing => self.phase = Phase::Failed(fault),\n            Phase::Failed(_) => {}\n", why: "最初の失敗を残す (後の失敗や close で上書きしない)", broken: "            Phase::Open | Phase::Closing | Phase::Failed(_) => self.phase = Phase::Failed(fault),\n" },
+            Keep { path: STAGE_RS, needle: "            Phase::Open => self.phase = Phase::Closing,\n            Phase::Closing | Phase::Failed(_) => {}\n", why: "close は Failed を Closing に戻さない", broken: "            Phase::Open | Phase::Failed(_) => self.phase = Phase::Closing,\n            Phase::Closing => {}\n" },
             Keep { path: HOST_RS, needle: "        let settled = self.settle_phase(state);\n        state.checked(settled)\n", why: "settle の失敗は、返す前に同じ錠の中で Failed に確定する", broken: "        self.settle_phase(state)\n" },
-            Keep { path: HOST_RS, needle: "        match state.phase {\n            Phase::Failed(_) => return self.drain_effects(state),\n", why: "Failed のホストは時計を進めず、Personality にも渡さない (頼まれた仕事は内側の後始末だけをして unhandled へ)", broken: "        match state.phase {\n            Phase::Failed(_) => {}\n" },
+            Keep { path: HOST_RS, needle: "        match state.phase() {\n            Phase::Failed(_) => return self.drain_effects(state),\n", why: "Failed のホストは時計を進めず、Personality にも渡さない (頼まれた仕事は内側の後始末だけをして unhandled へ)", broken: "        match state.phase() {\n            Phase::Failed(_) => {}\n" },
             Keep { path: HOST_RS, needle: "            match state.live() {\n                Some(mut live) => live.effect(effect)?,\n                None => state.unhandled.push(effect),\n            }\n", why: "Failed の後の頼まれた仕事は、Personality に渡さず出た順に unhandled に残す", broken: "            if let Some(mut live) = state.live() {\n                live.effect(effect)?;\n            }\n" },
             Keep { path: HOST_RS, needle: "            let told = match state.live() {\n                Some(mut live) => live.stopped(&ran),\n                None => Ok(()),\n            };\n            state.checked(told)?;\n", why: "Failed の後に戻った実行は、実行権を返すだけで Personality に渡さない。stopped の失敗は同じ錠の中で確定する", broken: "            state.personality.stopped(&mut state.kernel, &mut state.contexts, &ran)?;\n" },
             Keep { path: HOST_RS, needle: "        let late = cfg!(host_fail_late);\n        result.map_err(|error| if late { error.into() } else { self.fail(error.into()) })\n", why: "錠の中で得た失敗は、同じ錠の中で Failed に確定してから返す", broken: "        result.map_err(Into::into)\n" },
@@ -581,7 +647,8 @@ pub const RULES: &[Rule] = &[
         breaks: &[
             |repo| repo.edit(HOST_RS, |text| text.replacen("                None => Ok(()),\n            };\n            state.checked(told)?;", "                None => state.personality.stopped(&mut state.kernel, &mut state.contexts, &ran),\n            };\n            state.checked(told)?;", 1)),
             |repo| repo.edit(HOST_RS, |text| text.replacen("            let permit = guard.checked(granted)?;", "            let permit = granted?;", 1)),
-            |repo| repo.edit(HOST_RS, |text| text.replacen("    phase: Phase,\n", "    phase: Phase,\n    closed: bool,\n", 1)),
+            |repo| repo.edit(STAGE_RS, |text| text.replacen("    phase: Phase,\n", "    phase: Phase,\n    closed: bool,\n", 1)),
+            |repo| repo.append(HOST_RS, "fn told<C, P: Personality<C>>(state: &mut State<C, P>, effect: Effect) -> Result<(), Error> { Personality::effect(&mut state.personality, &mut state.kernel, effect) }"),
             |repo| repo.edit(HOST_RS, |text| text.replacen("            let finished = finish_run(", "            state.personality.finished();\n            let finished = finish_run(", 1)),
         ],
     },
@@ -593,14 +660,14 @@ pub const RULES: &[Rule] = &[
             Keep { path: HOST_RS, needle: "            let told = if cfg!(loom_broken) { permit.is_some() } else { news || settled || permit.is_some() };\n", why: "実行権を返した後、頼まれた仕事を処理した後、実行権を貸した後に、待っている者を起こす", broken: "            let told = permit.is_some();\n" },
             Keep { path: HOST_RS, needle: "    pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {\n        let _waker = WakeOnUnwind { host: self };\n        let mut guard = self.lock()?;", why: "with は錠を取る前に巻き戻しの見張りを置く (act か仕事の処理の panic で、既に眠っていた者も起こす。レビュー e7323e7 §3)", broken: "    pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {\n        let mut guard = self.lock()?;" },
             Keep { path: HOST_RS, needle: "    pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {\n        let _waker = WakeOnUnwind { host: self };\n        let mut guard = self.lock()?;", why: "wait_until は錠を取る前に巻き戻しの見張りを置く (done の panic で、ほかに眠っていた者も起こす)", broken: "    pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {\n        let mut guard = self.lock()?;" },
-            Keep { path: HOST_RS, needle: "        let _waker = WakeOnUnwind { host: self };\n        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。", why: "work は巻き戻しの見張りを置く (実行器か Personality の panic で、ホストを閉じて全員を起こす)", broken: "        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。" },
+            Keep { path: HOST_RS, needle: "        let _waker = WakeOnUnwind { host: self };\n        // 番号の誤りと同じ番号の二人目は", why: "work は巻き戻しの見張りを置く (Personality の panic で、ホストを閉じて全員を起こす)", broken: "        // 番号の誤りと同じ番号の二人目は" },
             Keep { path: HOST_RS, needle: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.close();\n        }\n        self.host.wake_everyone();", why: "巻き戻しの見張りは、ホストを閉じて (錠が壊れていなければ) 全員を起こす", broken: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.close();\n        }" },
             Keep { path: HOST_RS, needle: "        let closed = self.lock().map(|mut guard| State::close(&mut guard));\n        self.wake_everyone();\n        closed", why: "close は錠を取れなくても全員を起こしてから失敗を返す (レビュー e7323e7 §3)", broken: "        let closed = self.lock().map(|mut guard| State::close(&mut guard));\n        closed" },
             Keep { path: "crates/kome-host-std/tests/host.rs", needle: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback, PanicAt::Done, PanicAt::Effect, PanicAt::Executor, PanicAt::Stopped] {", why: "眠ってから panic させる順序で、全ての panic の場所を試す", broken: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback] {" },
             Keep { path: HOST_RS, needle: "            returned = Some(before);\n", why: "実行権を返したことを、返す前の期限と一緒に覚えておく", broken: "" },
             Keep { path: HOST_RS, needle: "            let before = returned.take().unwrap_or_else(|| guard.kernel.next_deadline());\n", why: "期限が変わったかは、実行権を返す前の期限と比べる", broken: "            let before = guard.kernel.next_deadline();\n" },
             Keep { path: HOST_RS, needle: "        self.wake(&guard, before);\n        drop(guard);\n        settled.map(|_| result)", why: "外からの操作の後に、待っている者を起こす", broken: "        drop(guard);\n        settled.map(|_| result)" },
-            Keep { path: HOST_RS, needle: "state.phase != Phase::Open || state.kernel.ready_count() != 0 || state.kernel.next_deadline() != before;", why: "眠っている worker は、閉じたとき、貸せるスレッドがあるかもしれないとき、期限が変わったときに起こす", broken: "state.phase != Phase::Open || state.kernel.ready_count() != 0;" },
+            Keep { path: HOST_RS, needle: "state.phase() != Phase::Open || state.kernel.ready_count() != 0 || state.kernel.next_deadline() != before;", why: "眠っている worker は、閉じたとき、貸せるスレッドがあるかもしれないとき、期限が変わったときに起こす", broken: "state.phase() != Phase::Open || state.kernel.ready_count() != 0;" },
             Keep { path: HOST_RS, needle: "        guard.idle = guard.idle.saturating_add(1);\n", why: "眠る worker を、錠の中で数えてから眠らせる", broken: "" },
             Keep { path: HOST_RS, needle: "            guard.watchers = guard.watchers.saturating_add(1);\n", why: "待つ者を、錠の中で数えてから待たせる", broken: "" },
             Keep { path: HOST_RS, needle: "                guard = self.sleep(guard)?;", why: "貸せるスレッドが無ければ、錠を放すのと待ち始めるのを一つの操作で行う", broken: "                drop(guard);\n                guard = self.lock()?;" },
@@ -622,7 +689,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: SHUTTLE_RS, needle: "        \"call:ring\",\n", why: "Shuttle: 今の時刻のタイマを設定する出来事を通る", broken: "" },
         ],
         breaks: &[
-            |repo| repo.edit(HOST_RS, |text| text.replace("            drop(guard);\n            let (permit, context) = run.parts();\n", "            let (permit, context) = run.parts();\n")),
+            |repo| repo.edit(HOST_RS, |text| text.replace("            drop(guard);\n            let lent = run.permit().run();\n", "            let lent = run.permit().run();\n")),
             |repo| repo.append(HOST_RS, "fn other() -> std::sync::Mutex<u8> { std::sync::Mutex::new(0) }"),
             |repo| repo.append("crates/kome-host-std/src/store.rs", "use std::sync::atomic::AtomicBool;"),
             |repo| repo.append(HOST_RS, "fn back(kernel: &mut Kernel, permit: RunPermit) { let _ = kernel.relinquish(permit, kome::Stop::Trap, kome::Budget::new(0)); }"),
@@ -1080,6 +1147,8 @@ pub const RULES: &[Rule] = &[
             // 必ず `return` で抜けるのではない枝の書き込みは、その後の失敗の経路へ続く。
             |repo| repo.append(STORE_RS, "struct Gate { open: bool }\nimpl Gate {\n    /// 通す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: 閉じていれば `None`\n    /// - 後: 通した\n    /// - 変える: self.open\n    /// - 失敗: 何も変えない\n    fn pass(&mut self, now: bool) -> Option<()> { if now { self.open = true; } if !self.open { return None; } Some(()) }\n}"),
             // 錠の guard (`self.value.lock()`) を通して書くのに「変える: なし」(レビュー 21f94c7 §3)。
+            // 共有の参照を返すメソッドで受け手の中の原子変数を取り出し、それを通して書き換える (レビュー e1a4c2c §2.7)。
+            |repo| repo.append(HOST_RS, "struct Flagged { flag: AtomicBool }\nimpl Flagged {\n    /// 旗の場所。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 旗\n    fn place(&self) -> &AtomicBool {\n        &self.flag\n    }\n\n    /// 旗を立てる。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 旗が立つ\n    /// - 変える: なし\n    fn raise(&self) {\n        let flag = self.place();\n        flag.store(true, Ordering::SeqCst);\n    }\n}"),
             |repo| repo.append(HOST_RS, "struct Locked { value: Mutex<u32> }\nimpl Locked {\n    /// 断る。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: いつも `Err`\n    /// - 後: 断った\n    /// - 変える: なし\n    /// - 失敗: 何も変えない\n    fn reject(&self) -> Result<(), &'static str> {\n        let mut guard = self.value.lock().map_err(|_| \"poisoned\")?;\n        *guard = 2;\n        Err(\"rejected\")\n    }\n}"),
             // guard を通して書いた後に失敗で抜けるのに「失敗: 何も変えない」。
             |repo| repo.append(HOST_RS, "struct Locked { value: Mutex<u32> }\nimpl Locked {\n    /// 断る。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: いつも `Err`\n    /// - 後: 断った\n    /// - 変える: self.value\n    /// - 失敗: 何も変えない\n    fn reject(&self) -> Result<(), &'static str> {\n        let mut guard = self.value.lock().map_err(|_| \"poisoned\")?;\n        *guard = 2;\n        Err(\"rejected\")\n    }\n}"),
@@ -2253,9 +2322,21 @@ fn host_failed_final(repo: &Repo, report: &mut Report) {
             report.add_at(repo, HOST_RS, "struct Live<", format!("Personality の `{hook}` を Live の外から呼んでいる、または Live の中に無い (Failed の後に呼ばない約束を型で守れない)"));
         }
     }
+    // `Personality::effect(&mut ..)` のような書き方は Live を通らない。Stage の欄が見えないので普通は
+    // コンパイルできないが、欄を開ける変更と一緒に入らないよう、書き方そのものを拒む (レビュー e1a4c2c §2.8)。
+    for (path, text) in repo.under("crates/kome-host-std/src/", ".rs") {
+        for (at, line) in text.lines().enumerate() {
+            let code = line.trim_start();
+            if !code.starts_with("//") && code.contains("Personality::") {
+                report.add(path, at.saturating_add(1), "Personality の呼び口を Live の外から関連関数の形で呼んでいる (Failed を確かめずに呼べる)");
+            }
+        }
+    }
     // 終わりの印は段階 (Phase) だけにする。真偽値の印を足すと、通常の終了と失敗を区別できなくなる。
-    if host.contains("closed: bool") {
-        report.add_at(repo, HOST_RS, "closed: bool", "ホストの終わりを真偽値で持っている。Phase (Open / Closing / Failed) で持つ");
+    for (path, text) in [(HOST_RS, host), (STAGE_RS, repo.text(STAGE_RS))] {
+        if text.contains("closed: bool") {
+            report.add_at(repo, path, "closed: bool", "ホストの終わりを真偽値で持っている。Phase (Open / Closing / Failed) で持つ");
+        }
     }
     // worker の一周の中で、錠を持ったまま得た失敗は checked で同じ錠の中で確定してから返す。
     let body = host.split("    fn work_until_closed<").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or("");
@@ -2288,16 +2369,16 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
     }
     let sync = repo.text(sync_rs);
     for needed in [
-        "#[cfg(loom)]\npub(crate) use loom::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicU64, atomic::Ordering};",
-        "#[cfg(shuttle)]\npub(crate) use shuttle::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicU64, atomic::Ordering};",
-        "#[cfg(not(any(loom, shuttle)))]\npub(crate) use std::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicU64, atomic::Ordering};",
+        "#[cfg(loom)]\npub(crate) use loom::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicBool, atomic::AtomicU64, atomic::Ordering};",
+        "#[cfg(shuttle)]\npub(crate) use shuttle::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicBool, atomic::AtomicU64, atomic::Ordering};",
+        "#[cfg(not(any(loom, shuttle)))]\npub(crate) use std::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicBool, atomic::AtomicU64, atomic::Ordering};",
     ] {
         if !sync.contains(needed) {
             report.add(sync_rs, 1, "同期の部品を、Loom のもの、Shuttle のもの、標準のものの同じ組で差し替える");
         }
     }
     let kept = [
-        ("            drop(guard);\n            let (permit, context) = run.parts();\n            let stopped = executor.run(permit, context);\n            guard = self.lock()?;\n", "ゲストは錠を放してから実行し、戻ったら取り直す"),
+        ("            drop(guard);\n            let lent = run.permit().run();\n            let (permit, context) = run.parts();\n            let stopped = match catch_unwind(AssertUnwindSafe(|| executor.run(permit, context))) {\n                Ok(stopped) => stopped,\n                Err(_panic) => return Err(self.give_up(worker, lent, run)),\n            };\n            guard = self.lock()?;\n", "ゲストは錠を放してから実行し、戻ったら取り直す。実行器の panic は捕まえて、実行を kome から取り戻す"),
         ("            let started = start_run(&mut state.kernel, permit, &mut state.contexts);\n            let mut run = state.checked(started)?;", "文脈は start_run で取り出す"),
         ("            let finished = finish_run(&mut state.kernel, run, stopped, &mut state.contexts);\n            let ran = state.checked(finished)?;", "実行権は finish_run で返す"),
     ];
@@ -2321,7 +2402,7 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
         "        host.with(|state| state.kernel.unsuspend_thread(guest)).unwrap().unwrap();",
         "        let host = support::finished_host(2, Clock::manual(Instant::from_nanos(0)).0);",
         "        support::interrupt_names_one_run(Clock::manual(Instant::from_nanos(0)).0, thread::yield_now, |work| {",
-        "        host.wait_until(|state| state.personality.process_exited).unwrap();",
+        "        host.wait_until(|state| state.personality().process_exited).unwrap();",
         "            assert_eq!(worker.join().unwrap(), Ok(()));",
         "        support::check(&host, &made, yields);\n",
     ] {
@@ -2351,6 +2432,54 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
     // 筋書きの中では、誰もホストを閉じない (仕事が終わったホストが自分で閉じ、worker が自分で戻ることを見る)。
     if let Some(at) = repo.text(SHUTTLE_RS).lines().position(|line| line.contains(".close()")) {
         report.add(SHUTTLE_RS, at.saturating_add(1), "Shuttle の筋書きがホストを閉じている。閉じるのはホスト自身に任せる");
+    }
+}
+
+fn lost_runs(repo: &Repo, report: &mut Report) {
+    let host = repo.text(HOST_RS);
+    // ゲストを実行する場所は一つで、そこは panic を捕まえる。捕まえなければ実行権は巻き戻しで失われ、
+    // スレッドは実行中のまま、worker も空かない。
+    let caught = "catch_unwind(AssertUnwindSafe(|| executor.run(permit, context)))";
+    if host.matches("executor.run(").count() != 1 || !host.contains(caught) {
+        report.add_at(repo, HOST_RS, "executor.run(", format!("実行器は一か所で、panic を捕まえて呼ぶ (`{caught}`)"));
+    }
+}
+
+fn interrupt_seats(repo: &Repo, report: &mut Report) {
+    // 貸し出しは席を取らない。取れば、資源で席が尽きたときに貸せなくなる。
+    let sched = repo.text(SCHED_RS);
+    if let Some(at) = sched.lines().position(|line| line.contains(".promise(")) {
+        report.add(SCHED_RS, at.saturating_add(1), "実行権の貸し借りが Effect の席を予約している。中断の席はスレッドを作るときに予約する");
+    }
+    // 中断の要求は emit_interrupt だけが出し、それを呼ぶのは中断を求める一か所 (Kernel::interrupt) だけ。
+    for (path, text) in kernel_files(repo) {
+        let callers = text.matches("emit_interrupt(").count();
+        let allowed = match path {
+            "crates/kome/src/thread.rs" => 1,
+            EFFECT_RS => usize::MAX,
+            _ => 0,
+        };
+        if callers > allowed || text.contains("emit(Effect::Interrupt") {
+            report.add_at(repo, path, "Effect::Interrupt", "中断の要求を Kernel::interrupt の外から出している (席の数え方が崩れる)");
+        }
+    }
+    if !repo.text("crates/kome/src/thread.rs").contains("self.effects.emit_interrupt(worker, thread, run)") {
+        report.add("crates/kome/src/thread.rs", 1, "Kernel::interrupt が emit_interrupt を通していない");
+    }
+}
+
+fn host_entries(repo: &Repo, report: &mut Report) {
+    let host = repo.text(HOST_RS);
+    // worker の数を Kernel と別に渡す入口があると、上限より多い席を作れる。
+    if host.lines().any(|line| line.contains("pub fn new(") && line.contains("workers")) {
+        report.add_at(repo, HOST_RS, "pub fn new(", "Host::new が worker の数を受け取っている。Kernel の上限 (limits().workers()) から取る");
+    }
+    if !host.contains("        let _seat = self.take_seat(worker)?;\n") {
+        report.add_at(repo, HOST_RS, "pub fn work<", "work が入口で worker の席を取っていない (同じ番号の二人目を拒めない)");
+    }
+    let exec = repo.text(EXEC_RS);
+    if !exec.lines().any(|line| line.contains("pub fn insert(&mut self, kernel: &Kernel,")) {
+        report.add_at(repo, EXEC_RS, "pub fn insert(", "Contexts::insert が Kernel を受け取っていない (別の Kernel や終わったスレッドの文脈を拒めない)");
     }
 }
 
@@ -2912,13 +3041,14 @@ fn channel_model(repo: &Repo, report: &mut Report) {
     }
 }
 
-const QUIET_OPS: [&str; 26] = [
+const QUIET_OPS: [&str; 27] = [
     "grant",
     "set_quota",
     "grant_thread",
     "preempt_thread",
     "set_priority",
     "relinquish",
+    "abandon_run",
     "continue_thread",
     "suspend_thread",
     "unsuspend_thread",

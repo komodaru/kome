@@ -405,6 +405,9 @@ pub struct Func {
     pub option: bool,
     /// 書き換えられる参照 (`&mut`) を返すか。返す関数は、貸した先で呼んだ側が書き込む。
     pub lends: bool,
+    /// 共有の参照 (`&T`) を返すか。返した参照を通した内側の可変性の書き込み (`store` など) は、受け手の
+    /// 中への書き込みである (レビュー e1a4c2c §2.7: `let seat = self.seat(w)?; seat.taken.store(..)` を見逃さない)。
+    pub shares: bool,
     /// 錠の guard を値で受け取るか (`sleep(guard) -> guard`)。受け取った guard を通して自ら書き、
     /// 返す guard は受け取ったものなので、貸すだけの関数とは扱わない。
     pub takes_guard: bool,

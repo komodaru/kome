@@ -389,6 +389,18 @@ impl<T> Queue<T> {
         self.items.iter()
     }
 
+    /// `matches` を満たす最初の要素を取り除いて返す。他の要素の順序は変えない。確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 満たす要素が無ければ `None` で、何も変えない
+    /// - 後: 先頭から見て最初に `matches` を満たす要素を取り除いて返す。他の要素とその順序は変わらない。確保しない @test(remove_first_keeps_the_order_of_the_rest)
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(remove_first_keeps_the_order_of_the_rest)
+    pub(crate) fn remove_first(&mut self, matches: impl Fn(&T) -> bool) -> Option<T> {
+        let at = self.items.iter().position(matches)?;
+        self.items.remove(at)
+    }
 }
 
 impl<T: Copy> Queue<T> {
@@ -486,5 +498,25 @@ mod tests {
         queue.reserve_total(2).unwrap();
         assert_eq!(queue.push_back_within(1), Ok(()));
         assert_eq!(queue.pop_front(), Some(1));
+    }
+
+    #[test]
+    fn remove_first_keeps_the_order_of_the_rest() {
+        // 長さ 0..6 の全ての列で、全ての値を外してみる (値は位置から作るので重複も含む)。
+        for len in 0u8..6 {
+            for target in 0u8..4 {
+                let mut queue: Queue<u8> = Queue::new();
+                queue.reserve_total(usize::from(len)).unwrap();
+                let values: Vec<u8> = (0..len).map(|at| at % 3).collect();
+                queue.extend_within(&values).unwrap();
+                let capacity = queue.capacity();
+                let removed = queue.remove_first(|value| *value == target);
+                let mut expected = values.clone();
+                let found = expected.iter().position(|value| *value == target).map(|at| expected.remove(at));
+                assert_eq!(removed, found);
+                assert_eq!(queue.iter().copied().collect::<Vec<u8>>(), expected);
+                assert_eq!(queue.capacity(), capacity, "外しても確保は変わらない");
+            }
+        }
     }
 }

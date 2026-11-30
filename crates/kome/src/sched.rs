@@ -358,9 +358,9 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `worker` が実行権を持っていれば `Refused(WorkerBusy)`、worker の数が上限なら `Exhausted(Workers)`。実行の番号か `Effect` の席が尽きれば `Exhausted(..)` @test(a_worker_holds_one_permit_and_a_thread_is_lent_once) @test(lending_without_room_in_the_table_changes_nothing)
+    /// - 拒む: `worker` が実行権を持っていれば `Refused(WorkerBusy)`、worker の数が上限なら `Exhausted(Workers)`。実行の番号が尽きれば `Exhausted(..)`。`Effect` の席が尽きていても拒まない (中断の席はスレッドを作ったときに確保してある) @test(a_worker_holds_one_permit_and_a_thread_is_lent_once) @test(creating_objects_until_the_seats_run_out_never_stops_a_grant) @test(lending_without_room_in_the_table_changes_nothing)
     /// - 後: 貸せるスレッドが無ければ `None`。あれば優先度が最も高い中で最も先に実行待ちになったスレッドを実行中にし、その実行権を返す @test(the_highest_priority_runs_first_and_equals_run_in_order) @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
-    /// - 変える: self.ready, self.threads, self.running, self.seq, self.effects
+    /// - 変える: self.ready, self.threads, self.running, self.seq
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 一つのスレッドに実行権は一つ、一つの worker にも一つ。古い世代の実行が残るプロセスへは貸さない @tla(RunPermits:OneWorkerOnePermit) @tla(RunPermits:NoOvertake) @tla(MemBarrier:NoLendBehindBarrier)
     /// - 不変: 実行権の数は実行中のスレッドと一致する @inv(RUN-1) @inv(RUN-2) @inv(MEM-3) @inv(FX-1)
@@ -382,9 +382,9 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`。`worker` が実行権を持っていれば `Refused(WorkerBusy)`、worker の数が上限なら `Exhausted(Workers)`。実行待ちでないか停止要求があれば `Refused(NotReady)`、古い世代の実行が残るプロセスなら `Refused(Barrier)`。番号か席が尽きれば `Exhausted(..)` @test(a_named_grant_ignores_the_order_but_not_the_rules)
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`。`worker` が実行権を持っていれば `Refused(WorkerBusy)`、worker の数が上限なら `Exhausted(Workers)`。実行待ちでないか停止要求があれば `Refused(NotReady)`、古い世代の実行が残るプロセスなら `Refused(Barrier)`。番号が尽きれば `Exhausted(..)` @test(a_named_grant_ignores_the_order_but_not_the_rules)
     /// - 後: `thread` を実行中にし、その実行権を返す。優先度と待ち順は見ない @test(a_named_grant_ignores_the_order_but_not_the_rules)
-    /// - 変える: self.ready, self.threads, self.running, self.seq, self.effects
+    /// - 変える: self.ready, self.threads, self.running, self.seq
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 一つのスレッドに実行権は一つ @tla(RunPermits:LentWhileRunning)
     /// - 不変: 実行権の数は実行中のスレッドと一致する @inv(RUN-1) @inv(RUN-2) @inv(MEM-3) @inv(FX-1)
@@ -482,9 +482,9 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: `worker` は空いている
-    /// - 拒む: 実行の番号か `Effect` の席が尽きれば `Exhausted(..)`。列か記録が食い違うか、実行中の表に空きが無ければ `Broken(..)` @test(lending_without_room_in_the_table_changes_nothing)
-    /// - 後: 列の `at` 番目のスレッドを列から外して実行中にし、新しい番号と、中断の席と、貸した時点の世代を持つ実行権を返す @test(run_counts_follow_grants)
-    /// - 変える: self.ready, self.threads, self.running, self.seq, self.effects
+    /// - 拒む: 実行の番号が尽きれば `Exhausted(..)`。列か記録が食い違うか、実行中の表に空きが無ければ `Broken(..)` @test(lending_without_room_in_the_table_changes_nothing)
+    /// - 後: 列の `at` 番目のスレッドを列から外して実行中にし、新しい番号と、貸した時点の世代を持つ実行権を返す。中断の席はスレッドを作ったときに確保してあり、ここでは確保しない @test(run_counts_follow_grants) @test(creating_objects_until_the_seats_run_out_never_stops_a_grant)
+    /// - 変える: self.ready, self.threads, self.running, self.seq
     /// - 失敗: 何も変えない
     /// - 不変: 一つのスレッドに実行権は一つ @inv(RUN-1) @inv(RUN-2) @inv(FX-1)
     fn lend(&mut self, worker: WorkerId, at: usize) -> Result<RunPermit, Error> {
@@ -500,8 +500,7 @@ impl Kernel {
         if self.running.len() >= self.running.capacity() {
             return Err(Error::Broken(Invariant::RunOnePermit));
         }
-        // この実行への中断要求の席。ここから先は失敗しない。
-        self.effects.promise(1)?;
+        // この実行への中断要求の席は、スレッドを作るときに予約してある (Effect の席では失敗しない)。
         self.unqueue(at)?;
         self.seq = seq;
         self.running.push_within(Lent { worker, thread }).map_err(|_| Error::Broken(Invariant::RunOnePermit))?;
@@ -550,6 +549,41 @@ impl Kernel {
             }
             Err(reason) => Err(NotRelinquished::Rejected(permit, reason)),
         }
+    }
+
+    /// 返ってこない実行を、貸した側から終わらせる。`worker` に貸した実行 `run` を、実行権を
+    /// [`Stop::Trap`] で返されたのと同じに扱う (実行した量は 0)。
+    ///
+    /// 実行権は複製できないが、落とすこと (drop) は型で防げない。実行器が panic して巻き戻したとき、
+    /// ホストの誤りで実行権を失ったときに、これを呼ばないとスレッドは実行中のまま残り、終了の要求も
+    /// プロセスの終了も写しの復元も進まない (レビュー e1a4c2c §2.1)。取り戻した後、元の実行権は
+    /// 返し済みと同じ扱いで、`relinquish` も `start_run` も `Refused(StalePermit)` で拒む。
+    ///
+    /// 実行の文脈は戻らない。[`crate::Contexts`] に取り出したままの記録が残るので、そのスレッドを
+    /// 続けるには Personality が文脈を作り直すか、スレッドを終えて記録を取り除く。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `worker` に貸している実行が無ければ `Refused(NotRunning)`、貸している実行が `run` でなければ `Refused(StalePermit)`。どちらも何も変えない @test(an_abandoned_run_frees_its_thread_and_its_worker) @test(abandoning_a_run_the_worker_does_not_hold_changes_nothing)
+    /// - 後: `Stop::Trap` で返されたのと同じく、スレッドをサービス中にする (終了の要求があれば終了させる)。worker は空き、取り出されていない中断の要求は外れ、古い世代の最後の実行なら保留を手放す。元の実行権は以後 `Refused(StalePermit)` @test(an_abandoned_run_frees_its_thread_and_its_worker) @test(an_abandoned_run_lets_the_process_exit_and_the_state_be_restored)
+    /// - 変える: self.threads, self.running, self.ready, self.seq, self.processes, self.objects, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
+    /// - 失敗: 何も変えない @test(abandoning_a_run_the_worker_does_not_hold_changes_nothing) @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 取り戻した実行権は二度と受け付けない @tla(RunPermits:LostOnlyWhileLent) @tla(RunPermits:LostReclaimable)
+    /// - 不変: 実行権の数は実行中のスレッドと一致する @inv(RUN-1) @inv(MEM-3) @inv(FX-1)
+    pub fn abandon_run(&mut self, worker: WorkerId, run: RunGen) -> Result<ThreadFate, Error> {
+        let lent = self.running.iter().find(|lent| lent.worker == worker).ok_or(Error::Refused(Refusal::NotRunning))?;
+        let thread = lent.thread;
+        let entry = self.threads.get(thread).ok_or(Error::Broken(Invariant::RunOnePermit))?;
+        let (stale, interrupted) = match entry.run {
+            Run::Running { worker: holder, stale, interrupted } if holder == worker => (stale, interrupted),
+            Run::Running { .. } | Run::Ready | Run::Servicing | Run::Blocked(_) => {
+                return Err(Error::Broken(Invariant::RunOnePermit));
+            }
+        };
+        if entry.run_gen != run.0 {
+            return Err(Error::Refused(Refusal::StalePermit));
+        }
+        self.take_back(thread, stale, interrupted, Stop::Trap, Budget(0))
     }
 
     /// 実行権が、この `Kernel` が貸していて、まだ返っていないものかを確かめる。状態は変えない。
@@ -612,8 +646,11 @@ impl Kernel {
         let kill = entry.kill;
         let suspended = entry.suspend != 0;
         let process = entry.process;
-        if !interrupted {
-            self.effects.forgo(1)?;
+        let run = RunGen(entry.run_gen);
+        if interrupted {
+            // 終わった実行への、まだ取り出されていない中断の要求は、もう止める相手がいない。外せば
+            // 席はスレッドの予約へ戻る (取り出し済みなら、取り出したときに戻っている)。
+            self.effects.cancel_interrupt(run);
         }
         self.running
             .remove_first(|lent| lent.thread == thread)

@@ -26,7 +26,7 @@ fn closing_a_poisoned_host_still_wakes_those_already_asleep() {
         }
     }
     let kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
-    let host = Host::new(kernel, Quiet, 1, Clock::elapsed());
+    let host = Host::new(kernel, Quiet, Clock::elapsed());
     let (asleep, entered) = mpsc::channel();
     let (finished, result) = mpsc::channel();
     let waiter = host.clone();
@@ -109,8 +109,8 @@ fn failing_host(threads: usize, personality: FailOnce, clock: Clock) -> Result<(
     let page = PageSize::new(4096).ok_or("頁の大きさ")?;
     let (process, _) = kernel.create_process(AddrWidth::Bits32, page).map_err(text)?;
     let made = (0..threads).map(|_| kernel.create_thread(process, Start::Ready).map(|(thread, _)| thread)).collect::<Result<Vec<_>, _>>().map_err(text)?;
-    let host = Host::new(kernel, personality, 1, clock);
-    host.with(|state| made.iter().try_for_each(|thread| state.contexts.insert(*thread, 0))).map_err(|fault| format!("{fault:?}"))?.map_err(text)?;
+    let host = Host::new(kernel, personality, clock);
+    host.with(|state| made.iter().try_for_each(|thread| state.contexts.insert(&state.kernel, *thread, 0).map(|_| ()))).map_err(|fault| format!("{fault:?}"))?.map_err(text)?;
     Ok((host, made))
 }
 
@@ -159,22 +159,22 @@ fn a_failed_personality_is_never_called_again() {
     host.with(|state| {
         state.kernel.audit().unwrap();
         assert_eq!(state.phase(), Phase::Failed(HostFault::Kernel(REFUSED)));
-        assert_eq!((state.personality.effects, state.personality.stopped, state.personality.after.len()), (1, 0, 0));
+        assert_eq!((state.personality().effects, state.personality().stopped, state.personality().after.len()), (1, 0, 0));
         assert_eq!(state.kernel.now(), Instant::from_nanos(0), "失敗した後に時計を進めた");
         // 終了した二本の文脈は捨てた。生きている一本の文脈は残る。
         assert_eq!((state.contexts.len(), state.contexts.remove(made[2])), (1, Ok(Some(0))));
-        state.contexts.insert(made[2], 0).unwrap();
+        state.contexts.insert(&state.kernel, made[2], 0).unwrap();
         // 渡したのは失敗した一つだけで、残り (二本の終了を含む) は出た順に残る。
         let left = state.take_unhandled();
         let exited: Vec<ThreadId> = left.iter().filter_map(|effect| if let Effect::ThreadExited { thread, .. } = effect { Some(*thread) } else { None }).collect();
-        assert_eq!((state.personality.seen.len(), exited), (1, vec![made[0], made[1]]), "{left:?}");
+        assert_eq!((state.personality().seen.len(), exited), (1, vec![made[0], made[1]]), "{left:?}");
         assert!(state.unhandled().is_empty());
     })
     .unwrap();
     // 失敗した後に出た仕事も Personality には渡さない。
     host.with(|state| state.kernel.terminate_thread(made[2], ExitCode::new(3)).unwrap()).unwrap();
     host.with(|state| {
-        assert_eq!((state.personality.effects, state.personality.after.len(), state.contexts.len()), (1, 0, 0));
+        assert_eq!((state.personality().effects, state.personality().after.len(), state.contexts.len()), (1, 0, 0));
         let left = state.take_unhandled();
         assert!(left.iter().any(|effect| matches!(effect, Effect::ThreadExited { thread, .. } if *thread == made[2])), "{left:?}");
         assert!(left.iter().any(|effect| matches!(effect, Effect::ProcessExited { .. })), "{left:?}");
@@ -256,7 +256,7 @@ fn a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts() 
     host.with(|state| {
         state.kernel.audit().unwrap();
         assert_eq!((state.kernel.running_count(), state.kernel.thread_phase(runner)), (0, Ok(ThreadPhase::Ready)));
-        assert_eq!((state.personality.effects, state.personality.stopped, state.personality.after.len()), (1, 0, 0));
+        assert_eq!((state.personality().effects, state.personality().stopped, state.personality().after.len()), (1, 0, 0));
         // 実行した文脈は戻り、終了したスレッドの文脈は捨てた。割り込みは unhandled に残さない。
         assert_eq!((state.contexts.len(), state.contexts.remove(runner)), (1, Ok(Some(1))));
         assert!(state.unhandled().iter().all(|effect| !matches!(effect, Effect::Interrupt { .. })), "{:?}", state.unhandled());
@@ -272,8 +272,8 @@ fn a_failing_stopped_is_final_for_every_worker() {
         let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
         let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
         let made: Vec<ThreadId> = (0..4).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
-        let host = Host::new(kernel, FailOnce { fail_stopped: 2, ..FailOnce::default() }, 2, Clock::elapsed());
-        host.with(|state| made.iter().for_each(|thread| state.contexts.insert(*thread, 0).unwrap())).unwrap();
+        let host = Host::new(kernel, FailOnce { fail_stopped: 2, ..FailOnce::default() }, Clock::elapsed());
+        host.with(|state| made.iter().for_each(|thread| { state.contexts.insert(&state.kernel, *thread, 0).unwrap(); })).unwrap();
         let results: Vec<_> = thread::scope(|scope| {
             let running: Vec<_> = [0, 1]
                 .into_iter()
@@ -288,7 +288,7 @@ fn a_failing_stopped_is_final_for_every_worker() {
         host.with(|state| {
             state.kernel.audit().unwrap();
             assert_eq!((state.phase(), state.kernel.running_count()), (Phase::Failed(HostFault::Kernel(REFUSED)), 0));
-            assert_eq!((state.personality.stopped, state.personality.after.len()), (2, 0), "{:?}", state.personality.after);
+            assert_eq!((state.personality().stopped, state.personality().after.len()), (2, 0), "{:?}", state.personality().after);
         })
         .unwrap();
     }

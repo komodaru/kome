@@ -14,7 +14,7 @@ use kome::{
     Interruptible, Kernel, Limits, ObjectId, PageSize, Ran, RunPermit, SignalMode, SignalSpec, Start, Stop, Stopped,
     ThreadFate, ThreadId, ThreadPhase, WaitMode, WorkerId,
 };
-use kome_host_std::{Clock, FlatStore, Host, HostFault, Interrupt, Personality, fault};
+use kome_host_std::{Clock, FlatStore, Host, HostFault, Interrupt, Personality, Phase, fault};
 
 fn clock() -> Clock {
     Clock::elapsed()
@@ -31,7 +31,7 @@ fn workers_run_every_thread_to_its_end() {
                     scope.spawn(move || host.work(WorkerId::new(worker), &mut support::Stepper))
                 })
                 .collect();
-            host.wait_until(|state| state.personality.process_exited).unwrap();
+            host.wait_until(|state| state.personality().process_exited).unwrap();
             host.close().unwrap();
             for worker in running {
                 assert_eq!(worker.join().unwrap(), Ok(()));
@@ -60,9 +60,9 @@ fn an_interrupt_reaches_the_running_worker_without_the_lock() {
         };
         // 実行中になるのを待ってから中断を求める。実行器は錠を取らずに求めを見て止まる。
         for round in 1..=3 {
-            host.wait_until(|state| state.kernel.running_count() == 1 && state.personality.yields == round - 1).unwrap();
+            host.wait_until(|state| state.kernel.running_count() == 1 && state.personality().yields == round - 1).unwrap();
             host.with(|state| state.kernel.preempt_thread(guest)).unwrap().unwrap();
-            host.wait_until(|state| state.personality.yields == round).unwrap();
+            host.wait_until(|state| state.personality().yields == round).unwrap();
         }
         host.close().unwrap();
         // 閉じても、実行中のゲストは止まるまで続く。もう一度中断を求めて止める。
@@ -113,10 +113,10 @@ fn the_host_closes_itself_when_the_personality_is_finished() {
     let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(3)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let threads: Vec<_> = (0..5).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
-    let host: Host<support::Guest, support::UntilExit> = Host::new(kernel, support::UntilExit::default(), 3, clock());
+    let host: Host<support::Guest, support::UntilExit> = Host::new(kernel, support::UntilExit::default(), clock());
     host.with(|state| {
         for thread in &threads {
-            state.contexts.insert(*thread, support::Guest { left: 40, steps: 0 }).unwrap();
+            state.contexts.insert(&state.kernel, *thread, support::Guest { left: 40, steps: 0 }).unwrap();
         }
     })
     .unwrap();
@@ -129,8 +129,8 @@ fn the_host_closes_itself_when_the_personality_is_finished() {
     });
     host.with(|state| {
         state.kernel.audit().unwrap();
-        assert_eq!(state.personality.watch.exited.len(), 5);
-        assert!(state.personality.watch.exited.iter().all(|(_, steps)| *steps == 41));
+        assert_eq!(state.personality().watch.exited.len(), 5);
+        assert!(state.personality().watch.exited.iter().all(|(_, steps)| *steps == 41));
         assert!(state.contexts.is_empty());
     })
     .unwrap();
@@ -243,10 +243,10 @@ fn a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one() {
     let never = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
     let (napper, _) = kernel.create_thread(process, Start::Suspended).unwrap();
     let (spinner, _) = kernel.create_thread(process, Start::Suspended).unwrap();
-    let host = Host::new(kernel, Nap { never, spinner, exited: Vec::new() }, 2, clock());
+    let host = Host::new(kernel, Nap { never, spinner, exited: Vec::new() }, clock());
     host.with(|state| {
-        state.contexts.insert(napper, Role::Napper { called: false }).unwrap();
-        state.contexts.insert(spinner, Role::Spinner).unwrap();
+        state.contexts.insert(&state.kernel, napper, Role::Napper { called: false }).unwrap();
+        state.contexts.insert(&state.kernel, spinner, Role::Spinner).unwrap();
     })
     .unwrap();
     thread::scope(|scope| {
@@ -267,7 +267,7 @@ fn a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one() {
         while !seen.0 && StdInstant::now() < limit {
             thread::sleep(Duration::from_millis(1));
             host.wait_until(|state| {
-                seen = (state.personality.exited.contains(&napper), state.kernel.thread_phase(spinner));
+                seen = (state.personality().exited.contains(&napper), state.kernel.thread_phase(spinner));
                 true
             })
             .unwrap();
@@ -289,7 +289,7 @@ fn a_thread_ended_while_not_running_leaves_no_context_behind() {
     host.with(|state| state.kernel.terminate_thread(made[0], kome::ExitCode::new(9))).unwrap().unwrap();
     host.with(|state| {
         assert_eq!(state.contexts.len(), 1);
-        assert_eq!(state.personality.exited, vec![(made[0], 9)]);
+        assert_eq!(state.personality().exited, vec![(made[0], 9)]);
         state.kernel.audit().unwrap();
     })
     .unwrap();
@@ -348,8 +348,8 @@ fn a_failing_callback_closes_the_host_through_every_entry() {
     // 待つ者も待たずに戻る。
     let (kernel, made) = support::one_worker_kernel(2);
     let (doomed, other) = (made[0], made[1]);
-    let host = Host::new(kernel, RefuseExits, 1, clock());
-    host.with(|state| state.contexts.insert(other, support::Guest { left: 0, steps: 0 }).unwrap()).unwrap();
+    let host = Host::new(kernel, RefuseExits, clock());
+    host.with(|state| state.contexts.insert(&state.kernel, other, support::Guest { left: 0, steps: 0 }).unwrap()).unwrap();
     let failed = host.with(|state| state.kernel.terminate_thread(doomed, ExitCode::new(7)).unwrap());
     assert_eq!(failed, Err(HostFault::Kernel(Error::Refused(kome::Refusal::NoContext))));
     // 閉じたので、worker は貸せるスレッドがあっても実行せずに戻り、待つ者は待たずに戻る。
@@ -405,7 +405,12 @@ fn a_panic_wakes_those_already_asleep_in_every_entry() {
             PanicAt::Stopped => trigger.work(WorkerId::new(0), &mut support::Stepper),
         })
         .join();
-        assert!(panicked.is_err(), "{at:?}: panic しなかった");
+        // 実行器の panic は、ホストが受け止めて Failed に確定し、失敗として返す (レビュー e1a4c2c §2.1)。
+        if at == PanicAt::Executor {
+            assert_eq!(panicked.ok(), Some(Err(HostFault::ExecutorPanicked)), "{at:?}");
+        } else {
+            assert!(panicked.is_err(), "{at:?}: panic しなかった");
+        }
         let expected = if at == PanicAt::Executor { Ok(()) } else { Err(HostFault::Poisoned) };
         assert_eq!(result.recv_timeout(Duration::from_secs(20)), Ok(expected), "{at:?}: 眠っていた者が起きない");
         waiting.join().unwrap();
@@ -448,7 +453,7 @@ fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {
     let limits = Limits::DEFAULT.with_workers(1).with_advance_batch(std::num::NonZeroU32::MIN);
     let mut kernel = Kernel::new(InstanceId::new(1), limits).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
-    let host: Host<support::Guest, support::Watch> = Host::new(kernel, support::Watch::default(), 1, Clock::manual(at).0);
+    let host: Host<support::Guest, support::Watch> = Host::new(kernel, support::Watch::default(), Clock::manual(at).0);
     // 一度錠を取ると、kome の時刻が時計の 10 に揃う。
     host.with(|state| assert_eq!(state.kernel.now(), Instant::ZERO)).unwrap();
     let object = host
@@ -516,7 +521,7 @@ fn arm_from_effects(exits: usize, now: usize, page: PageSize) -> Result<Left, Ho
     // 最後のスレッドが終わるとプロセスも終わり、タイマが無くなる。終わらせないスレッドを一本残す。
     kernel.create_thread(process, Start::Ready)?;
     let personality = ArmOnExit { timers, later_from: exits.saturating_sub(now) };
-    let host: Host<support::Guest, ArmOnExit> = Host::new(kernel, personality, 1, Clock::manual(at).0);
+    let host: Host<support::Guest, ArmOnExit> = Host::new(kernel, personality, Clock::manual(at).0);
     host.with(|state| threads.iter().try_for_each(|thread| state.kernel.terminate_thread(*thread, kome::ExitCode::new(1))))??;
     host.with(|state| Left { next: state.kernel.next_deadline(), count: state.kernel.signal_count(object), now: state.kernel.now() })
 }
@@ -564,5 +569,93 @@ fn every_entry_refuses_a_worker_the_host_does_not_have() {
         for id in 0..workers {
             assert!(host.interrupt(WorkerId::new(id)).is_ok());
         }
+    }
+}
+
+/// 実行器が panic したら、ホストはその実行を kome から取り戻して Failed に確定する。スレッドは実行中の
+/// まま残らず、終了の要求もプロセスの終了も進む (レビュー e1a4c2c §2.1、再現 R3)。
+#[test]
+fn a_panicking_executor_fails_the_host_and_gives_the_run_back() {
+    let (host, made) = support::panicky_host(support::PanicAt::Executor);
+    assert_eq!(host.work(WorkerId::new(0), &mut support::Boom), Err(HostFault::ExecutorPanicked));
+    host.with(|state| {
+        assert_eq!(state.phase(), Phase::Failed(HostFault::ExecutorPanicked));
+        assert_eq!((state.kernel.running_count(), state.kernel.thread_phase(made)), (0, Ok(ThreadPhase::Servicing)));
+        state.kernel.audit().unwrap();
+        // 取り出したままの文脈の記録は、スレッドが終わると後始末で取り除かれる。
+        assert_eq!(state.contexts.len(), 1);
+        state.kernel.terminate_thread(made, ExitCode::new(9)).unwrap();
+    })
+    .unwrap();
+    host.with(|state| {
+        assert!(state.contexts.is_empty(), "終わったスレッドの文脈の記録が残っている");
+        assert!(state.unhandled().iter().any(|effect| matches!(effect, Effect::ProcessExited { .. })), "{:?}", state.unhandled());
+        state.kernel.audit().unwrap();
+    })
+    .unwrap();
+    // 失敗したホストの worker は、席を取れて (前の worker が席を放した)、すぐ戻る。
+    assert_eq!(host.work(WorkerId::new(0), &mut support::Stepper), Ok(()));
+}
+
+/// 同じ番号の worker は一度に一人だけ work の中にいられる。二人目はホストを閉じずに拒む
+/// (レビュー e1a4c2c §2.3、再現 R2)。
+#[test]
+fn a_worker_number_works_once_at_a_time() {
+    let (kernel, made) = support::workers_kernel(2, 1);
+    let host = Host::new(kernel, support::UntilExit::default(), clock());
+    host.with(|state| state.contexts.insert(&state.kernel, made[0], support::Guest { left: 0, steps: 0 }).map(|_| ())).unwrap().unwrap();
+    let (entered, inside) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let first = host.clone();
+    let worker = thread::spawn(move || first.work(WorkerId::new(0), &mut support::Gate { entered, release: gate }));
+    inside.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(host.work(WorkerId::new(0), &mut support::Stepper), Err(HostFault::WorkerBusy));
+    host.with(|state| {
+        assert_eq!((state.phase(), state.kernel.running_count()), (Phase::Open, 1), "拒んだ入口がホストを変えた");
+        state.kernel.audit().unwrap();
+    })
+    .unwrap();
+    release.send(()).unwrap();
+    host.wait_until(|state| state.phase() != Phase::Open).unwrap();
+    assert_eq!(worker.join().unwrap(), Ok(()));
+    // 抜けた worker は席を放しているので、同じ番号でまた入れる (閉じたホストなのですぐ戻る)。
+    assert_eq!(host.work(WorkerId::new(0), &mut support::Stepper), Ok(()));
+}
+
+/// ホストの worker の数は Kernel の worker の上限と同じで、全員が同時に実行していても実行権を借りられる
+/// (レビュー e1a4c2c §2.2、再現 R1)。
+#[test]
+fn the_host_has_as_many_workers_as_the_kernel_allows() {
+    for workers in 1..=3u32 {
+        let threads = usize::try_from(workers).unwrap();
+        let (kernel, made) = support::workers_kernel(workers, threads);
+        let host = Host::new(kernel, support::UntilExit::default(), clock());
+        assert_eq!(host.workers(), threads);
+        host.with(|state| {
+            for thread in &made {
+                state.contexts.insert(&state.kernel, *thread, support::Guest { left: 0, steps: 0 }).unwrap();
+            }
+        })
+        .unwrap();
+        let (entered, inside) = std::sync::mpsc::channel();
+        let mut releases = Vec::new();
+        let mut running = Vec::new();
+        for id in 0..workers {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            releases.push(release);
+            let (host, entered) = (host.clone(), entered.clone());
+            running.push(thread::spawn(move || host.work(WorkerId::new(id), &mut support::Gate { entered, release: gate })));
+        }
+        for _ in 0..workers {
+            inside.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+        host.with(|state| assert_eq!((state.phase(), state.kernel.running_count()), (Phase::Open, threads))).unwrap();
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        for worker in running {
+            assert_eq!(worker.join().unwrap(), Ok(()), "{workers} 人の worker");
+        }
+        host.with(|state| assert!(state.personality().watch.process_exited && state.contexts.is_empty())).unwrap();
     }
 }

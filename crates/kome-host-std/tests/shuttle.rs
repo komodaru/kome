@@ -275,9 +275,9 @@ fn meddle(host: &Host<Actor, Town>, threads: &[ThreadId], gate: ObjectId, plan: 
 /// 仮想の時刻を進める。誰かが期限を待っている間だけ、その期限までのどこかへ進めて、ホストに知らせる。
 fn tick(host: &Host<Actor, Town>, hand: &Hand) {
     loop {
-        host.wait_until(|state| state.personality.process_exited || state.kernel.next_deadline().is_some()).unwrap();
+        host.wait_until(|state| state.personality().process_exited || state.kernel.next_deadline().is_some()).unwrap();
         let (exited, due, now) =
-            host.with(|state| (state.personality.process_exited, state.kernel.next_deadline(), state.kernel.now())).unwrap();
+            host.with(|state| (state.personality().process_exited, state.kernel.next_deadline(), state.kernel.now())).unwrap();
         // 錠を放した後に、今の時刻までの期限が残っていない (時刻が進まない呼び出しでも処理している)。
         assert!(due.is_none_or(|due| due > now), "時刻 {now:?} までの期限 {due:?} が残っている");
         if exited {
@@ -295,7 +295,7 @@ fn tick(host: &Host<Actor, Town>, hand: &Hand) {
 
 /// 実行中で、今の実行にまだ中断を求めていないスレッドと、そのスレッドがこれまでに止まった回数。
 fn unasked(state: &State<Actor, Town>, threads: &[ThreadId], asked: &BTreeMap<ThreadId, u64>) -> Vec<(ThreadId, u64)> {
-    let stops = |thread: &ThreadId| state.personality.stops.get(thread).copied().unwrap_or(0);
+    let stops = |thread: &ThreadId| state.personality().stops.get(thread).copied().unwrap_or(0);
     let running = threads.iter().filter(|thread| state.kernel.thread_phase(**thread) == Ok(ThreadPhase::Running));
     running.map(|thread| (*thread, stops(thread))).filter(|(thread, stops)| asked.get(thread) != Some(stops)).collect()
 }
@@ -305,14 +305,14 @@ fn unasked(state: &State<Actor, Town>, threads: &[ThreadId], asked: &BTreeMap<Th
 fn ward(host: &Host<Actor, Town>, threads: &[ThreadId]) {
     let mut asked = BTreeMap::new();
     loop {
-        host.wait_until(|state| state.personality.process_exited || !unasked(state, threads, &asked).is_empty()).unwrap();
+        host.wait_until(|state| state.personality().process_exited || !unasked(state, threads, &asked).is_empty()).unwrap();
         let exited = host
             .with(|state| {
                 for (thread, stops) in unasked(state, threads, &asked) {
                     landed(Ok(state.kernel.preempt_thread(thread)));
                     asked.insert(thread, stops);
                 }
-                state.personality.process_exited
+                state.personality().process_exited
             })
             .unwrap();
         if exited {
@@ -376,10 +376,10 @@ fn storm() -> Told {
 
     let (clock, hand) = Clock::manual(Instant::from_nanos(0));
     let town = Town { gate, never, bell, calls, exited: Vec::new(), process_exited: false, stops: BTreeMap::new(), trace: Vec::new(), seen: BTreeSet::new() };
-    let host = Host::new(kernel, town, WORKERS, clock);
+    let host = Host::new(kernel, town, clock);
     host.with(|state| {
         for (thread, script) in threads.iter().zip(&scripts) {
-            state.contexts.insert(*thread, Actor { script: script.clone(), at: 0, runs: 0 }).unwrap();
+            state.contexts.insert(&state.kernel, *thread, Actor { script: script.clone(), at: 0, runs: 0 }).unwrap();
         }
     })
     .unwrap();
@@ -404,7 +404,7 @@ fn storm() -> Told {
         thread::spawn(move || meddle(&host, &threads, gate, &plan))
     };
 
-    host.wait_until(|state| state.personality.process_exited).unwrap();
+    host.wait_until(|state| state.personality().process_exited).unwrap();
     let mut seen = meddler.join().unwrap();
     // 誰もホストを閉じない。仕事が終わったことは Personality が答え、worker は自分で戻る。
     for worker in workers {
@@ -416,9 +416,9 @@ fn storm() -> Told {
     let trace = host
         .with(|state| {
             state.kernel.audit().unwrap();
-            assert!(state.personality.process_exited && state.contexts.is_empty());
+            assert!(state.personality().process_exited && state.contexts.is_empty());
             assert_eq!((state.kernel.running_count(), state.kernel.ready_count()), (0, 0));
-            let mut exited = state.personality.exited.clone();
+            let mut exited = state.personality().exited.clone();
             exited.sort();
             assert_eq!(exited.len(), THREADS, "終了していないスレッドがある、または二度終了した");
             for ((thread, script), (ended, code)) in threads.iter().zip(&scripts).zip(&exited) {
@@ -428,8 +428,8 @@ fn storm() -> Told {
                 // 一歩も繰り返さずに終わる。
                 assert!(*code == whole || *code == KILLED, "{thread:?} は {whole} 回の実行で終わるはずが、終了コードは {code}");
             }
-            seen.extend(state.personality.seen.iter().copied());
-            state.personality.trace.clone()
+            seen.extend(state.personality().seen.iter().copied());
+            state.personality().trace.clone()
         })
         .unwrap();
     Told { trace, seen }
@@ -565,9 +565,9 @@ fn brittle() -> &'static str {
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let threads: Vec<ThreadId> = (0..4).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
     let fail_at = rng.gen_range(1..=16u32);
-    let host = Host::new(kernel, Brittle { fail_at, calls: 0, failed: false, after: 0, process_exited: false }, WORKERS, Clock::manual(Instant::from_nanos(0)).0);
+    let host = Host::new(kernel, Brittle { fail_at, calls: 0, failed: false, after: 0, process_exited: false }, Clock::manual(Instant::from_nanos(0)).0);
     let lefts: Vec<u64> = threads.iter().map(|_| rng.gen_range(0..=2u64)).collect();
-    host.with(|state| threads.iter().zip(&lefts).for_each(|(thread, left)| state.contexts.insert(*thread, *left).unwrap())).unwrap();
+    host.with(|state| threads.iter().zip(&lefts).for_each(|(thread, left)| { state.contexts.insert(&state.kernel, *thread, *left).unwrap(); })).unwrap();
     let plan: Vec<(bool, usize)> = (0..3).map(|_| (rng.gen_bool(0.5), rng.gen_range(0..threads.len()))).collect();
     let workers: Vec<_> = (0..WORKERS)
         .map(|worker| {
@@ -583,12 +583,12 @@ fn brittle() -> &'static str {
             }
         })
     };
-    host.wait_until(|state| state.personality.process_exited).unwrap();
+    host.wait_until(|state| state.personality().process_exited).unwrap();
     meddler.join().unwrap();
     let results: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
     host.with(|state| {
         state.kernel.audit().unwrap();
-        assert_eq!(state.personality.after, 0, "失敗した Personality を呼び直した");
+        assert_eq!(state.personality().after, 0, "失敗した Personality を呼び直した");
         assert_eq!(state.kernel.running_count(), 0, "返していない実行権がある");
         assert!(state.unhandled().iter().all(|effect| !matches!(effect, Effect::Interrupt { .. })), "割り込みを届けずに残した");
         match state.phase() {
@@ -599,7 +599,7 @@ fn brittle() -> &'static str {
                 if results.iter().any(Result::is_err) { "failed:worker" } else { "failed:outside" }
             }
             Phase::Closing => {
-                assert!(state.personality.process_exited && state.contexts.is_empty() && state.unhandled().is_empty());
+                assert!(state.personality().process_exited && state.contexts.is_empty() && state.unhandled().is_empty());
                 assert!(results.iter().all(|result| *result == Ok(())), "{results:?}");
                 "finished"
             }

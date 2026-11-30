@@ -446,6 +446,32 @@ impl Sim {
         Ok(())
     }
 
+    /// 実行権を失った (実行器が panic した) ことにして、貸した側から実行を取り戻す。別の worker の名指しと
+    /// 終わった実行の番号は何も変えずに拒まれ、取り戻した後の元の実行権は返し済みと同じに拒まれる
+    /// (レビュー e1a4c2c §2.1)。
+    fn abandon(&mut self, held: Held) -> Result<Outcome, String> {
+        let (worker, run) = (held.permit.worker(), held.permit.run());
+        let other = WorkerId::new(worker.get().wrapping_add(1) % WORKERS);
+        let before = self.k.snapshot().map_err(|error| format!("写しを取れない: {error:?}"))?;
+        let elsewhere = self.quiet("abandon_run", |k| k.abandon_run(other, run));
+        if !matches!(elsewhere, Err(Error::Refused(Refusal::NotRunning | Refusal::StalePermit))) || self.k != before {
+            return Err(format!("RUN-1: 別の worker の名指しで実行を取り戻した: {elsewhere:?}"));
+        }
+        match self.quiet("abandon_run", |k| k.abandon_run(worker, run)) {
+            Ok(ThreadFate::Servicing | ThreadFate::Exited(_)) => {}
+            other => return Err(format!("RUN-1: 実行を取り戻した結果が {other:?}")),
+        }
+        if self.quiet("abandon_run", |k| k.abandon_run(worker, run)) != Err(Error::Refused(Refusal::NotRunning)) {
+            return Err("RUN-1: 取り戻した実行をもう一度取り戻せた".into());
+        }
+        match self.quiet("relinquish", |k| k.relinquish(held.permit, Stop::Trap, Budget::new(0))) {
+            Err(NotRelinquished::Rejected(_, Error::Refused(Refusal::StalePermit))) => {}
+            other => return Err(format!("RUN-1: 取り戻した実行の実行権を受理した: {other:?}")),
+        }
+        self.reached.insert("run:abandoned");
+        Ok(Outcome::Accepted)
+    }
+
     fn on_effect(&mut self, effect: Effect) -> Result<(), String> {
         match effect {
             Effect::Interrupt { worker, thread, run } => {
@@ -1091,7 +1117,11 @@ impl Sim {
                     .map_err(|e| e.to_string())?;
                 let held = self.held.remove(at);
                 let fault = MemFault::new(GuestAddr::new(u64::from(r.byte())), MemFaultKind::Unmapped);
-                let (stop, tag) = match r.below(8) {
+                let choice = r.below(9);
+                if choice == 8 {
+                    return self.abandon(held);
+                }
+                let (stop, tag) = match choice {
                     0 | 1 => (Stop::Trap, "run:trap"),
                     2 => (Stop::Yielded, "run:yielded"),
                     3 | 4 => (Stop::BudgetExhausted, "run:budget"),

@@ -133,8 +133,8 @@ plain_try_clone!(Effect);
 
 impl TryClone for Effects {
     fn try_clone(&self) -> Result<Effects, Error> {
-        let Effects { queue, seats } = self;
-        Ok(Effects { queue: queue.try_clone()?, seats: *seats })
+        let Effects { queue, seats, interrupts } = self;
+        Ok(Effects { queue: queue.try_clone()?, seats: *seats, interrupts: *interrupts })
     }
 }
 
@@ -261,10 +261,19 @@ impl Seats {
 }
 
 /// `Effect` のキューと予約。
+///
+/// 中断の要求 ([`Effect::Interrupt`]) の席は、スレッドが生きている間ずっと、そのスレッドの予約に
+/// 入っている (スレッドを作るときに予約し、終了で返す)。出した中断の要求はキューに入っても予約から
+/// 外さず、キューの中の数 (`interrupts`) を別に数える。だから席の勘定に使うキューの数は、中断の要求を
+/// 除いた数である。実行が終わったときに取り出されていない中断の要求は、もう誰も止めないので
+/// [`Effects::cancel_interrupt`] でキューから外す。キューの中の中断の要求は、いつも実行中の実行を指す
+/// (レビュー e1a4c2c §2.5)。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Effects {
     queue: Queue<Effect>,
     seats: Seats,
+    /// キューの中の中断の要求の数。どれもスレッドの予約の席を使っている。
+    interrupts: u32,
 }
 
 impl Effects {
@@ -278,14 +287,16 @@ impl Effects {
         let mut queue = Queue::new();
         let total = usize::try_from(limit).map_err(|_| Error::Exhausted(Resource::HostMemory))?;
         queue.reserve_total(total)?;
-        Ok(Effects { queue, seats: Seats::new(limit) })
+        Ok(Effects { queue, seats: Seats::new(limit), interrupts: 0 })
     }
 
+    /// 席の勘定に使うキューの数。中断の要求はスレッドの予約の席を使うので数えない。
+    ///
     /// # 契約
     /// - 前: なし
-    /// - 後: キューの中の数 (`u64` に収まらなければ `u64::MAX`)
+    /// - 後: キューの中の、中断の要求を除いた数 (`u64` に収まらなければ `u64::MAX`)
     fn in_queue(&self) -> u64 {
-        u64::try_from(self.queue.len()).unwrap_or(u64::MAX)
+        u64::try_from(self.queue.len()).unwrap_or(u64::MAX).saturating_sub(u64::from(self.interrupts))
     }
 
     /// `count` 個の席を予約する。
@@ -314,18 +325,54 @@ impl Effects {
         self.seats.forgo(count)
     }
 
-    /// 予約済みの `Effect` を出す。
+    /// 予約済みの `Effect` を出す。中断の要求は [`Effects::emit_interrupt`] だけが出す。
     ///
     /// # 契約
     /// - 前: `effect` の席を前もって `promise` で予約してある
-    /// - 拒む: 予約が無ければ `Broken(EffectsKept)`。容量が予約と食い違えば `Broken(EffectsKept)`
+    /// - 拒む: `effect` が中断の要求なら、何も変えずに `Broken(EffectsKept)`。予約が無ければ `Broken(EffectsKept)`。容量が予約と食い違えば `Broken(EffectsKept)` @test(an_interrupt_is_emitted_only_through_its_own_entry)
     /// - 後: `effect` がキューの末尾に入り、予約が一つ減る。確保しない @kani(effects_emit_exactly_what_was_promised)
     /// - 変える: self.seats, self.queue
     /// - 失敗: 変えうる self.seats — 容量が予約と食い違う `Broken` のときだけ、予約を一つ失う
     /// - 不変: 受理済みの操作の `Effect` を失わない @inv(FX-1)
     pub(crate) fn emit(&mut self, effect: Effect) -> Result<(), Error> {
+        if let Effect::Interrupt { .. } = effect {
+            return Err(Error::Broken(Invariant::EffectsKept));
+        }
         self.seats.forgo(1)?;
         self.queue.push_back_within(effect).map_err(|_| Error::Broken(Invariant::EffectsKept))
+    }
+
+    /// 中断の要求を出す。席はスレッドの予約にあるので、予約は減らさず、キューの中の中断の要求の数を
+    /// 一つ増やす。
+    ///
+    /// # 契約
+    /// - 前: `thread` の中断の席はスレッドを作るときに予約してあり、その席の要求はキューに無い (一度の実行に一度だけ出し、実行の終わりに外す) @caller
+    /// - 拒む: キューの中の中断の要求が予約の数に届いていれば `Broken(EffectsKept)`。容量が予約と食い違えば `Broken(EffectsKept)`。どちらも何も変えない @test(an_interrupt_is_emitted_only_through_its_own_entry)
+    /// - 後: 中断の要求がキューの末尾に入り、キューの中の中断の要求の数が一つ増える。予約は変えない。確保しない @test(an_interrupt_is_emitted_only_through_its_own_entry)
+    /// - 変える: self.queue, self.interrupts
+    /// - 失敗: 何も変えない @test(an_interrupt_is_emitted_only_through_its_own_entry)
+    /// - 不変: キューの中の中断の要求は予約の席の中にある @inv(FX-1)
+    pub(crate) fn emit_interrupt(&mut self, worker: WorkerId, thread: ThreadId, run: RunGen) -> Result<(), Error> {
+        let interrupts = self.interrupts.checked_add(1).filter(|count| *count <= self.seats.promised());
+        let interrupts = interrupts.ok_or(Error::Broken(Invariant::EffectsKept))?;
+        let interrupt = Effect::Interrupt { worker, thread, run };
+        self.queue.push_back_within(interrupt).map_err(|_| Error::Broken(Invariant::EffectsKept))?;
+        self.interrupts = interrupts;
+        Ok(())
+    }
+
+    /// 終わった実行 `run` への、まだ取り出されていない中断の要求をキューから外す。その実行はもう
+    /// 止める相手がいない。他の `Effect` の順序は変えない。
+    ///
+    /// # 契約
+    /// - 前: `run` の実行は終わった (実行権が返ったか、取り戻された) @caller
+    /// - 後: `run` への中断の要求がキューに無い。あれば外して、キューの中の中断の要求の数を一つ減らす。他の `Effect` とその順序は変えない @test(an_interrupt_left_in_the_queue_is_dropped_when_its_run_ends)
+    /// - 変える: self.queue, self.interrupts
+    pub(crate) fn cancel_interrupt(&mut self, run: RunGen) {
+        let removed = self.queue.remove_first(|effect| matches!(effect, Effect::Interrupt { run: asked, .. } if *asked == run));
+        if removed.is_some() {
+            self.interrupts = self.interrupts.saturating_sub(1);
+        }
     }
 
     /// # 契約
@@ -339,10 +386,23 @@ impl Effects {
     /// # 契約
     /// - 前: なし
     /// - 拒む: キューが空なら `None`
-    /// - 後: 最も古い `Effect` を取り除いて返す
-    /// - 変える: self.queue
+    /// - 後: 最も古い `Effect` を取り除いて返す。中断の要求なら、キューの中の中断の要求の数を一つ減らす (席はスレッドの予約に残る)
+    /// - 変える: self.queue, self.interrupts
     pub(crate) fn poll(&mut self) -> Option<Effect> {
-        self.queue.pop_front()
+        let effect = self.queue.pop_front()?;
+        if let Effect::Interrupt { .. } = effect {
+            self.interrupts = self.interrupts.saturating_sub(1);
+        }
+        Some(effect)
+    }
+
+    /// キューの中の中断の要求の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: キューの中の中断の要求の数として数えている値
+    pub(crate) const fn interrupts(&self) -> u32 {
+        self.interrupts
     }
 
     /// # 契約
@@ -361,9 +421,15 @@ impl Effects {
 
     /// # 契約
     /// - 前: なし
-    /// - 後: キューの数と予約の和が上限以下のときちょうど真
+    /// - 後: 中断の要求を除いたキューの数と予約の和が上限以下で、キューの中の中断の要求が予約の数以下のときちょうど真
     pub(crate) fn within_limit(&self) -> bool {
-        self.seats.within_limit(self.in_queue())
+        self.interrupts <= self.seats.promised() && self.seats.within_limit(self.in_queue())
+    }
+
+    /// キューの中の中断の要求の数を書き換える。検査が違反を検出できることを確かめる試験のための入口。
+    #[cfg(test)]
+    pub(crate) fn corrupt_interrupts(&mut self, interrupts: u32) {
+        self.interrupts = interrupts;
     }
 
     /// 上限ぶんの `Effect` を確保なしで出せる容量があるか。
@@ -424,6 +490,50 @@ mod tests {
         }
         assert_eq!(effects.queued(), 3);
         assert_eq!(effects.promised(), 0);
+    }
+
+    fn interrupt(run: u64) -> Effect {
+        Effect::Interrupt { worker: WorkerId::new(0), thread: thread(), run: RunGen::new(run) }
+    }
+
+    fn thread() -> ThreadId {
+        Arena::<kind::Thread, ()>::new(crate::InstanceId::new(1), 1).insert(()).unwrap()
+    }
+
+    #[test]
+    fn an_interrupt_is_emitted_only_through_its_own_entry() {
+        let mut effects = Effects::new(2).unwrap();
+        effects.promise(1).unwrap();
+        // 中断の要求を普通の入口から出すと、席の勘定が狂うので拒む。
+        assert_eq!(effects.emit(interrupt(1)), Err(Error::Broken(Invariant::EffectsKept)));
+        assert_eq!((effects.queued(), effects.promised()), (0, 1));
+        effects.emit_interrupt(WorkerId::new(0), thread(), RunGen::new(1)).unwrap();
+        // 予約は減らず、キューの中の中断の要求として数える。予約の数を超えては出せない。
+        assert_eq!((effects.queued(), effects.promised(), effects.interrupts()), (1, 1, 1));
+        assert_eq!(effects.emit_interrupt(WorkerId::new(0), thread(), RunGen::new(2)), Err(Error::Broken(Invariant::EffectsKept)));
+        assert_eq!((effects.queued(), effects.interrupts()), (1, 1));
+        // 残りの一席は普通の Effect に使える。中断の要求はその勘定に入らない。
+        effects.promise(1).unwrap();
+        assert_eq!(effects.promise(1), Err(Error::Exhausted(Resource::Effects)));
+        assert!(effects.within_limit());
+        assert_eq!(effects.poll(), Some(interrupt(1)));
+        assert_eq!((effects.interrupts(), effects.promised()), (0, 2));
+    }
+
+    #[test]
+    fn an_interrupt_left_in_the_queue_is_dropped_when_its_run_ends() {
+        let mut effects = Effects::new(4).unwrap();
+        effects.promise(4).unwrap();
+        effects.emit(Effect::IoSubmit { io: io() }).unwrap();
+        effects.emit_interrupt(WorkerId::new(0), thread(), RunGen::new(7)).unwrap();
+        effects.emit_interrupt(WorkerId::new(0), thread(), RunGen::new(8)).unwrap();
+        effects.emit(Effect::IoCancel { io: io() }).unwrap();
+        effects.cancel_interrupt(RunGen::new(7));
+        effects.cancel_interrupt(RunGen::new(9));
+        assert_eq!(effects.interrupts(), 1);
+        let rest: Vec<Effect> = core::iter::from_fn(|| effects.poll()).collect();
+        assert_eq!(rest, vec![Effect::IoSubmit { io: io() }, interrupt(8), Effect::IoCancel { io: io() }]);
+        assert_eq!(effects.interrupts(), 0);
     }
 
     #[test]

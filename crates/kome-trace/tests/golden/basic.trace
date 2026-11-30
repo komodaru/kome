@@ -13,707 +13,639 @@ limits processes=16 threads=24 objects=4096 backings=1024 backing_bytes=42949672
 < effects=0 ready=2 running=0 now=0 alive=1/2/5/1/0/0/1 Ok(Channel(ChannelCreated { channel: Channel#0.1@7, readable: Object#3.1@7, writable: Object#4.1@7 })) #801f638c9f717bfd
 > CreateObject p0 Keep 1 1 #390ed1e059d85d3a
 < effects=0 ready=2 running=0 now=0 alive=1/2/6/1/0/0/1 Ok(Object(Object#5.1@7)) #f4a7f87fa5f22d56
-> SetPriority t0 9 #ccdb602129dc78e0
-< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/0/0/1 Ok(Priority(Priority(128))) #b596f3c8df57f33a
-> CreateChannel p0 Messages 2 16 #eb65c3847b416df9
-< effects=0 ready=2 running=0 now=0 alive=1/2/8/1/0/0/2 Ok(Channel(ChannelCreated { channel: Channel#1.1@7, readable: Object#6.1@7, writable: Object#7.1@7 })) #dd8b68c7c1386fc7
-> CreateChannel p0 Messages 2 16 #4f02da08834600b6
-< effects=0 ready=2 running=0 now=0 alive=1/2/10/1/0/0/3 Ok(Channel(ChannelCreated { channel: Channel#2.1@7, readable: Object#8.1@7, writable: Object#9.1@7 })) #8f99f552d6654e3b
-> Protect p0 8192 12287 rw- #75e7528b88b981d7
-< effects=0 ready=2 running=0 now=0 alive=1/2/10/1/0/0/3 Err(Refused(NotMapped)) #b6c6358c23079c5d
-> CreateChannel p0 Stream 20 #defe698f6253823d
-< effects=0 ready=2 running=0 now=0 alive=1/2/12/1/0/0/4 Ok(Channel(ChannelCreated { channel: Channel#3.1@7, readable: Object#10.1@7, writable: Object#11.1@7 })) #0fcdd0183c0d6844
-> UnsuspendThread t1 #00278a6c2ec1c49b
-< effects=0 ready=2 running=0 now=0 alive=1/2/12/1/0/0/4 Err(Refused(NotSuspended)) #3dae87ac60436eac
-> RetainChannel p0 c0 Send #440b68d0fd5997ea
-< effects=0 ready=2 running=0 now=0 alive=1/2/12/1/0/0/4 Ok(Done) #6ff0dbe727136afd
-> ContinueThread t0 #a3044ebd00edc601
-< effects=0 ready=2 running=0 now=0 alive=1/2/12/1/0/0/4 Err(Refused(NotServicing)) #4b614c4fae3cc2a5
-> PreemptThread t1 #bfb1ee8663764472
-< effects=0 ready=2 running=0 now=0 alive=1/2/12/1/0/0/4 Err(Refused(NotRunning)) #3e041e23a585bd87
-> ReleaseChannel p0 c1 Send #36851798369ed0bc
-< effects=0 ready=2 running=0 now=0 alive=1/2/12/1/0/0/4 Ok(Done) #1724d5bd7e33cc4f
-> Protect p0 20480 28671 r-- #bdfc585eefc9ddd7
-< effects=0 ready=2 running=0 now=0 alive=1/2/12/1/0/0/4 Err(Refused(NotMapped)) #1e19d8c31d4c28c8
-> GrantThread 0 t1 #2f856010651e7dc8
-< effects=0 ready=1 running=1 now=0 alive=1/2/12/1/0/0/4 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#1.1@7, process: Process#0.1@7, worker: WorkerId(0), run: RunGen(2), map: MapGen(0), budget: Budget(100000) }))) #93e03f8e865c82d6
-> PollEffect #7e37e81aa7db0349
-< effects=0 ready=1 running=1 now=0 alive=1/2/12/1/0/0/4 Ok(Effect(None)) #2089ad07edc35c00
-> InterruptWait t0 #fe0f22bf94257b3d
-< effects=0 ready=1 running=1 now=0 alive=1/2/12/1/0/0/4 Err(Refused(NotWaiting)) #b3a150b741747f2e
-> ReleaseBacking p0 b0 #6f8a1a53c982dc71
-< effects=1 ready=1 running=1 now=0 alive=1/2/12/0/0/0/4 Ok(Done) #b6aa9cc4e910948e
-> Signal o3 Set 1 #8b7d7d3dc2c79590
-< effects=1 ready=1 running=1 now=0 alive=1/2/12/0/0/0/4 Err(Refused(DrivenObject)) #221dd60da584bf2e
-> CreateBacking p0 12288 #b8674f5365da392d
-< effects=1 ready=1 running=1 now=0 alive=1/2/12/1/0/0/4 Ok(Backing(Backing#0.2@7)) #df54ccf0eae2c94c
-> PreemptThread t0 #3b280f00b2e40c2c
-< effects=1 ready=1 running=1 now=0 alive=1/2/12/1/0/0/4 Err(Refused(NotRunning)) #b16fcebc0b725826
-> PreemptThread t1 #55335a7afdb20987
-< effects=2 ready=1 running=1 now=0 alive=1/2/12/1/0/0/4 Ok(Done) #90f4a728569d0368
-> Signal o3 Add 1 #5e836175c1128763
-< effects=2 ready=1 running=1 now=0 alive=1/2/12/1/0/0/4 Err(Refused(DrivenObject)) #5af514869889ce25
-> Advance 21 #06a3f6189d4494dd
-< effects=2 ready=1 running=1 now=21 alive=1/2/12/1/0/0/4 Ok(Advanced(Advanced { fired: 0, reached: Instant(21), more: false })) #ae7605723203cba1
-> Protect p0 12288 16383 r-- #8459a14ef27429dd
-< effects=2 ready=1 running=1 now=21 alive=1/2/12/1/0/0/4 Err(Refused(NotMapped)) #dda2aa26d5b835d3
-> InterruptWait t0 #b706c3fd2df9a2d8
-< effects=2 ready=1 running=1 now=21 alive=1/2/12/1/0/0/4 Err(Refused(NotWaiting)) #dd9afdc401cd7458
-> SetQuota p0 threads=2 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=20480 #35ded8ebb8aae7d9
-< effects=2 ready=1 running=1 now=21 alive=1/2/12/1/0/0/4 Ok(Quota(Quota { threads: 4294967295, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 18446744073709551615 })) #e445209cefae0187
-> ContinueThread t0 #9cd08dff6578b787
-< effects=2 ready=1 running=1 now=21 alive=1/2/12/1/0/0/4 Err(Refused(NotServicing)) #936c721e36b96468
-> ReleaseObject p0 o5 #bb48f94b73f1cb2f
-< effects=3 ready=1 running=1 now=21 alive=1/2/11/1/0/0/4 Ok(Done) #2cd0278b59e60f7d
-> Map p0 8192 12287 r-x Backing b0 4096 #0e13c2ec39ff6f45
-< effects=3 ready=1 running=1 now=21 alive=1/2/11/1/0/0/4 Err(Stale(Backing)) #25213061eb7c73cf
-> CreateChannel p0 Stream 20 #93727b540d4c6a2b
-< effects=3 ready=1 running=1 now=21 alive=1/2/13/1/0/0/5 Ok(Channel(ChannelCreated { channel: Channel#4.1@7, readable: Object#5.2@7, writable: Object#12.1@7 })) #d7e63c0c7dc3d3a3
-> CreateChannel p0 Stream 20 #faf94c3b963b5687
-< effects=3 ready=1 running=1 now=21 alive=1/2/15/1/0/0/6 Ok(Channel(ChannelCreated { channel: Channel#5.1@7, readable: Object#13.1@7, writable: Object#14.1@7 })) #76492de65a93496b
-> Grant 1 #54b9652dbb6cedb9
-< effects=3 ready=0 running=2 now=21 alive=1/2/15/1/0/0/6 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#0.1@7, process: Process#0.1@7, worker: WorkerId(1), run: RunGen(3), map: MapGen(0), budget: Budget(100000) }))) #f8e8fbf221509a5d
-> CreateThread p0 Ready #396fd02cbac4571d
-< effects=3 ready=0 running=2 now=21 alive=1/2/15/1/0/0/6 Err(Exhausted(ProcessThreads)) #4dc23fbb994ac64c
-> CreateProcess Bits64 4096 #61e23525deefd619
-< effects=3 ready=0 running=2 now=21 alive=2/2/16/1/0/0/6 Ok(Process(Process#1.1@7, Object#15.1@7)) #3e358bc2d7f07dc8
-> ContinueThread t1 #ec8855211e42bcb9
-< effects=3 ready=0 running=2 now=21 alive=2/2/16/1/0/0/6 Err(Refused(NotServicing)) #326971cdbcd3594a
-> Advance 380 #b6b6f0c9f927254e
-< effects=3 ready=0 running=2 now=380 alive=2/2/16/1/0/0/6 Ok(Advanced(Advanced { fired: 0, reached: Instant(380), more: false })) #f3920e64eb18f376
-> SuspendThread t0 #caae849fbf05c685
-< effects=4 ready=0 running=2 now=380 alive=2/2/16/1/0/0/6 Ok(Count(0)) #b73621d1fad9dab2
-> CreateThread p0 Suspended #f574595ef97ada48
-< effects=4 ready=0 running=2 now=380 alive=2/2/16/1/0/0/6 Err(Exhausted(ProcessThreads)) #7ee7e1ffe96cece6
-> CreateTimer p1 o16 #6660ced9486968f3
-< effects=4 ready=0 running=2 now=380 alive=2/2/16/1/1/0/6 Ok(Timer(Timer#0.1@7)) #6c0782c8b6b8098f
-> CreateTimer p1 o2 #c5ea291cb320debd
-< effects=4 ready=0 running=2 now=380 alive=2/2/16/1/2/0/6 Ok(Timer(Timer#1.1@7)) #4aea5fae0614c5ad
-> RetainChannel p1 c2 Send #c187b51473255af6
-< effects=4 ready=0 running=2 now=380 alive=2/2/16/1/2/0/6 Ok(Done) #b4e7fa79295c2425
-> CreateProcess Bits64 4096 #56225b7b8a9d573c
-< effects=4 ready=0 running=2 now=380 alive=3/2/17/1/2/0/6 Ok(Process(Process#2.1@7, Object#16.1@7)) #941ae38be39434ba
-> SetPriority t1 238 #b3aa0c0766ca1bbb
-< effects=4 ready=0 running=2 now=380 alive=3/2/17/1/2/0/6 Ok(Priority(Priority(128))) #044f0bcb285eeda3
-> GrantThread 0 t1 #b5d1c326d7976f75
-< effects=4 ready=0 running=2 now=380 alive=3/2/17/1/2/0/6 Err(Refused(WorkerBusy)) #d80d113afe087c6b
-> RetainObject p0 o10 #3db62f2455b7ebe4
-< effects=4 ready=0 running=2 now=380 alive=3/2/17/1/2/0/6 Ok(Done) #c5913e30ed05dd85
-> CreateTimer p1 o9 #623c5763aecea480
-< effects=4 ready=0 running=2 now=380 alive=3/2/17/1/2/0/6 Err(Refused(DrivenObject)) #48df7bb38c82c7a4
-> Unmap p1 8192 12287 #0396ab5725e9b495
-< effects=4 ready=0 running=2 now=380 alive=3/2/17/1/2/0/6 Ok(Count(0)) #8a55f0ef1131f046
-> RetainObject p0 o17 #596c68e0cb02fa1e
-< effects=4 ready=0 running=2 now=380 alive=3/2/17/1/2/0/6 Ok(Done) #81f3b2b354c6e5ef
-> Wait t0 Any No Never 1 o17 #9eaaa8d0ae8bf012
-< effects=4 ready=0 running=2 now=380 alive=3/2/17/1/2/0/6 Err(Refused(NotServicing)) #a80f902d0d7a22a4
-> CreateThread p1 Ready #4c2cf09a6c5e9ced
-< effects=4 ready=1 running=2 now=380 alive=3/3/18/1/2/0/6 Ok(Thread(Thread#2.1@7, Object#17.1@7)) #787dcbf96d7efa9f
-> ReleaseChannel p2 c5 Send #565a315bc9148672
-< effects=4 ready=1 running=2 now=380 alive=3/3/18/1/2/0/6 Err(Refused(NotHeld)) #84059a5b9aef438a
-> Advance 679 #5e6ba231821c8803
-< effects=4 ready=1 running=2 now=679 alive=3/3/18/1/2/0/6 Ok(Advanced(Advanced { fired: 0, reached: Instant(679), more: false })) #ad97a2de985091d1
-> SetQuota p0 threads=2 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=20480 #2db0d08e5bb14544
-< effects=4 ready=1 running=2 now=679 alive=3/3/18/1/2/0/6 Ok(Quota(Quota { threads: 2, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 20480 })) #beadc1438a385793
-> UnsuspendThread t1 #b036f9b905b77ed6
-< effects=4 ready=1 running=2 now=679 alive=3/3/18/1/2/0/6 Err(Refused(NotSuspended)) #4b55e2f094ecc947
-> PollEffect #e283fcd326e1b1c6
-< effects=3 ready=1 running=2 now=679 alive=3/3/18/1/2/0/6 Ok(Effect(Some(BackingReclaimed { backing: Backing#0.1@7 }))) #fa79aee51731defb
-> PreemptThread t1 #748f4be7edfdeaec
-< effects=3 ready=1 running=2 now=679 alive=3/3/18/1/2/0/6 Ok(Done) #c52bd5e2fd924252
-> Signal o1 Set 2 #a8e3bd8bb76af64d
-< effects=3 ready=1 running=2 now=679 alive=3/3/18/1/2/0/6 Err(Refused(SignalOverflow)) #f5a34581709c3d0f
-> PrepareIo p1 - - #fd7ad35f96ca09c8
-< effects=3 ready=1 running=2 now=679 alive=3/3/18/1/2/1/6 Ok(Io(Io#0.1@7)) #f99dfb9394ff176f
-> InterruptWait t1 #76c27c529080c191
-< effects=3 ready=1 running=2 now=679 alive=3/3/18/1/2/1/6 Err(Refused(NotWaiting)) #f2bc8d94abd1a3b6
-> IssueIo i0 #9c40ba2a7a9b104d
-< effects=4 ready=1 running=2 now=679 alive=3/3/18/1/2/1/6 Ok(Done) #a3ba1804ab81152b
-> CreateBacking p2 8192 #a843e78a6bf39c3b
-< effects=4 ready=1 running=2 now=679 alive=3/3/18/2/2/1/6 Ok(Backing(Backing#1.1@7)) #d945843850dce87b
-> TerminateThread t0 0 #96d86bd359bff5e9
-< effects=4 ready=1 running=2 now=679 alive=3/3/18/2/2/1/6 Ok(Done) #31e96ebe3a776d3e
-> CreateBacking p1 12288 #df8d24c0e70c2804
-< effects=4 ready=1 running=2 now=679 alive=3/3/18/3/2/1/6 Ok(Backing(Backing#2.1@7)) #0e898c49241599c4
-> Relinquish g1 0 Exited 2 #30cf7fc2aa3991a8
-< effects=6 ready=1 running=1 now=679 alive=3/2/17/3/2/1/6 Ok(Fate(Exited(ExitCode(0)))) #7e543357dc9e4004
-> ExitProcess p2 1 #d97bd3542e2818bd
-< effects=9 ready=1 running=1 now=679 alive=2/2/17/2/2/1/6 Ok(Done) #7732680127ecc919
-> PublishIo i0 #d68ecc085c6b3c8c
-< effects=9 ready=1 running=1 now=679 alive=2/2/17/2/2/1/6 Err(Refused(IoNotPublishable)) #8ae5152477e4069e
-> SuspendThread t1 #861d12a31797fbc8
-< effects=9 ready=1 running=1 now=679 alive=2/2/17/2/2/1/6 Ok(Count(0)) #682877b5c1c140c2
-> UnsuspendThread t0 #987337f850afebbc
-< effects=9 ready=1 running=1 now=679 alive=2/2/17/2/2/1/6 Err(Stale(Thread)) #d3b2631dfce3cccf
-> PreemptThread t2 #47848bdbd212a7df
-< effects=9 ready=1 running=1 now=679 alive=2/2/17/2/2/1/6 Err(Refused(NotRunning)) #39f33aee855883c9
-> Unmap p2 24576 32767 #cd2ef03687c634d2
-< effects=9 ready=1 running=1 now=679 alive=2/2/17/2/2/1/6 Err(Stale(Process)) #228a8cf47b799d68
-> ContinueThread t0 #9fa91b8594825794
-< effects=9 ready=1 running=1 now=679 alive=2/2/17/2/2/1/6 Err(Stale(Thread)) #1bf2f58228759867
-> CancelIo i0 #162edba72c2d1c33
-< effects=10 ready=1 running=1 now=679 alive=2/2/17/2/2/1/6 Ok(Cancel(Requested)) #34cb5b11fa69bb2a
-> InterruptWait t0 #9dd807e46a3d47ab
-< effects=10 ready=1 running=1 now=679 alive=2/2/17/2/2/1/6 Err(Stale(Thread)) #435df25f9c6095fc
-> CreateBacking p0 8192 #8bba9ebb60bb211a
-< effects=10 ready=1 running=1 now=679 alive=2/2/17/3/2/1/6 Ok(Backing(Backing#1.2@7)) #e345fd7ca3ed359b
-> ReleaseBacking p1 b0 #1410a5eb49347f4d
-< effects=10 ready=1 running=1 now=679 alive=2/2/17/3/2/1/6 Err(Stale(Backing)) #3d911aaffa59b238
-> CreateBacking p0 12288 #5e669b0493f0f9b7
-< effects=10 ready=1 running=1 now=679 alive=2/2/17/4/2/1/6 Ok(Backing(Backing#3.1@7)) #544b1fa7d81bf6ac
-> GrantThread 1 t2 #e52374d9d46d4604
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/4/2/1/6 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#2.1@7, process: Process#1.1@7, worker: WorkerId(1), run: RunGen(5), map: MapGen(0), budget: Budget(100000) }))) #6d46471e75a1e421
-> SetQuota p2 threads=3 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=24576 #698024698f740601
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/4/2/1/6 Err(Stale(Process)) #d8f96426db2b3a9d
-> Unmap p0 4096 12287 #8aa3a24d71a15f0a
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/4/2/1/6 Ok(Count(0)) #4e96e3d60291c03a
-> UnsuspendThread t1 #668dec4f899bf219
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/4/2/1/6 Ok(Count(1)) #dabf0023d6b20832
-> Complete 8 Io i0 Done 475892305086 #ec5b5ecb0a69a146
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/4/2/1/6 Err(Foreign) #39ee742841d838ed
-> CreateTimer p2 o1 #abf78cbc3d375651
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/4/2/1/6 Err(Stale(Process)) #3e74d9332b27e04d
-> Receive p1 c2 16 #38c2c60540bbd338
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/4/2/1/6 Err(Refused(NotHeld)) #dfbba68928c23e9e
-> Map p0 4096 8191 --- Backing b2 0 #02ac161b6aba694d
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/4/2/1/6 Err(Stale(Backing)) #f507a03d2b7fee99
-> CreateBacking p1 12288 #1f18ef19de3e3261
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/5/2/1/6 Ok(Backing(Backing#4.1@7)) #735855ef3d04cb70
-> ReleaseIo i0 #728e2ace4a62c96d
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/5/2/1/6 Err(Refused(IoInFlight)) #6e2ae321acb734bb
-> SetQuota p0 threads=5 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=36864 #3d89011f8a57fe3c
-< effects=10 ready=0 running=2 now=679 alive=2/2/17/5/2/1/6 Ok(Quota(Quota { threads: 2, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 20480 })) #f2086827274b3347
-> PollEffect #891393c622c4a3c6
-< effects=9 ready=0 running=2 now=679 alive=2/2/17/5/2/1/6 Ok(Effect(Some(Interrupt { worker: WorkerId(0), thread: Thread#1.1@7, run: RunGen(2) }))) #c5601e3c565d3a3e
-> CreateChannel p2 Stream 20 #dfd0f32b48cfea6e
-< effects=9 ready=0 running=2 now=679 alive=2/2/17/5/2/1/6 Err(Stale(Process)) #8be9248bd176a7d5
-> RetainBacking p2 b6 #7d001afd59ca7f64
-< effects=9 ready=0 running=2 now=679 alive=2/2/17/5/2/1/6 Err(Stale(Process)) #a0755afa783c09f3
-> RetainChannel p2 c3 Send #0e963509f0600f38
-< effects=9 ready=0 running=2 now=679 alive=2/2/17/5/2/1/6 Err(Stale(Process)) #cd5362ea812fd79f
-> CancelIo i0 #71f6ea87f6a1dd7b
-< effects=9 ready=0 running=2 now=679 alive=2/2/17/5/2/1/6 Ok(Cancel(AlreadyRequested)) #4d1c9fec26df21a5
-> InterruptWait t2 #eb529ced40540144
-< effects=9 ready=0 running=2 now=679 alive=2/2/17/5/2/1/6 Err(Refused(NotWaiting)) #3b2ab9aa9e22d45d
-> Advance 1462 #620086cf4b132bd9
-< effects=9 ready=0 running=2 now=1462 alive=2/2/17/5/2/1/6 Ok(Advanced(Advanced { fired: 0, reached: Instant(1462), more: false })) #4e0fd673bc9c816d
-> PollEffect #342cda12c697c2e8
-< effects=8 ready=0 running=2 now=1462 alive=2/2/17/5/2/1/6 Ok(Effect(Some(ObjectReclaimed { object: Object#5.1@7 }))) #a826eb59f91f6855
-> DisarmTimer m1 #1bccb4e2ca8d01fd
-< effects=8 ready=0 running=2 now=1462 alive=2/2/17/5/2/1/6 Ok(WasArmed(false)) #802ad673fd41d7ae
-> SuspendThread t1 #91bf4fd4cb622b58
-< effects=8 ready=0 running=2 now=1462 alive=2/2/17/5/2/1/6 Ok(Count(0)) #e2b0f21fb5a4fcb7
-> ContinueThread t0 #a688e0c4e5edef17
-< effects=8 ready=0 running=2 now=1462 alive=2/2/17/5/2/1/6 Err(Stale(Thread)) #7e987a53030b89e3
-> Signal o2 Set 0 #d7e68338f271f101
-< effects=8 ready=0 running=2 now=1462 alive=2/2/17/5/2/1/6 Ok(Count(0)) #5a8f459eab48c318
-> ReleaseIo i0 #2552006035672745
-< effects=8 ready=0 running=2 now=1462 alive=2/2/17/5/2/1/6 Err(Refused(IoInFlight)) #f800ccccd6a6075b
-> CreateThread p0 Suspended #67677859bce4aa91
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/5/2/1/6 Ok(Thread(Thread#0.2@7, Object#1.2@7)) #c0923c76fc50bc25
-> SuspendThread t0 #5ef234f71093e5d4
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/5/2/1/6 Err(Stale(Thread)) #ff3dd94e6ff28882
-> ContinueThread t3 #87dade7ef91e3305
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/5/2/1/6 Err(Refused(NotServicing)) #c4fae6d851686df5
-> CancelIo i0 #4900a3bef75aada9
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/5/2/1/6 Ok(Cancel(AlreadyRequested)) #fb2a1a4659b596ff
-> CreateBacking p1 12288 #bd2e640b2f05bbf7
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/6/2/1/6 Ok(Backing(Backing#5.1@7)) #4dd0e8002d111f9a
-> Complete 7 Io i0 Cancelled 3245578595062 #5142d4d817970a52
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/6/2/1/6 Ok(Settled(Held(Cancelled { transferred: 3245578595062 }))) #d87dae572583eeb2
-> SetPriority t3 254 #6bae122d9655a19f
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/6/2/1/6 Ok(Priority(Priority(128))) #06499c0f0e7e5dbe
-> PreemptThread t3 #123708fb9ef3cd7d
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/6/2/1/6 Err(Refused(NotRunning)) #6e3d2723b8309af5
-> SuspendThread t3 #eaecb18123fad57b
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/6/2/1/6 Ok(Count(1)) #56d8071f254e17da
-> GrantThread 1 t2 #6a6e2838ce95d45a
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/6/2/1/6 Err(Refused(WorkerBusy)) #e47ae3de87ea73f9
-> CreateBacking p2 8192 #d812117c5178aa35
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/6/2/1/6 Err(Stale(Process)) #48534b5d390353db
-> SetQuota p0 threads=5 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=4096 #f9ec26e3ac43c618
-< effects=8 ready=0 running=2 now=1462 alive=2/3/18/6/2/1/6 Ok(Quota(Quota { threads: 5, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 36864 })) #ea0b40f8bc6615b6
-> Relinquish g2 0 Fault 6336253867784 Denied #bdd44c05d9ee7ba7
-< effects=8 ready=0 running=1 now=1462 alive=2/3/18/6/2/1/6 Ok(Fate(Servicing)) #b78878ce4ba9cbfb
-> Unmap p1 20480 28671 #f758e0c738c7ecaa
-< effects=8 ready=0 running=1 now=1462 alive=2/3/18/6/2/1/6 Ok(Count(0)) #c3304cdf8dd38391
-> Unmap p1 20480 24575 #c2a3014bcd3202db
-< effects=8 ready=0 running=1 now=1462 alive=2/3/18/6/2/1/6 Ok(Count(0)) #692ecdb5995c00fe
-> RetainBacking p0 b4 #bfda4e472d092dff
-< effects=8 ready=0 running=1 now=1462 alive=2/3/18/6/2/1/6 Ok(Done) #2191e1a10776df14
-> CancelIo i0 #30685da8dd4c2f24
-< effects=8 ready=0 running=1 now=1462 alive=2/3/18/6/2/1/6 Err(Refused(IoSettled)) #15dbeee6f430e3e2
-> ReleaseObject p2 o19 #c423798dfbffd720
-< effects=8 ready=0 running=1 now=1462 alive=2/3/18/6/2/1/6 Err(Stale(Process)) #f35200398b1707c1
-> PollEffect #4c4b37ae6699fe14
-< effects=7 ready=0 running=1 now=1462 alive=2/3/18/6/2/1/6 Ok(Effect(Some(Interrupt { worker: WorkerId(1), thread: Thread#0.1@7, run: RunGen(3) }))) #51dadaee11b4e99a
-> PollEffect #1b58af67750803b5
-< effects=6 ready=0 running=1 now=1462 alive=2/3/18/6/2/1/6 Ok(Effect(Some(IoSubmit { io: Io#0.1@7 }))) #649d2f34893a9ed6
-> Grant 1 #b2211d54d12f2f18
-< effects=6 ready=0 running=1 now=1462 alive=2/3/18/6/2/1/6 Ok(Permit(None)) #370793aad352b64d
-> Advance 2275 #c06ebef843edf7ca
-< effects=6 ready=0 running=1 now=2275 alive=2/3/18/6/2/1/6 Ok(Advanced(Advanced { fired: 0, reached: Instant(2275), more: false })) #8c18c336cacc2cf5
-> CreateBacking p2 4096 #b920605c845dc358
-< effects=6 ready=0 running=1 now=2275 alive=2/3/18/6/2/1/6 Err(Stale(Process)) #0da4f22ab4ebe2a6
-> PollEffect #c4f49eb673f75099
-< effects=5 ready=0 running=1 now=2275 alive=2/3/18/6/2/1/6 Ok(Effect(Some(ObjectReclaimed { object: Object#1.1@7 }))) #550d9ac0c7cea4de
-> RetainObject p0 o2 #66a1049bdb7fc378
-< effects=5 ready=0 running=1 now=2275 alive=2/3/18/6/2/1/6 Ok(Done) #c992948685de0985
-> Complete 7 Io i0 Failed 32 15916658916520 #20135a86135c8795
-< effects=5 ready=0 running=1 now=2275 alive=2/3/18/6/2/1/6 Err(Refused(IoSettled)) #d0dab14ba7588f8f
-> ReleaseObject p2 o3 #12e92a7a67ebfe14
-< effects=5 ready=0 running=1 now=2275 alive=2/3/18/6/2/1/6 Err(Stale(Process)) #1d2446f6b8a2f27d
-> DropTimer m1 #4e54252e2e010db8
-< effects=5 ready=0 running=1 now=2275 alive=2/3/18/6/1/1/6 Ok(Done) #6360971b96ae1cfc
-> RetainChannel p2 c0 Receive #7b321d1c009ce87d
-< effects=5 ready=0 running=1 now=2275 alive=2/3/18/6/1/1/6 Err(Stale(Process)) #cb3ce3fb90ed13ef
-> PublishIo i0 #ba2cc9dcbe9b426a
-< effects=5 ready=0 running=1 now=2275 alive=2/3/18/6/1/1/6 Ok(Outcome(Cancelled { transferred: 3245578595062 })) #b87e7ee4b6b364f3
-> Signal o1 Add 1 #cc308ce4d13e37b6
-< effects=5 ready=0 running=1 now=2275 alive=2/3/18/6/1/1/6 Err(Stale(Object)) #1f35fb4bc82a1b8c
-> CreateObject p0 Keep 0 1 #1a4ede82343c7dc8
-< effects=5 ready=0 running=1 now=2275 alive=2/3/19/6/1/1/6 Ok(Object(Object#18.1@7)) #f6a104ecdcd71f3e
-> PrepareIo p0 - o13 #ac80e189933cddf8
-< effects=5 ready=0 running=1 now=2275 alive=2/3/19/6/1/1/6 Err(Refused(DrivenObject)) #8e7ac226d5afe9ca
-> ReleaseChannel p1 c0 Send #ed45443849e373f7
-< effects=5 ready=0 running=1 now=2275 alive=2/3/19/6/1/1/6 Err(Refused(NotHeld)) #3fca1baf1a46e84e
-> RetainChannel p2 c3 Send #691b433cc88a2173
-< effects=5 ready=0 running=1 now=2275 alive=2/3/19/6/1/1/6 Err(Stale(Process)) #6b7b2df3e064083c
-> SetQuota p2 threads=5 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=36864 #3c514b11d009fb3d
-< effects=5 ready=0 running=1 now=2275 alive=2/3/19/6/1/1/6 Err(Stale(Process)) #363257994038feb6
-> Advance 2608 #68c715710430a6a3
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Ok(Advanced(Advanced { fired: 0, reached: Instant(2608), more: false })) #a1a8b216be393561
-> Send p1 c0 78 Backing b2 #093e8b2f6829df9e
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Err(Refused(NotHeld)) #8cb67bda88244a53
-> UnsuspendThread t3 #71e3ee3f49f4f99c
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Ok(Count(2)) #5da75ab7109a1553
-> InterruptWait t3 #68222eefe8554eff
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Err(Refused(NotWaiting)) #f1ece66517e35cf4
-> Send p0 c4 0e0e0e0e0e0e0e0e0e Object o10 #37da7b26272582c2
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Err(Refused(ParcelOnStream)) #6a3793fafd51390f
-> DisarmTimer m0 #a8b1cec402320a1a
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Ok(WasArmed(false)) #166db31b3b3c66cb
-> Send p0 c5 3535353535 - #2042631b7b02ae41
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Ok(Sent(Accepted(5))) #23b260b4c130ada4
-> Grant 2 #28c93570255f0f25
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Ok(Permit(None)) #55b2f58d2edf862a
-> ArmTimer m1 2923 12152262341214 #60de6551cfb0f258
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Err(Stale(Timer)) #bc3d86aea2bec557
-> CreateThread p2 Ready #d74c27a35cdb8101
-< effects=5 ready=0 running=1 now=2608 alive=2/3/19/6/1/1/6 Err(Stale(Process)) #11df74072fdfb38a
-> CreateObject p1 Keep 0 1 #fa84f0b7bd890211
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/6/1/1/6 Ok(Object(Object#19.1@7)) #b048befa35a7e34e
-> ReleaseBacking p1 b5 #86f4784ff1cd017f
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/6/1/1/6 Err(Refused(NotHeld)) #a119bf257348a5d2
-> CreateBacking p0 8192 #d979497aa1306c60
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/7/1/1/6 Ok(Backing(Backing#6.1@7)) #2d993e94ffd729bc
-> ReleaseIo i0 #75b0aa9b357b6dc9
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/7/1/0/6 Ok(Done) #31a7901388ae9d14
-> Send p1 c3 1e1e1e1e1e - #a77c4d9f909c6ae3
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/7/1/0/6 Err(Refused(NotHeld)) #3685c2d4e6d4010e
-> RetainChannel p0 c2 Receive #55e48c8e61c8ae93
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/7/1/0/6 Ok(Done) #c5c518fb956d2cba
-> DisarmTimer m0 #c9cd97f05f9c4a0d
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/7/1/0/6 Ok(WasArmed(false)) #5419bea0da15b8ec
-> ArmTimer m1 3395 5724371546986 #ece2f91e358bcee3
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/7/1/0/6 Err(Stale(Timer)) #8f8fbd1c0e926368
-> IssueIo i0 #3d36abd9a18b005f
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/7/1/0/6 Err(Stale(Io)) #5d66567a78cabea5
-> CreateBacking p0 8192 #2f968197875cbe9f
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/8/1/0/6 Ok(Backing(Backing#7.1@7)) #184ad0a5b0467a1a
-> Wait t0 All No At 2884 2 o21 o1 #8dbaffabb676a33f
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/8/1/0/6 Err(Stale(Thread)) #d4b2cc0766a08f20
-> Send p2 c2 4e4e4e4e4e Backing b6 #e05828a142cda252
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/8/1/0/6 Err(Stale(Process)) #1ac94d8c0658128e
-> ReleaseObject p2 o19 #b9a61a93756c1004
-< effects=5 ready=0 running=1 now=2608 alive=2/3/20/8/1/0/6 Err(Stale(Process)) #ea66a1d33bd53d1c
-> CreateProcess Bits64 4096 #e7917a50fb371a09
-< effects=5 ready=0 running=1 now=2608 alive=3/3/21/8/1/0/6 Ok(Process(Process#2.2@7, Object#20.1@7)) #0b31af27586d115a
-> ArmTimer m0 3237 - #c4cb51e6a61253a9
-< effects=5 ready=0 running=1 now=2608 alive=3/3/21/8/1/0/6 Ok(Done) #420d00ecbcb4b927
-> CreateTimer p1 o5 #40a4d23be1e9a1e6
-< effects=5 ready=0 running=1 now=2608 alive=3/3/21/8/1/0/6 Err(Stale(Object)) #43750b32c90c7ab4
-> GrantThread 0 t3 #6090f2fdb23aedae
-< effects=5 ready=0 running=1 now=2608 alive=3/3/21/8/1/0/6 Err(Refused(WorkerBusy)) #6b9cca5bba1322a1
-> DisarmTimer m1 #7cd767f8d349f131
-< effects=5 ready=0 running=1 now=2608 alive=3/3/21/8/1/0/6 Err(Stale(Timer)) #77dc29e411be3aeb
-> ContinueThread t2 #9760ee9d5afc98c9
-< effects=5 ready=1 running=1 now=2608 alive=3/3/21/8/1/0/6 Ok(Done) #7789b44138c10134
-> CreateProcess Bits64 4096 #5ef561f6e7573af1
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Ok(Process(Process#3.1@7, Object#21.1@7)) #a4fb6736331289f6
-> Complete 7 Io i0 Cancelled 4687293254803 #7129f5ceb5329754
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Err(Stale(Io)) #121a63b9c4054a22
-> Receive p3 c0 16 #6842b59a5001289d
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Err(Refused(NotHeld)) #2932e3e7d48a8a16
-> Signal o1 Add 1 #3f97564c93968e17
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Err(Stale(Object)) #dec2f6abf60370c6
-> Wait t3 Any No At 3081 1 o15 #5676b62bf0e1bcd1
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Err(Refused(NotServicing)) #bac114d3cd6062b1
-> ReleaseObject p1 o0 #a3cfa40e6ff785d4
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Err(Refused(NotHeld)) #1bf2fdf8bcb170ab
-> DisarmTimer m1 #50e867b0aca846cb
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Err(Stale(Timer)) #030e9b115fc95e82
-> RetainBacking p3 b9 #5a80f2bca88b03ff
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Ok(Done) #4c7cb9286b22ed1c
-> Unmap p1 12288 16383 #213736a0cbd51bd7
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Ok(Count(0)) #0c092858eb5392aa
-> Complete 7 Io i0 Failed 52 899586930685 #caf1556ff83f4b5a
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Err(Stale(Io)) #8151a0a27b4d1a50
-> ContinueThread t0 #173b087f259d878c
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Err(Stale(Thread)) #17e285d582d9cdbe
-> PublishIo i0 #8b92da81b3b471ed
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/0/6 Err(Stale(Io)) #04be5f00e0ff37a9
-> PrepareIo p3 o2 o16 #bbde56a4224b383d
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/1/6 Ok(Io(Io#0.2@7)) #7d4a920258f54cb4
-> CreateThread p2 Ready #e62124410c3596b2
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/1/6 Err(Stale(Process)) #820246c94514371e
-> CancelIo i1 #63dfe7404ba3353b
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/1/1/6 Ok(Cancel(Withdrawn)) #310cd9a8f3f8eeb2
-> CreateTimer p4 o21 #a8696bb7ddcafa98
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Ok(Timer(Timer#1.2@7)) #2279fac81d1ea093
-> ArmTimer m0 3177 12724883016968 #5e2351df5001d03d
-< effects=5 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Ok(Done) #03be906a0043a8ac
-> PollEffect #d092dff3b08f1993
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Ok(Effect(Some(ThreadExited { thread: Thread#0.1@7, process: Process#0.1@7, code: ExitCode(0) }))) #d4a6a0e49b09cde2
-> Complete 7 Io i0 Cancelled 16520379034009 #eb87388d7bf512a6
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Err(Stale(Io)) #2923344d1a26727d
-> ReleaseChannel p3 c0 Receive #37160783bb0b6cc7
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Err(Refused(NotHeld)) #0ee836a14c7059a7
-> ReleaseChannel p0 c3 Send #d97efa28fe0c074e
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Ok(Done) #e125263e6f02226e
-> ReleaseObject p0 o17 #a15f7f826d8a655c
-< effects=5 ready=1 running=1 now=2608 alive=4/3/21/8/2/1/6 Ok(Done) #c5a062a33b7669fe
-> Send p3 c5 da - #aa81579c2dd1b3ce
-< effects=5 ready=1 running=1 now=2608 alive=4/3/21/8/2/1/6 Err(Refused(NotHeld)) #eeaa25550c284ecc
-> Unmap p2 24576 28671 #7ecd66084bf8bd06
-< effects=5 ready=1 running=1 now=2608 alive=4/3/21/8/2/1/6 Err(Stale(Process)) #d658ad6dc1a0ec5a
-> PollEffect #16d9ef670cb7b2f5
-< effects=4 ready=1 running=1 now=2608 alive=4/3/21/8/2/1/6 Ok(Effect(Some(BackingReclaimed { backing: Backing#1.1@7 }))) #57ba4da52f389b06
-> CreateObject p3 Keep 1 2 #aaef73d795334e35
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Ok(Object(Object#16.2@7)) #e62c089c5f8270ab
-> ReleaseObject p1 o12 #78126325fd5e4b1f
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Err(Refused(NotHeld)) #b0209f775cdd96bf
-> PreemptThread t0 #7637ac14653300dd
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Err(Stale(Thread)) #5d5de13f4ce1b9bc
-> SetQuota p2 threads=2 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=8192 #0cdf5a1ca6c146d3
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Err(Stale(Process)) #4effb96128fe7455
-> Protect p4 16384 20479 rw- #1a369e76d286b783
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Err(Refused(NotMapped)) #c13540577ae3433f
-> RetainObject p4 o17 #7a79b0edb936ca8f
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Err(Stale(Object)) #4404a8efef69d95b
-> Unmap p2 20480 28671 #f82da1795da5b711
-< effects=4 ready=1 running=1 now=2608 alive=4/3/22/8/2/1/6 Err(Stale(Process)) #fb764c06ea8995e3
-> CreateThread p4 Suspended #cfb99bbcd9228c85
-< effects=4 ready=1 running=1 now=2608 alive=4/4/23/8/2/1/6 Ok(Thread(Thread#3.1@7, Object#22.1@7)) #e34a3aa90e0c6caa
-> PreemptThread t4 #74897af6de9611aa
-< effects=4 ready=1 running=1 now=2608 alive=4/4/23/8/2/1/6 Err(Refused(NotRunning)) #1f545c735b1853b0
-> Map p3 4096 12287 rw- Backing b9 0 #8e83e35f1325f28f
-< effects=4 ready=1 running=1 now=2608 alive=4/4/23/8/2/1/6 Ok(Generation(MapGen(1))) #e247bbbf979188c2
-> ReleaseBacking p3 b0 #58515087e42af9f4
-< effects=4 ready=1 running=1 now=2608 alive=4/4/23/8/2/1/6 Err(Stale(Backing)) #1dc8e7645e5d41d6
-> CreateTimer p0 o25 #f0ec7a67c7b37254
-< effects=4 ready=1 running=1 now=2608 alive=4/4/23/8/3/1/6 Ok(Timer(Timer#2.1@7)) #d83a9bb5cb3532bb
-> CreateTimer p4 o25 #e1eaa049b4ac7537
-< effects=4 ready=1 running=1 now=2608 alive=4/4/23/8/4/1/6 Ok(Timer(Timer#3.1@7)) #bbcc789662f5b1aa
-> IssueIo i1 #8d41d4eed92ce5ac
-< effects=4 ready=1 running=1 now=2608 alive=4/4/23/8/4/1/6 Err(Refused(IoSettled)) #0f8c67bf1da4805f
-> Advance 2937 #0fcf8389214ea66d
-< effects=4 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Ok(Advanced(Advanced { fired: 0, reached: Instant(2937), more: false })) #dd729f73af7ed6fe
-> Receive p2 c3 16 #36b51423afb422e5
-< effects=4 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Err(Stale(Process)) #0930feaa159a33e2
-> DisarmTimer m0 #bb12636c95393a95
-< effects=4 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Ok(WasArmed(true)) #086663998709d297
-> TerminateThread t0 0 #22fc2064404f7d8d
-< effects=4 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Err(Stale(Thread)) #b84ee51fee510e67
-> ReleaseObject p2 o15 #44a6f9509c5b9917
-< effects=4 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Err(Stale(Process)) #e41770355908db28
-> IssueIo i0 #f2ac9b222e8bc99f
-< effects=4 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Err(Stale(Io)) #8d01d2d637975f91
-> Complete 7 Io i0 Cancelled 4988880320884 #f803b0c4235636ec
-< effects=4 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Err(Stale(Io)) #70bdc0c690be5780
-> PollEffect #039c6bc794ce16ef
-< effects=3 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Ok(Effect(Some(ProcessExited { process: Process#2.1@7, code: ExitCode(1) }))) #f3da3224b49cb8e3
-> PollEffect #89c3999d51de3b4a
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Ok(Effect(Some(ProcessReclaimed { process: Process#2.1@7 }))) #c6ad4975655927ec
-> ContinueThread t0 #3f7243b772a53fc8
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/1/6 Err(Stale(Thread)) #9b40af571144d556
-> PrepareIo p1 o0 - #c1a33014809335d5
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Ok(Io(Io#1.1@7)) #b1f2aff8ff2a731c
-> Complete 7 Io i0 Cancelled 13224149219640 #0a9df010fd84e12b
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Err(Stale(Io)) #33804d263e24dc5e
-> PublishIo i0 #698de3241373280d
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Err(Stale(Io)) #5e42c1ee252e7e40
-> CreateObject p2 Consume 1 2 #72101cf68fd432dd
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Err(Stale(Process)) #86394eea48a518f7
-> PreemptThread t0 #8b0fbc79da54f9e5
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Err(Stale(Thread)) #3d7f0e71e7a6b994
-> PreemptThread t0 #b2fad65326f98da4
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Err(Stale(Thread)) #e5e306db6e9861ff
-> IssueIo i2 #6713c55e8c9e2b80
-< effects=3 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Ok(Done) #8c034b673bf8a357
-> PollEffect #926688926b1dcb96
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Ok(Effect(Some(IoCancel { io: Io#0.1@7 }))) #8ac840c6873397a6
-> RetainBacking p2 b6 #ba83451255e26f2f
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Err(Stale(Process)) #7df8204c4cd8cac5
-> Protect p2 16384 20479 rw- #763311373259a5fd
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Err(Stale(Process)) #ebf590a4fd036557
-> SuspendThread t3 #ddbe55565e6c06d5
-< effects=2 ready=1 running=1 now=2937 alive=4/4/23/8/4/2/6 Ok(Count(1)) #8d855bccf9edc424
-> CreateProcess Bits32 4096 #2bda3068e0c25246
-< effects=2 ready=1 running=1 now=2937 alive=5/4/24/8/4/2/6 Ok(Process(Process#4.1@7, Object#23.1@7)) #defe8113390a0b15
-> TerminateThread t0 0 #54968655726df9ab
-< effects=2 ready=1 running=1 now=2937 alive=5/4/24/8/4/2/6 Err(Stale(Thread)) #e079b7e84d39285e
-> Advance 3046 #9de227026e8f8260
-< effects=2 ready=1 running=1 now=3046 alive=5/4/24/8/4/2/6 Ok(Advanced(Advanced { fired: 0, reached: Instant(3046), more: false })) #4b250d586ddffb4a
-> Complete 7 Io i1 Done 15852118395070 #917acdcb8550d1b4
-< effects=2 ready=1 running=1 now=3046 alive=5/4/24/8/4/2/6 Err(Refused(IoSettled)) #cb2fff943e2804db
-> ReleaseObject p1 o24 #cd0f1e3e448985f0
-< effects=2 ready=1 running=1 now=3046 alive=5/4/24/8/4/2/6 Err(Refused(NotHeld)) #8b30c3c4c47c69ae
-> CreateTimer p4 o6 #c48bb0da15d440c7
-< effects=2 ready=1 running=1 now=3046 alive=5/4/24/8/4/2/6 Err(Refused(DrivenObject)) #bee371fefc835f66
-> Wait t3 Any No Never 1 o4 #038fac0350508130
-< effects=2 ready=1 running=1 now=3046 alive=5/4/24/8/4/2/6 Err(Refused(NotServicing)) #949dde2c4d9c8edd
-> Signal o4 Add 1 #848838e93fa9a359
-< effects=2 ready=1 running=1 now=3046 alive=5/4/24/8/4/2/6 Err(Refused(DrivenObject)) #aa3100d57553e290
-> Protect p0 4096 8191 rw- #cab4477e27e62a46
-< effects=2 ready=1 running=1 now=3046 alive=5/4/24/8/4/2/6 Err(Refused(NotMapped)) #5228bafd12fbf620
-> ReleaseObject p3 o1 #cabca1f97ff47ad6
-< effects=2 ready=1 running=1 now=3046 alive=5/4/24/8/4/2/6 Err(Stale(Object)) #e2cba06e7a48d1da
-> CreateProcess Bits32 4096 #765546ee8580888c
-< effects=2 ready=1 running=1 now=3046 alive=6/4/25/8/4/2/6 Ok(Process(Process#5.1@7, Object#24.1@7)) #ffe225854eb5a9e9
-> DropTimer m4 #0e6ddc83edc26e55
-< effects=2 ready=1 running=1 now=3046 alive=6/4/25/8/3/2/6 Ok(Done) #38239af3d3cb5a14
-> Relinquish g0 0 Fault 7914737853892 Reserved #1be31625f1eba821
-< effects=2 ready=1 running=0 now=3046 alive=6/4/25/8/3/2/6 Ok(Fate(Servicing)) #6988a51d8280942a
-> CreateProcess Bits64 4096 #9b852e38dd710abb
-< effects=2 ready=1 running=0 now=3046 alive=7/4/26/8/3/2/6 Ok(Process(Process#6.1@7, Object#25.1@7)) #37d3a551d1a657c8
-> ContinueThread t3 #7e91715fb4f100cb
-< effects=2 ready=1 running=0 now=3046 alive=7/4/26/8/3/2/6 Err(Refused(NotServicing)) #20bffaaa28ca4692
-> CreateChannel p5 Messages 2 16 #0a423d88ae1666cc
-< effects=2 ready=1 running=0 now=3046 alive=7/4/28/8/3/2/7 Ok(Channel(ChannelCreated { channel: Channel#6.1@7, readable: Object#26.1@7, writable: Object#27.1@7 })) #9434503f7b320de8
-> Send p5 c3 7e7e7e7e7e7e7e - #663f7d8cf57744ed
-< effects=2 ready=1 running=0 now=3046 alive=7/4/28/8/3/2/7 Err(Refused(NotHeld)) #7f5d92bb81f4e0a6
-> RetainChannel p3 c5 Receive #6a7531a45dfbb315
-< effects=2 ready=1 running=0 now=3046 alive=7/4/28/8/3/2/7 Ok(Done) #65a78e16e723432a
-> Receive p5 c2 16 #053cab83fcecf4a5
-< effects=2 ready=1 running=0 now=3046 alive=7/4/28/8/3/2/7 Err(Refused(NotHeld)) #ed166996a5104a1e
-> SetQuota p4 threads=4 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=8192 #14e6486a1fc3cac5
-< effects=2 ready=1 running=0 now=3046 alive=7/4/28/8/3/2/7 Ok(Quota(Quota { threads: 4294967295, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 18446744073709551615 })) #f21c673c3fcfb63e
-> Grant 2 #06b2d8ddd64157f7
-< effects=2 ready=0 running=1 now=3046 alive=7/4/28/8/3/2/7 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#2.1@7, process: Process#1.1@7, worker: WorkerId(2), run: RunGen(9), map: MapGen(0), budget: Budget(100000) }))) #d8e74959037fa3fc
-> CancelIo i0 #d547befb71b9695c
-< effects=2 ready=0 running=1 now=3046 alive=7/4/28/8/3/2/7 Err(Stale(Io)) #086ceff00b1635ea
-> ContinueThread t1 #fbd13567a10295ef
-< effects=2 ready=0 running=1 now=3046 alive=7/4/28/8/3/2/7 Ok(Done) #4361d964cf6079ac
-> PollEffect #af9251e9a7b8c693
-< effects=1 ready=0 running=1 now=3046 alive=7/4/28/8/3/2/7 Ok(Effect(Some(ObjectReclaimed { object: Object#16.1@7 }))) #6d7e46483504e7f1
-> Signal o14 Set 1 #b4874ccba95095fd
-< effects=1 ready=0 running=1 now=3046 alive=7/4/28/8/3/2/7 Err(Refused(DrivenObject)) #dd8346a6236a3542
-> Relinquish g3 1000000 Trap #0340e3d424156367
-< effects=1 ready=0 running=0 now=3046 alive=7/4/28/8/3/2/7 Ok(Fate(Servicing)) #f75cbddf6474b571
-> CreateThread p7 Ready #f02098310aee9d0a
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Ok(Thread(Thread#4.1@7, Object#28.1@7)) #dfac8310ec19bdc0
-> RetainBacking p4 b6 #b3cf43d6d3d63b2f
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Ok(Done) #1f2d15cc5010eacb
-> RetainObject p7 o3 #3013beb4079cb46f
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Ok(Done) #a4cd1c3fdcfb890b
-> PublishIo i0 #8e4f3cae763900f6
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Err(Stale(Io)) #6b82729be884ddd7
-> ArmTimer m2 3936 11386784982689 #3f5fa7c1df097ad5
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Ok(Done) #ac0e781ce40dfd75
-> PublishIo i0 #06b76b6383a060c8
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Err(Stale(Io)) #d2c08dd97100e855
-> ReleaseIo i0 #c79daa4afe8218ba
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Err(Stale(Io)) #3d691c5cf314f76b
-> RetainObject p5 o27 #b0d4fcee2c8d401b
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Ok(Done) #339ce6dce8a7c317
-> UnsuspendThread t5 #4fc654cb6abba62e
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Err(Refused(NotSuspended)) #17c26de04b93d150
-> DisarmTimer m4 #e70223d9502cb16f
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Err(Stale(Timer)) #e7c191314698149f
-> SetQuota p5 threads=2 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=16384 #c05468575966338d
-< effects=1 ready=1 running=0 now=3046 alive=7/5/29/8/3/2/7 Ok(Quota(Quota { threads: 4294967295, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 18446744073709551615 })) #5fa35aa9e9c5f6bb
-> SuspendThread t5 #d6a1221058c38957
-< effects=1 ready=0 running=0 now=3046 alive=7/5/29/8/3/2/7 Ok(Count(0)) #f9730b5c4dc7186a
-> ReleaseIo i1 #a120392a783b299a
-< effects=1 ready=0 running=0 now=3046 alive=7/5/29/8/3/1/7 Ok(Done) #f17e62c54d1c7b2a
-> CancelIo i2 #8afc73be40b6b580
-< effects=2 ready=0 running=0 now=3046 alive=7/5/29/8/3/1/7 Ok(Cancel(Requested)) #b0d613e808afa034
-> GrantThread 1 t4 #40163635506337aa
-< effects=2 ready=0 running=0 now=3046 alive=7/5/29/8/3/1/7 Err(Refused(NotReady)) #30f68ac4f47e1a79
-> CancelIo i2 #eedaa5ac4b7c5eef
-< effects=2 ready=0 running=0 now=3046 alive=7/5/29/8/3/1/7 Ok(Cancel(AlreadyRequested)) #4af86247c74f5f79
-> RetainChannel p4 c6 Send #d3a917d553083abf
-< effects=2 ready=0 running=0 now=3046 alive=7/5/29/8/3/1/7 Ok(Done) #b8436ff6d2202808
-> IssueIo i2 #27e9aaaf6772d64d
-< effects=2 ready=0 running=0 now=3046 alive=7/5/29/8/3/1/7 Err(Refused(IoAlreadyIssued)) #b8e03a8df448bf77
-> Unmap p2 20480 24575 #a5e0f576d1f022b6
-< effects=2 ready=0 running=0 now=3046 alive=7/5/29/8/3/1/7 Err(Stale(Process)) #b852f0453f259803
-> UnsuspendThread t1 #14dd2fcbc3251f66
-< effects=2 ready=1 running=0 now=3046 alive=7/5/29/8/3/1/7 Ok(Count(1)) #b0c4bd34c2bd4053
-> ContinueThread t4 #d32354fee9311fa7
-< effects=2 ready=1 running=0 now=3046 alive=7/5/29/8/3/1/7 Err(Refused(NotServicing)) #51a394653bc83c90
-> ContinueThread t2 #182766063589e9c6
-< effects=2 ready=2 running=0 now=3046 alive=7/5/29/8/3/1/7 Ok(Done) #8f43dc40ba20262d
-> ReleaseObject p4 o14 #c3cb4775184e0a16
-< effects=2 ready=2 running=0 now=3046 alive=7/5/29/8/3/1/7 Err(Refused(NotHeld)) #8aff42c598a1b73f
-> Grant 1 #10adfc30baa91855
-< effects=2 ready=1 running=1 now=3046 alive=7/5/29/8/3/1/7 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#1.1@7, process: Process#0.1@7, worker: WorkerId(1), run: RunGen(14), map: MapGen(0), budget: Budget(100000) }))) #136a4a5297beb231
-> SuspendThread t5 #4380bcd5571da4c9
-< effects=2 ready=1 running=1 now=3046 alive=7/5/29/8/3/1/7 Ok(Count(1)) #174b5a1bf6814189
-> CancelIo i0 #d40b30e8fb40648d
-< effects=2 ready=1 running=1 now=3046 alive=7/5/29/8/3/1/7 Err(Stale(Io)) #01437dc1bb188b89
-> RetainBacking p0 b1 #bc316f1a7a52009d
-< effects=2 ready=1 running=1 now=3046 alive=7/5/29/8/3/1/7 Ok(Done) #801ddf324260e022
-> PollEffect #8a6557798ed87e3d
-< effects=1 ready=1 running=1 now=3046 alive=7/5/29/8/3/1/7 Ok(Effect(Some(IoSubmit { io: Io#1.1@7 }))) #4cfcdc43b8828bec
-> ArmTimer m4 3462 8163195959315 #7ad3bb90fae546e5
-< effects=1 ready=1 running=1 now=3046 alive=7/5/29/8/3/1/7 Err(Stale(Timer)) #7dcacde6ea8c8063
-> PublishIo i1 #8977d9549129609b
-< effects=1 ready=1 running=1 now=3046 alive=7/5/29/8/3/1/7 Err(Stale(Io)) #40b767bebb0cc1b6
-> Protect p5 8192 12287 r-- #49c2067ead43c927
-< effects=1 ready=1 running=1 now=3046 alive=7/5/29/8/3/1/7 Err(Refused(NotMapped)) #a463a86a2d7541bf
-> InterruptWait t4 #6d4fb88db5dec860
-< effects=1 ready=1 running=1 now=3046 alive=7/5/29/8/3/1/7 Err(Refused(NotWaiting)) #704bf4d20a96e9d6
-> CreateProcess Bits32 4096 #a5e1a8b11f2bbc08
-< effects=1 ready=1 running=1 now=3046 alive=8/5/30/8/3/1/7 Ok(Process(Process#7.1@7, Object#29.1@7)) #e173c3d4649f7343
-> CreateThread p7 Ready #eb19226d5e7592b8
-< effects=1 ready=2 running=1 now=3046 alive=8/6/31/8/3/1/7 Ok(Thread(Thread#5.1@7, Object#30.1@7)) #32826a7e381d6e94
-> PublishIo i2 #ea3f8390689bfe31
-< effects=1 ready=2 running=1 now=3046 alive=8/6/31/8/3/1/7 Err(Refused(IoNotPublishable)) #68ab4aa9ae3ee149
-> CreateObject p8 Keep 0 2 #8474218973a0f4f4
-< effects=1 ready=2 running=1 now=3046 alive=8/6/32/8/3/1/7 Ok(Object(Object#31.1@7)) #40a69e831ea06683
-> CreateThread p8 Ready #2d7f9de28a413a63
-< effects=1 ready=2 running=1 now=3046 alive=8/6/32/8/3/1/7 Err(Exhausted(Effects)) #237f3ab63acce175
-> Receive p3 c5 16 #86d6e2b69ccf49ab
-< effects=1 ready=2 running=1 now=3046 alive=8/6/32/8/3/1/7 Ok(Received(Data { bytes: 5, parcel: None })) | 3535353535 #a39739631d0142d5
-> SuspendThread t0 #6685ef91ab532384
-< effects=1 ready=2 running=1 now=3046 alive=8/6/32/8/3/1/7 Err(Stale(Thread)) #3216fa5b3c8e8eaa
-> Relinquish g4 0 Yielded #d86e47bf793fe974
-< effects=1 ready=3 running=0 now=3046 alive=8/6/32/8/3/1/7 Ok(Fate(Ready)) #ceca1996f14da541
-> ContinueThread t3 #78e43a3cdfb68dba
-< effects=1 ready=3 running=0 now=3046 alive=8/6/32/8/3/1/7 Err(Refused(NotServicing)) #d13ec00ff709d704
-> ReleaseChannel p4 c5 Receive #af4deb5801f477d8
-< effects=1 ready=3 running=0 now=3046 alive=8/6/32/8/3/1/7 Err(Refused(NotHeld)) #a4ddc6f93cb2a2ab
-> Signal o10 Set 2 #9c8e94eca04bf95c
-< effects=1 ready=3 running=0 now=3046 alive=8/6/32/8/3/1/7 Err(Refused(DrivenObject)) #9c27c3e431c6a9c0
-> ReleaseChannel p8 c4 Send #2c0dff0ba85cf120
-< effects=1 ready=3 running=0 now=3046 alive=8/6/32/8/3/1/7 Err(Refused(NotHeld)) #a35364ad3e136133
-> Send p1 c3 bfbfbf Backing b9 #7f02436f1bc71677
-< effects=1 ready=3 running=0 now=3046 alive=8/6/32/8/3/1/7 Err(Refused(NotHeld)) #f1eed3c21391ab64
-> InterruptWait t6 #3e636e86f8c2651f
-< effects=1 ready=3 running=0 now=3046 alive=8/6/32/8/3/1/7 Err(Refused(NotWaiting)) #ad87bde25643dea6
-> RetainChannel p7 c6 Send #a8ba320664f0a731
-< effects=1 ready=3 running=0 now=3046 alive=8/6/32/8/3/1/7 Ok(Done) #04a6f7ef30b454b2
-> RetainChannel p8 c6 Send #3472153a1e640522
-< effects=1 ready=3 running=0 now=3046 alive=8/6/32/8/3/1/7 Ok(Done) #e2d4530690353773
-> Advance 3903 #246367f38245ab87
-< effects=1 ready=3 running=0 now=3903 alive=8/6/32/8/3/1/7 Ok(Advanced(Advanced { fired: 0, reached: Instant(3903), more: false })) #75f3412d386f994c
-> CreateChannel p6 Stream 20 #1ce586fca2505c98
-< effects=1 ready=3 running=0 now=3903 alive=8/6/32/8/3/1/7 Err(Exhausted(Effects)) #1f2ac437bd3819e2
-> RetainBacking p6 b2 #11ce3ba3be51dc43
-< effects=1 ready=3 running=0 now=3903 alive=8/6/32/8/3/1/7 Err(Stale(Backing)) #fcbb8a381f42e332
-> CreateProcess Bits32 4096 #e02c328ed1338b54
-< effects=1 ready=3 running=0 now=3903 alive=8/6/32/8/3/1/7 Err(Exhausted(Effects)) #40b8a27b6a1622fe
-> Grant 1 #aec770cfdfcfb730
-< effects=1 ready=2 running=1 now=3903 alive=8/6/32/8/3/1/7 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#1.1@7, process: Process#0.1@7, worker: WorkerId(1), run: RunGen(17), map: MapGen(0), budget: Budget(100000) }))) #d3e5612ced8ffae3
-> Unmap p8 24576 28671 #9a4aa5332c966025
-< effects=1 ready=2 running=1 now=3903 alive=8/6/32/8/3/1/7 Ok(Count(0)) #fa14bf5dc0bfa9b8
-> ReleaseChannel p8 c3 Receive #0681c6553a199dae
-< effects=1 ready=2 running=1 now=3903 alive=8/6/32/8/3/1/7 Err(Refused(NotHeld)) #fab5bd55872c3bc9
-> CreateThread p5 Ready #904b65742b5564ec
-< effects=1 ready=2 running=1 now=3903 alive=8/6/32/8/3/1/7 Err(Exhausted(Effects)) #4246de9bebe798a6
-> Map p0 16384 24575 --- Backing b1 0 #4569acec2b8ae6ab
-< effects=1 ready=2 running=1 now=3903 alive=8/6/32/8/3/1/7 Err(Exhausted(MappedBytes)) #a16d021bff9254a9
-> ReleaseIo i1 #29fe88e786dca95b
-< effects=1 ready=2 running=1 now=3903 alive=8/6/32/8/3/1/7 Err(Stale(Io)) #e496b2819612d6cb
-> ReleaseIo i2 #1244558a5f06f232
-< effects=1 ready=2 running=1 now=3903 alive=8/6/32/8/3/1/7 Err(Refused(IoInFlight)) #de48737680e1fcb2
-> PollEffect #afce3e82b2878ccd
-< effects=0 ready=2 running=1 now=3903 alive=8/6/32/8/3/1/7 Ok(Effect(Some(IoCancel { io: Io#1.1@7 }))) #8abebdac7293b3e4
-> CreateObject p5 Consume 0 3 #d661c3ce9558c29a
-< effects=0 ready=2 running=1 now=3903 alive=8/6/33/8/3/1/7 Ok(Object(Object#32.1@7)) #65fe5501b9525d66
-> Complete 7 Io i0 Cancelled 6510544405014 #13638b77180ffc14
-< effects=0 ready=2 running=1 now=3903 alive=8/6/33/8/3/1/7 Err(Stale(Io)) #cc1bb3797fdc214e
-> SuspendThread t4 #a87060472b707099
-< effects=0 ready=2 running=1 now=3903 alive=8/6/33/8/3/1/7 Ok(Count(1)) #790c1f11c1306eb5
-> CreateBacking p3 12288 #7853698150bb361f
-< effects=0 ready=2 running=1 now=3903 alive=8/6/33/8/3/1/7 Err(Exhausted(Effects)) #e68e6a1bf6355549
-> DropTimer m0 #efb70271782dd6c1
-< effects=0 ready=2 running=1 now=3903 alive=8/6/33/8/2/1/7 Ok(Done) #1867ee35a43b3d6d
-> PrepareIo p8 - - #a9e3770307f56703
-< effects=0 ready=2 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Exhausted(Effects)) #41e97ca35c8437f0
-> Grant 1 #0091bc3c662a353e
-< effects=0 ready=2 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(WorkerBusy)) #4cb534b9055845d7
-> PublishIo i1 #7a5d74cda8b49e7f
-< effects=0 ready=2 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Stale(Io)) #535076ecc45fa8dc
-> RetainChannel p8 c1 Send #b56e3de0d60c94b9
-< effects=0 ready=2 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(EndClosed)) #62cc6971b3836a26
-> Relinquish g5 0 Trap #79c221220db91e4e
-< effects=0 ready=2 running=0 now=3903 alive=8/6/33/8/2/1/7 Ok(Fate(Servicing)) #cbe637104ffe4422
-> ReleaseObject p6 o7 #5ef66760995c287d
-< effects=0 ready=2 running=0 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(NotHeld)) #030af176afb6061a
-> RetainObject p6 o34 #0fd064d9a2eda79d
-< effects=0 ready=2 running=0 now=3903 alive=8/6/33/8/2/1/7 Ok(Done) #fd83f0e59f178466
-> Grant 2 #0f2fb91118a3790f
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#2.1@7, process: Process#1.1@7, worker: WorkerId(2), run: RunGen(18), map: MapGen(0), budget: Budget(100000) }))) #a8196278b0260c86
-> PublishIo i0 #cc673a8e4d5738c5
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Stale(Io)) #9094da33d03c72df
-> IssueIo i0 #96f968de310f9b0a
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Stale(Io)) #b2b3350ad374841a
-> ContinueThread t2 #d93d9b5325594d98
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(NotServicing)) #1b0b812a16933a7c
-> Receive p4 c0 16 #10ac67e37a879c68
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(NotHeld)) #92f83a4de6b706fd
-> SetQuota p3 threads=6 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=16384 #e4143f62033828e5
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Ok(Quota(Quota { threads: 4294967295, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 18446744073709551615 })) #17483c437c7d84c0
-> Wait t4 All No At 4641 2 o15 o17 #15b5c13744617918
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(NotServicing)) #10b530eecc38d0fc
-> ArmTimer m4 4660 - #8e273e45064e9f8a
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Stale(Timer)) #1f44d47cf641d951
-> ContinueThread t0 #8aa15d7413267eb5
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Stale(Thread)) #2538fe256f9592cf
-> CreateTimer p7 o5 #6917d307d68bb428
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Stale(Object)) #7b3c34b9fa7a1ccd
-> CreateThread p2 Ready #63aa2caa8dfba81b
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Stale(Process)) #fc52ee446fc48c10
-> RetainBacking p2 b0 #b44b2589985ec85f
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Stale(Backing)) #6ae69d788c74cf58
-> Signal o18 Set 1 #7bafeef16bf088f2
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Ok(Count(0)) #8994e557b6904c33
-> Protect p1 8192 12287 rw- #48115f0527daa014
-< effects=0 ready=1 running=1 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(NotMapped)) #8de1b4e4622f090d
-> Relinquish g6 0 Trap #4babf0e6668bce82
-< effects=0 ready=1 running=0 now=3903 alive=8/6/33/8/2/1/7 Ok(Fate(Servicing)) #1d0cb4c18b7f9aad
-> RetainChannel p8 c5 Send #78b153de09fc665a
-< effects=0 ready=1 running=0 now=3903 alive=8/6/33/8/2/1/7 Ok(Done) #f4dd42c6a30d71e6
-> SetQuota p1 threads=2 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=32768 #707f081099a2f81c
-< effects=0 ready=1 running=0 now=3903 alive=8/6/33/8/2/1/7 Ok(Quota(Quota { threads: 4294967295, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 18446744073709551615 })) #54d82185ef5b3d44
-> ReleaseIo i2 #5cd063049d0225b3
-< effects=0 ready=1 running=0 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(IoInFlight)) #e2fb60177990c320
-> SetQuota p7 threads=6 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=8192 #941f14cba13e5238
-< effects=0 ready=1 running=0 now=3903 alive=8/6/33/8/2/1/7 Ok(Quota(Quota { threads: 4294967295, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 18446744073709551615 })) #80b26b7f437a8708
-> CreateThread p3 Ready #b5aecf3fc01ea06f
-< effects=0 ready=1 running=0 now=3903 alive=8/6/33/8/2/1/7 Err(Exhausted(Effects)) #bd4b6df85135ea0a
-> GrantThread 1 t4 #7e111415a980009c
-< effects=0 ready=1 running=0 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(NotReady)) #6f1e3877f41b48a6
-> ReleaseBacking p2 b7 #57c676f89f7348e0
-< effects=0 ready=1 running=0 now=3903 alive=8/6/33/8/2/1/7 Err(Stale(Process)) #8ce17b5725f140e2
-> ReleaseIo i2 #ecc78830cc03d4ad
-< effects=0 ready=1 running=0 now=3903 alive=8/6/33/8/2/1/7 Err(Refused(IoInFlight)) #efbff396d068a22a
-> Advance 4229 #84d7c6c76ca924d2
-< effects=0 ready=1 running=0 now=4229 alive=8/6/33/8/2/1/7 Ok(Advanced(Advanced { fired: 1, reached: Instant(4229), more: false })) #146b9af5d1e11dcd
-> ArmTimer m3 5004 617596050574 #e816aa8f1888e28d
-< effects=0 ready=1 running=0 now=4229 alive=8/6/33/8/2/1/7 Ok(Done) #4c360964d4af2239
-> ReleaseObject p4 o28 #78ccd6a1b7dc8433
-< effects=0 ready=1 running=0 now=4229 alive=8/6/33/8/2/1/7 Err(Refused(NotHeld)) #c271b4c17b31074d
-> Protect p4 20480 28671 rw- #9bec4eddaad7b803
-< effects=0 ready=1 running=0 now=4229 alive=8/6/33/8/2/1/7 Err(Refused(NotMapped)) #5ece621e24947de9
-> RetainObject p3 o35 #2e27601848d259e2
-< effects=0 ready=1 running=0 now=4229 alive=8/6/33/8/2/1/7 Ok(Done) #e35e3ffb9db47c38
-> PollEffect #5be74f80a6cc2867
-< effects=0 ready=1 running=0 now=4229 alive=8/6/33/8/2/1/7 Ok(Effect(None)) #e06fd1b44944df7b
-> UnsuspendThread t5 #62dfaae75ba824b2
-< effects=0 ready=1 running=0 now=4229 alive=8/6/33/8/2/1/7 Ok(Count(2)) #3cba47c27053e390
-> Receive p4 c2 16 #70d954857cbbb1fa
-< effects=0 ready=1 running=0 now=4229 alive=8/6/33/8/2/1/7 Err(Refused(NotHeld)) #4ef98bd71f71ab5c
+> Unmap p0 12288 16383 #e320ad7dfdab4ae0
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/0/0/1 Ok(Count(0)) #5ab3651cd4c4319b
+> PrepareIo p0 - o4 #5ec9f2983a3c842d
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/0/0/1 Err(Refused(DrivenObject)) #8367cab5dda7ca43
+> ReleaseChannel p0 c0 Send #1f9efa60e0a5f5f7
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/0/0/1 Ok(Done) #311ab34adf715220
+> CreateTimer p0 o2 #c8a09e1acf5e83dd
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Ok(Timer(Timer#0.1@7)) #744f2f842d44dc3b
+> RetainChannel p0 c0 Receive #b5d1f06d4818f228
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Ok(Done) #9585feab81488dbe
+> Unmap p0 16384 24575 #8fb0fc06b2f817e1
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Ok(Count(0)) #3b6b5a04efe1fccb
+> RetainChannel p0 c0 Send #21dd59a235a6b5ff
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Err(Refused(EndClosed)) #a2da09a859f0b7cc
+> UnsuspendThread t0 #3ea8839a4663ee86
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Err(Refused(NotSuspended)) #c596eb4ace410508
+> RetainBacking p0 b0 #ed839d3c2030b36d
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Ok(Done) #ecf5cd5319265a4d
+> PollEffect #5e6f7554d8880d48
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Ok(Effect(None)) #1204461bd473970a
+> DisarmTimer m0 #f8ce8d21b1ec573d
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Ok(WasArmed(false)) #dc7aaa67b124a953
+> Wait t1 Any No At 195 1 o3 #88741ed57ddc395c
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Err(Refused(NotServicing)) #b1c01df2d123a0d5
+> Protect p0 16384 20479 r-x #3192f2848c404e28
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Err(Refused(NotMapped)) #3c9f5db9f0c791ce
+> ReleaseObject p0 o3 #1d64414118cd2fa7
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Err(Refused(NotHeld)) #672ca78499b36bd5
+> RetainChannel p0 c0 Send #d687d13fdc76e45d
+< effects=0 ready=2 running=0 now=0 alive=1/2/6/1/1/0/1 Err(Refused(EndClosed)) #3038533b225b0ade
+> ExitProcess p0 0 #79e2e3922d487d14
+< effects=11 ready=0 running=0 now=0 alive=0/0/0/0/0/0/0 Ok(Done) #40abcdd88de2547a
+> CreateChannel p0 Messages 2 16 #bd6671a7ff374bb9
+< effects=11 ready=0 running=0 now=0 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #8435c5ecd96f3227
+> CreateChannel p0 Stream 20 #c445e3b175818323
+< effects=11 ready=0 running=0 now=0 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #dc8cfe5d857fa491
+> RetainObject p0 o5 #7ec5d8b4b80ca762
+< effects=11 ready=0 running=0 now=0 alive=0/0/0/0/0/0/0 Err(Stale(Object)) #fb457d7917105d0e
+> Grant 1 #91d96a5a7f6a6000
+< effects=11 ready=0 running=0 now=0 alive=0/0/0/0/0/0/0 Ok(Permit(None)) #b9c40d7b1eb69324
+> Advance 717 #23e02b8312308a24
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Ok(Advanced(Advanced { fired: 0, reached: Instant(717), more: false })) #b82b954cd8eab18f
+> Unmap p0 8192 12287 #25ecdad1f6a4be15
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #c37a4a44fbad27fc
+> Receive p0 c0 16 #b6c399840cad2744
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Channel)) #8954c4416ec1c825
+> GrantThread 1 t1 #2accf0af83183954
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Thread)) #5122c6579e36b654
+> ContinueThread t0 #11b79a7195317ba0
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Thread)) #3d449582efa80890
+> RetainChannel p0 c0 Send #42ab07e2529eb826
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Channel)) #655cebee184d967f
+> Map p0 12288 16383 r-- Reserved #b2b4807c91fa07ae
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #5b595592399c48b1
+> Unmap p0 24576 32767 #a9010ae05d5f2544
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #d041a8523f28678f
+> SetQuota p0 threads=2 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=8192 #12a534a8e67e0838
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #a11e159bef8cdec3
+> Protect p0 24576 28671 rw- #17c193948ebbab53
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #5b63f4c70a6ce2f2
+> Unmap p0 12288 16383 #83843535cdff3c04
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #6615386acbc26bcf
+> DisarmTimer m0 #eff229f799161e5a
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Timer)) #f0acfbb0c193e8b1
+> ArmTimer m0 947 7585476428129 #8dbc6acd0ac81dba
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Timer)) #97a555c0106686d1
+> UnsuspendThread t0 #5e198e59b68a1811
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Thread)) #f0384e58eeb03c21
+> CreateChannel p0 Messages 2 16 #b30a7c59ed7c8c58
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #5a8c89098480b023
+> Receive p0 c0 16 #c2e970c9892fc775
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Channel)) #28dd5f79be00f0ee
+> ReleaseBacking p0 b0 #a5a5e1032a318ab1
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Backing)) #b844e274217232c4
+> Send p0 c0 19 - #3f189a43d6a7c44b
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Channel)) #2656e21ae227e05c
+> CreateObject p0 Keep 0 2 #332f1fd80fe6917f
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #60500d2ac57014ee
+> CreateObject p0 Consume 0 3 #80985b1158e28545
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Process)) #39a94738f74b750c
+> ContinueThread t1 #7921eab06daa91dd
+< effects=11 ready=0 running=0 now=717 alive=0/0/0/0/0/0/0 Err(Stale(Thread)) #ed8be055353137bd
+> CreateProcess Bits32 4096 #f462e7a39e597917
+< effects=11 ready=0 running=0 now=717 alive=1/0/1/0/0/0/0 Ok(Process(Process#0.2@7, Object#0.2@7)) #57426c0378fa0f3e
+> Send p0 c0 9494949494949494949494 Object o0 #4de10c0fb729f557
+< effects=11 ready=0 running=0 now=717 alive=1/0/1/0/0/0/0 Err(Stale(Channel)) #05938d9b552735a8
+> ReleaseObject p0 o4 #a5fb1f90c8720092
+< effects=11 ready=0 running=0 now=717 alive=1/0/1/0/0/0/0 Err(Stale(Object)) #543b32d996729527
+> GrantThread 0 t0 #0f6a6c4b34d8be34
+< effects=11 ready=0 running=0 now=717 alive=1/0/1/0/0/0/0 Err(Stale(Thread)) #24fb1f783e0ec884
+> ContinueThread t1 #47f7b3d228c2b465
+< effects=11 ready=0 running=0 now=717 alive=1/0/1/0/0/0/0 Err(Stale(Thread)) #a97a8b598c253cf5
+> CreateThread p1 Ready #62b2f250754f2df4
+< effects=11 ready=1 running=0 now=717 alive=1/1/2/0/0/0/0 Ok(Thread(Thread#1.2@7, Object#4.2@7)) #df4d99a2fd61eaf5
+> CreateThread p1 Suspended #7a4635958a9eea1a
+< effects=11 ready=1 running=0 now=717 alive=1/2/3/0/0/0/0 Ok(Thread(Thread#0.2@7, Object#3.2@7)) #258e7f03e9ea8b67
+> CreateProcess Bits64 4096 #0d8e44444676582a
+< effects=11 ready=1 running=0 now=717 alive=2/2/4/0/0/0/0 Ok(Process(Process#1.1@7, Object#5.2@7)) #00ec40a2e6fe225f
+> Map p2 24576 28671 --- Backing b0 0 #fbf7a991c5fd4b88
+< effects=11 ready=1 running=0 now=717 alive=2/2/4/0/0/0/0 Err(Stale(Backing)) #008934297a1869ee
+> ReleaseObject p0 o6 #fec22f8d89201316
+< effects=11 ready=1 running=0 now=717 alive=2/2/4/0/0/0/0 Err(Stale(Process)) #c7fb818852b893f8
+> Advance 1405 #81f1eab83a06da43
+< effects=11 ready=1 running=0 now=1405 alive=2/2/4/0/0/0/0 Ok(Advanced(Advanced { fired: 0, reached: Instant(1405), more: false })) #4e5facfc7c32131f
+> Advance 1409 #bb2fbf99fccad8b2
+< effects=11 ready=1 running=0 now=1409 alive=2/2/4/0/0/0/0 Ok(Advanced(Advanced { fired: 0, reached: Instant(1409), more: false })) #6f7a65db1bfaf18c
+> Wait t1 Any Yes At 2098 1 o8 #d522e9ac4f830ca4
+< effects=11 ready=1 running=0 now=1409 alive=2/2/4/0/0/0/0 Err(Stale(Thread)) #da8bbd9212ab4fa8
+> ReleaseObject p0 o5 #c99f81407bc982ef
+< effects=11 ready=1 running=0 now=1409 alive=2/2/4/0/0/0/0 Err(Stale(Object)) #20dda69dd3d7e344
+> Receive p1 c0 16 #c155c3bcc535b4a5
+< effects=11 ready=1 running=0 now=1409 alive=2/2/4/0/0/0/0 Err(Stale(Channel)) #7c14b31226995798
+> ReleaseObject p2 o4 #8fe15c197eab3904
+< effects=11 ready=1 running=0 now=1409 alive=2/2/4/0/0/0/0 Err(Stale(Object)) #2ea7a7d2bd5315dd
+> CreateTimer p0 o2 #226d5833ad208a58
+< effects=11 ready=1 running=0 now=1409 alive=2/2/4/0/0/0/0 Err(Stale(Process)) #e8f736188693c9df
+> ReleaseObject p1 o4 #697a6f4ce19cdc12
+< effects=11 ready=1 running=0 now=1409 alive=2/2/4/0/0/0/0 Err(Stale(Object)) #8a2caee593dd56bf
+> Grant 0 #0cea5c10dcec7be0
+< effects=11 ready=0 running=1 now=1409 alive=2/2/4/0/0/0/0 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#1.2@7, process: Process#0.2@7, worker: WorkerId(0), run: RunGen(3), map: MapGen(0), budget: Budget(100000) }))) #4a1a88ce6f3c68a1
+> PreemptThread t1 #de06f22e05fc89a6
+< effects=11 ready=0 running=1 now=1409 alive=2/2/4/0/0/0/0 Err(Stale(Thread)) #75c9acafddc7bbca
+> DisarmTimer m0 #33552a6a2a6f6d7d
+< effects=11 ready=0 running=1 now=1409 alive=2/2/4/0/0/0/0 Err(Stale(Timer)) #50f7ce132d43e386
+> SetPriority t1 12 #6e1c31e5033018f5
+< effects=11 ready=0 running=1 now=1409 alive=2/2/4/0/0/0/0 Err(Stale(Thread)) #1b4159d8af976fb3
+> SetPriority t3 16 #57394997c9816c62
+< effects=11 ready=0 running=1 now=1409 alive=2/2/4/0/0/0/0 Ok(Priority(Priority(128))) #603e0129f4c8fd0a
+> CreateProcess Bits64 4096 #841df694a9b6f15b
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Ok(Process(Process#2.1@7, Object#2.2@7)) #23be05bf6ccbd58b
+> CreateThread p0 Ready #d503d7b5dc910ec3
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Err(Stale(Process)) #99c2859cbb009020
+> SuspendThread t3 #edeafa72aebe3584
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Ok(Count(1)) #a581160788e10278
+> ArmTimer m0 1639 - #80c62012a1ce3bcb
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Err(Stale(Timer)) #d8e84a914a4b90c0
+> CreateTimer p2 o1 #b48501bf85eaae20
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Err(Stale(Object)) #e4e521eff16310a1
+> Map p0 20480 24575 r-- Backing b0 4096 #698e25024e9d68c7
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Err(Stale(Process)) #50c6c1d5ba92f61c
+> SetQuota p1 threads=6 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=36864 #24db44c5792873dd
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Ok(Quota(Quota { threads: 4294967295, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 18446744073709551615 })) #a5ba3ee61680b0fc
+> Signal o8 Set 0 #3695f3436292ee1c
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Ok(Count(0)) #168153af5dbe3e59
+> RetainObject p2 o9 #5dfeac99902c0e6c
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Ok(Done) #4ce1c49eef8e5cfb
+> InterruptWait t0 #5ca1e5f4ecac5460
+< effects=11 ready=0 running=1 now=1409 alive=3/2/5/0/0/0/0 Err(Stale(Thread)) #4681d143c37c19ac
+> AbandonRun 0 g0 #dc88a41b7824869a
+< effects=11 ready=0 running=0 now=1409 alive=3/2/5/0/0/0/0 Ok(Fate(Servicing)) #f9ffbb052e7d9473
+> GrantThread 1 t1 #49748a587ce1ccf6
+< effects=11 ready=0 running=0 now=1409 alive=3/2/5/0/0/0/0 Err(Stale(Thread)) #eab1e4a2d35f2177
+> CreateObject p1 Consume 1 1 #8ff9747bbaf5d6f6
+< effects=11 ready=0 running=0 now=1409 alive=3/2/6/0/0/0/0 Ok(Object(Object#1.2@7)) #78992cf93faa1827
+> PreemptThread t3 #987a87726c2246ca
+< effects=11 ready=0 running=0 now=1409 alive=3/2/6/0/0/0/0 Err(Refused(NotRunning)) #36c67fe4c5b0d6df
+> CreateObject p2 Keep 0 3 #80fb16c66da94191
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Ok(Object(Object#6.1@7)) #c7d06c8f8c445ec5
+> Map p0 4096 12287 r-- Backing b0 4096 #1a9bb4981089dcfd
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Err(Stale(Process)) #d13ad8fc76fa2b23
+> SetQuota p2 threads=4 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=28672 #0fb1d1b566bcf667
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Ok(Quota(Quota { threads: 4294967295, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 18446744073709551615 })) #a1953f8bbb6c1e37
+> TerminateThread t1 0 #9f5833a1bea561c0
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Err(Stale(Thread)) #be7e40313c086f33
+> CreateThread p0 Suspended #668108e174eb3989
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Err(Stale(Process)) #cc8b81208816f7b7
+> CreateBacking p0 4096 #4f17d914243b03e8
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Err(Stale(Process)) #1667a7711f40d97e
+> Signal o1 Set 0 #e8fc802346ebe3ab
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Err(Stale(Object)) #a6d9b9da690e5a03
+> DisarmTimer m0 #0898c669411e1266
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Err(Stale(Timer)) #cf2f61dd7b39386c
+> ReleaseChannel p1 c0 Send #83caed0d3d156d59
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Err(Stale(Channel)) #32358ea52f2ef28d
+> Protect p3 8192 12287 --- #a2a3d094365e1a8d
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Err(Refused(NotMapped)) #a5c6c2a354f62469
+> RetainObject p0 o2 #fa186ebe53896eb1
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Err(Stale(Object)) #21fd26ae38061809
+> Unmap p2 20480 24575 #afe9f94973653ed0
+< effects=11 ready=0 running=0 now=1409 alive=3/2/7/0/0/0/0 Ok(Count(0)) #0c8301d6a32e47da
+> CreateThread p1 Ready #e87446da2c0fac6b
+< effects=11 ready=1 running=0 now=1409 alive=3/3/8/0/0/0/0 Ok(Thread(Thread#2.1@7, Object#7.1@7)) #b4d66699d784fde9
+> Receive p3 c0 16 #c8ada82dca44b56c
+< effects=11 ready=1 running=0 now=1409 alive=3/3/8/0/0/0/0 Err(Stale(Channel)) #bb741a3fd64a5e2d
+> RetainChannel p3 c0 Send #d694ab736fdb3bba
+< effects=11 ready=1 running=0 now=1409 alive=3/3/8/0/0/0/0 Err(Stale(Channel)) #a9b5e70e4fb36b67
+> ArmTimer m0 1627 15668854449617 #2d0f2ac2bd456f96
+< effects=11 ready=1 running=0 now=1409 alive=3/3/8/0/0/0/0 Err(Stale(Timer)) #99efd905a6b7d931
+> ContinueThread t1 #3a264ce0ef6b67a0
+< effects=11 ready=1 running=0 now=1409 alive=3/3/8/0/0/0/0 Err(Stale(Thread)) #4ae25787348b3900
+> SetPriority t3 38 #3f6d187907699131
+< effects=11 ready=1 running=0 now=1409 alive=3/3/8/0/0/0/0 Ok(Priority(Priority(16))) #6a788aaf3b87f90d
+> RetainChannel p3 c0 Send #09c7064f4133e25a
+< effects=11 ready=1 running=0 now=1409 alive=3/3/8/0/0/0/0 Err(Stale(Channel)) #32813325155d1447
+> PrepareIo p1 o4 o4 #9212c3ae72276c2a
+< effects=11 ready=1 running=0 now=1409 alive=3/3/8/0/0/0/0 Err(Stale(Object)) #03e6b7dca9abc853
+> Grant 1 #4a03c32a96cf3071
+< effects=11 ready=0 running=1 now=1409 alive=3/3/8/0/0/0/0 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#2.1@7, process: Process#0.2@7, worker: WorkerId(1), run: RunGen(5), map: MapGen(0), budget: Budget(100000) }))) #a84fcc62d0296d35
+> ContinueThread t1 #3641ff69beccb9c4
+< effects=11 ready=0 running=1 now=1409 alive=3/3/8/0/0/0/0 Err(Stale(Thread)) #96916e9fe03268f4
+> SetPriority t0 54 #a652e1f0670c808a
+< effects=11 ready=0 running=1 now=1409 alive=3/3/8/0/0/0/0 Err(Stale(Thread)) #af32509b9994c722
+> Grant 1 #a184f86c27a48cac
+< effects=11 ready=0 running=1 now=1409 alive=3/3/8/0/0/0/0 Err(Refused(WorkerBusy)) #4a8e2a3adccd330c
+> CreateChannel p2 Messages 2 16 #59ef50e4c1927465
+< effects=11 ready=0 running=1 now=1409 alive=3/3/10/0/0/0/1 Ok(Channel(ChannelCreated { channel: Channel#0.2@7, readable: Object#8.1@7, writable: Object#9.1@7 })) #8178bf626adb39fc
+> Advance 2096 #155657f6c000022a
+< effects=11 ready=0 running=1 now=2096 alive=3/3/10/0/0/0/1 Ok(Advanced(Advanced { fired: 0, reached: Instant(2096), more: false })) #4259d67058235e9e
+> Protect p2 20480 24575 r-- #e3be89838de2b359
+< effects=11 ready=0 running=1 now=2096 alive=3/3/10/0/0/0/1 Err(Refused(NotMapped)) #54a81931da58508f
+> Grant 1 #bc8a4969fe3c4ea5
+< effects=11 ready=0 running=1 now=2096 alive=3/3/10/0/0/0/1 Err(Refused(WorkerBusy)) #3b5a468b3dd8bd1a
+> SetPriority t1 235 #b6c5ff329658d2aa
+< effects=11 ready=0 running=1 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Thread)) #7448dda3c40b7781
+> SetPriority t0 3 #d2bddd0f223de043
+< effects=11 ready=0 running=1 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Thread)) #6244d8cd75ffc15c
+> AbandonRun 1 g1 #07e816a6177f7da8
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Ok(Fate(Servicing)) #9ddb40f6219f972a
+> Send p2 c1 515151515151515151515151 - #2232be12fb4bca6e
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Ok(Sent(Accepted(12))) #b1785f0f2e6d7499
+> SetPriority t3 31 #a5e0b188bba1ec55
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Ok(Priority(Priority(38))) #fffc6d595cfc1e97
+> RetainObject p1 o3 #a3a816dc3851e411
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Object)) #ebc59a9a2acee6fc
+> Receive p0 c1 16 #6a9e5324beb05383
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Process)) #e1d851124d5ad94e
+> PrepareIo p0 o12 o2 #bb156b97702d4d0b
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Process)) #e7a5868275fd05b6
+> InterruptWait t0 #083ac1096324c13f
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Thread)) #cd3b10ff4632a38f
+> Wait t3 All No At 2810 2 o15 o9 #787c07d7826809c7
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Refused(NotServicing)) #0103639c729bed87
+> Protect p0 12288 20479 r-x #6581e9694bdd0b7f
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Process)) #74b9f7221bc732e2
+> SetPriority t1 186 #6514acf7f0e016e7
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Thread)) #32e5310b53418de7
+> ReleaseChannel p2 c1 Receive #7b23a98c360dea6f
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Ok(Done) #b40026f7872ef650
+> GrantThread 1 t1 #50ce12352455536f
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Thread)) #8fca7420465faabf
+> Map p2 20480 28671 r-x Backing b0 4096 #ac37f11488bff6bd
+< effects=11 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Backing)) #858423eb1c89e60c
+> PollEffect #d2b0db4fc50b0e73
+< effects=10 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Ok(Effect(Some(ObjectReclaimed { object: Object#1.1@7 }))) #2ef15d9beff7818b
+> Receive p1 c0 16 #53b6f4f92e2183a4
+< effects=10 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Channel)) #c4d03dfbd815dd54
+> CreateTimer p2 o15 #fa50306cdc7bcb01
+< effects=10 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Refused(DrivenObject)) #e2604912b2e37d14
+> DropTimer m0 #596830a8bd21bace
+< effects=10 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Timer)) #9c2a7152feaf16bc
+> DisarmTimer m0 #c3faf629ec43101f
+< effects=10 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Timer)) #11dd2d74d6959eef
+> PreemptThread t1 #ba13de43d0588ed8
+< effects=10 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Thread)) #5b69e982233b6feb
+> SetPriority t2 24 #f1f00dcd8f378506
+< effects=10 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Ok(Priority(Priority(128))) #6b15b77e37c2ea43
+> Wait t3 Any No At 2875 1 o15 #d286eae422badf94
+< effects=10 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Refused(NotServicing)) #f6601912e0a4282f
+> ReleaseBacking p2 b0 #5a5a3542c0721fb0
+< effects=10 ready=0 running=0 now=2096 alive=3/3/10/0/0/0/1 Err(Stale(Backing)) #f40b54ec00f5a1a2
+> ReleaseChannel p2 c1 Send #93675ea9045fd5df
+< effects=12 ready=0 running=0 now=2096 alive=3/3/8/0/0/0/0 Ok(Done) #08b99cf0dd6862b3
+> ArmTimer m0 2125 17323441641128 #2c94c8c85fbf2a73
+< effects=12 ready=0 running=0 now=2096 alive=3/3/8/0/0/0/0 Err(Stale(Timer)) #fbbcb1bc18b10ad3
+> PollEffect #7ec42be2d99262fa
+< effects=11 ready=0 running=0 now=2096 alive=3/3/8/0/0/0/0 Ok(Effect(Some(ThreadExited { thread: Thread#0.1@7, process: Process#0.1@7, code: ExitCode(0) }))) #e0e0cb8ee2ef7bc8
+> Unmap p2 12288 20479 #5f6e36f22f7177ed
+< effects=11 ready=0 running=0 now=2096 alive=3/3/8/0/0/0/0 Ok(Count(0)) #bd205870c7fd0864
+> ReleaseBacking p3 b0 #c5f299dbdd0959b6
+< effects=11 ready=0 running=0 now=2096 alive=3/3/8/0/0/0/0 Err(Stale(Backing)) #4f287636fb8bf88b
+> Wait t2 All Yes Never 2 o2 o13 #5225b66eb0e0d043
+< effects=11 ready=0 running=0 now=2096 alive=3/3/8/0/0/0/0 Err(Stale(Object)) #6d857addc974596a
+> CreateObject p2 Keep 0 1 #326e337c6b765128
+< effects=11 ready=0 running=0 now=2096 alive=3/3/9/0/0/0/0 Ok(Object(Object#9.2@7)) #20aa7c3c28f25fe0
+> RetainObject p3 o13 #fecb45044a8e31e3
+< effects=11 ready=0 running=0 now=2096 alive=3/3/9/0/0/0/0 Ok(Done) #33172f7b0d861d63
+> ReleaseChannel p3 c0 Receive #14cc6d5d539f5339
+< effects=11 ready=0 running=0 now=2096 alive=3/3/9/0/0/0/0 Err(Stale(Channel)) #558232127cf2620b
+> Advance 2644 #0ffe7bc1409f957c
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/0/0/0 Ok(Advanced(Advanced { fired: 0, reached: Instant(2644), more: false })) #e8a3cf1e624da55c
+> ArmTimer m0 2834 10477923614389 #17754718c5938b30
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/0/0/0 Err(Stale(Timer)) #a053ae4ac7818863
+> Wait t3 Any No Never 1 o12 #68894b44cac1530e
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/0/0/0 Err(Refused(NotServicing)) #a936fd53344fefea
+> SuspendThread t2 #8c2914ca16a6b593
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/0/0/0 Ok(Count(0)) #a7cf3d3f9b500a08
+> Unmap p0 4096 12287 #6f0858b20f8167cb
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/0/0/0 Err(Stale(Process)) #0a48484be592c2b4
+> CreateTimer p2 o6 #334349a6047df6a7
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/1/0/0 Ok(Timer(Timer#0.2@7)) #63535bc92201822c
+> Send p0 c1 272727272727272727272727 - #17984e3ebf529c9e
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/1/0/0 Err(Stale(Channel)) #2ec541dace844d7a
+> CreateTimer p0 o0 #72d663c6681b2ab1
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/1/0/0 Err(Stale(Process)) #76847ddeeec72a3f
+> RetainBacking p3 b0 #7b71bd39fe932c33
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/1/0/0 Err(Stale(Backing)) #5299877e3a99ac9d
+> RetainChannel p2 c0 Receive #46cbd8c5cecb3a34
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/1/0/0 Err(Stale(Channel)) #22e6cad00bff1614
+> SetPriority t0 212 #25ffbae3db429bd8
+< effects=11 ready=0 running=0 now=2644 alive=3/3/9/0/1/0/0 Err(Stale(Thread)) #29081ef996302983
+> ExitProcess p3 4 #df2d725bd017415c
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Ok(Done) #2c673f1f8986f6b1
+> TerminateThread t0 0 #bb8a2aad0359a47f
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Thread)) #26c8d9a06392201b
+> InterruptWait t3 #19006734e7ebe787
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Refused(NotWaiting)) #14278cc0ee36924a
+> Receive p2 c0 16 #9ef74fd2b28da8cc
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Channel)) #fd2f3264b30a8873
+> ContinueThread t3 #90a8d6c63b9fa01c
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Refused(NotServicing)) #f0faf523dcad536e
+> CreateThread p3 Suspended #89da53848893fdf7
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Process)) #cf9755b9fde6b206
+> SetPriority t1 128 #5bb1fba19bc1facf
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Thread)) #33071fe67871e2ab
+> PrepareIo p1 o13 o0 #313ab259ac8bf5ec
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Object)) #bcf36d9df0a5055f
+> Grant 2 #d1c15ddac95c51ea
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Ok(Permit(None)) #292d1c0dfc9ec6ad
+> RetainChannel p0 c1 Send #b1de23bc301c707e
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Channel)) #c68a3f425d04f051
+> RetainChannel p2 c1 Send #e185509ea70dca10
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Channel)) #3569ce1b2c588acf
+> SuspendThread t3 #5b1ef83e0d42cf9d
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Ok(Count(2)) #ad50b89d5973f0a2
+> UnsuspendThread t2 #b2b948974a5c8c16
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Ok(Count(1)) #24c3a9ed3afd73d8
+> ReleaseObject p1 o15 #b21eaf31973f8611
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Object)) #09a0bbc369015df4
+> ArmTimer m0 3275 9623209128130 #a70d24d1badbb17e
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Timer)) #f3e9472987b503ef
+> InterruptWait t1 #2c4257fb5fbb1b11
+< effects=14 ready=0 running=0 now=2644 alive=2/3/8/0/1/0/0 Err(Stale(Thread)) #9a9f94d36b05d29d
+> CreateObject p2 Keep 1 2 #9008bdc1b5c7ba6f
+< effects=14 ready=0 running=0 now=2644 alive=2/3/9/0/1/0/0 Ok(Object(Object#2.3@7)) #385bfc0846a250c7
+> InterruptWait t3 #f06c1670dff0dcdb
+< effects=14 ready=0 running=0 now=2644 alive=2/3/9/0/1/0/0 Err(Refused(NotWaiting)) #21198dafbac2de65
+> ReleaseChannel p1 c1 Send #b48aa703a0040787
+< effects=14 ready=0 running=0 now=2644 alive=2/3/9/0/1/0/0 Err(Stale(Channel)) #44b7c9714b2767f5
+> SetPriority t0 177 #b955d7527fa06e53
+< effects=14 ready=0 running=0 now=2644 alive=2/3/9/0/1/0/0 Err(Stale(Thread)) #c2611001be3f5da8
+> PrepareIo p3 - - #12107bcdf2e9cb8f
+< effects=14 ready=0 running=0 now=2644 alive=2/3/9/0/1/0/0 Err(Stale(Process)) #56928980ae3dc177
+> SetQuota p1 threads=4 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=8192 #9e8e293113b854d5
+< effects=14 ready=0 running=0 now=2644 alive=2/3/9/0/1/0/0 Ok(Quota(Quota { threads: 6, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 36864 })) #6fd31a304a081f2e
+> PollEffect #7d04718e3307c801
+< effects=13 ready=0 running=0 now=2644 alive=2/3/9/0/1/0/0 Ok(Effect(Some(ThreadExited { thread: Thread#1.1@7, process: Process#0.1@7, code: ExitCode(0) }))) #baba88e7e22262a8
+> ExitProcess p0 0 #97265948b138f71e
+< effects=13 ready=0 running=0 now=2644 alive=2/3/9/0/1/0/0 Err(Stale(Process)) #0325fc15fcfff52b
+> CreateProcess Bits64 4096 #b2310f96ee2703fe
+< effects=13 ready=0 running=0 now=2644 alive=3/3/10/0/1/0/0 Ok(Process(Process#2.2@7, Object#8.2@7)) #446958606d4b02d4
+> Receive p4 c0 16 #e24aa480673ca560
+< effects=13 ready=0 running=0 now=2644 alive=3/3/10/0/1/0/0 Err(Stale(Channel)) #6115d1264a0d4df6
+> ArmTimer m1 3121 - #afce15d7b9889cec
+< effects=13 ready=0 running=0 now=2644 alive=3/3/10/0/1/0/0 Ok(Done) #cefa0202cc15f122
+> Protect p3 4096 12287 rw- #1861079216be6b1e
+< effects=13 ready=0 running=0 now=2644 alive=3/3/10/0/1/0/0 Err(Stale(Process)) #1b1549c2bc975ff6
+> PrepareIo p3 o10 - #240c4c0796170ae4
+< effects=13 ready=0 running=0 now=2644 alive=3/3/10/0/1/0/0 Err(Stale(Process)) #084bd1d032bbda00
+> Map p0 16384 24575 r-x Reserved #9c4ca9c1045d2435
+< effects=13 ready=0 running=0 now=2644 alive=3/3/10/0/1/0/0 Err(Stale(Process)) #4692bf25e992bb63
+> CreateObject p4 Consume 1 2 #1e6fb5da5a858080
+< effects=13 ready=0 running=0 now=2644 alive=3/3/11/0/1/0/0 Ok(Object(Object#10.1@7)) #061d3b8a19bb2fc8
+> PreemptThread t0 #2118e83e43c25ee0
+< effects=13 ready=0 running=0 now=2644 alive=3/3/11/0/1/0/0 Err(Stale(Thread)) #2abad58a0d644966
+> SuspendThread t2 #a29f8ee59b27d607
+< effects=13 ready=0 running=0 now=2644 alive=3/3/11/0/1/0/0 Ok(Count(0)) #fedb403be51c4a9c
+> Protect p0 8192 12287 r-x #466222e80feb264f
+< effects=13 ready=0 running=0 now=2644 alive=3/3/11/0/1/0/0 Err(Stale(Process)) #646b5cc7b760b6a8
+> ReleaseChannel p0 c0 Send #e6d4e9ca684f51fc
+< effects=13 ready=0 running=0 now=2644 alive=3/3/11/0/1/0/0 Err(Stale(Channel)) #c3d56617cd46590f
+> RetainObject p2 o15 #d0b1242d1fd24abf
+< effects=13 ready=0 running=0 now=2644 alive=3/3/11/0/1/0/0 Err(Stale(Object)) #1f6e685afa45a928
+> PreemptThread t3 #600ebb58fe353d47
+< effects=13 ready=0 running=0 now=2644 alive=3/3/11/0/1/0/0 Err(Refused(NotRunning)) #4006cf3984b50ca4
+> CreateProcess Bits64 4096 #5d12d6de84da77c1
+< effects=13 ready=0 running=0 now=2644 alive=4/3/12/0/1/0/0 Ok(Process(Process#3.1@7, Object#11.1@7)) #4ee355caa57d785b
+> Map p2 12288 20479 --- Backing b0 0 #e1aa89408576dad5
+< effects=13 ready=0 running=0 now=2644 alive=4/3/12/0/1/0/0 Err(Stale(Backing)) #981b4f76441c7c30
+> PollEffect #3f2da11a67933f9f
+< effects=12 ready=0 running=0 now=2644 alive=4/3/12/0/1/0/0 Ok(Effect(Some(ObjectReclaimed { object: Object#2.1@7 }))) #a54a04e096a1bafe
+> ArmTimer m0 2690 - #caa9632b861f8a9b
+< effects=12 ready=0 running=0 now=2644 alive=4/3/12/0/1/0/0 Err(Stale(Timer)) #aea1a146185d22b3
+> ReleaseBacking p4 b0 #14f0befbccdfa1a6
+< effects=12 ready=0 running=0 now=2644 alive=4/3/12/0/1/0/0 Err(Stale(Backing)) #a26502eb9cd0fea4
+> Advance 3485 #832a0025abb44841
+< effects=12 ready=0 running=0 now=3485 alive=4/3/12/0/1/0/0 Ok(Advanced(Advanced { fired: 1, reached: Instant(3485), more: false })) #8fd06ed9b8492dd1
+> DisarmTimer m0 #a544bf0468a2625c
+< effects=12 ready=0 running=0 now=3485 alive=4/3/12/0/1/0/0 Err(Stale(Timer)) #7a5b9ffd23b9ec46
+> UnsuspendThread t2 #8c5af12a5c2a4672
+< effects=12 ready=0 running=0 now=3485 alive=4/3/12/0/1/0/0 Ok(Count(1)) #ddbbf480424c61c1
+> CreateTimer p0 o2 #ada52b626b306854
+< effects=12 ready=0 running=0 now=3485 alive=4/3/12/0/1/0/0 Err(Stale(Process)) #324c76c1795f5076
+> RetainChannel p5 c0 Send #4be23a3fff9d4e05
+< effects=12 ready=0 running=0 now=3485 alive=4/3/12/0/1/0/0 Err(Stale(Channel)) #4bdddf1bb25071a3
+> RetainBacking p5 b0 #79fb48647e79e4d9
+< effects=12 ready=0 running=0 now=3485 alive=4/3/12/0/1/0/0 Err(Stale(Backing)) #92fd7a8ca2bb6c99
+> SuspendThread t2 #9aad0c5466a71cea
+< effects=12 ready=0 running=0 now=3485 alive=4/3/12/0/1/0/0 Ok(Count(0)) #243d87c91d31f960
+> CreateProcess Bits64 4096 #61fd305546236c5d
+< effects=12 ready=0 running=0 now=3485 alive=5/3/13/0/1/0/0 Ok(Process(Process#4.1@7, Object#12.1@7)) #061a3e46155b7012
+> RetainChannel p5 c1 Send #3cbc9419daa187ba
+< effects=12 ready=0 running=0 now=3485 alive=5/3/13/0/1/0/0 Err(Stale(Channel)) #cebd01a6fb37f858
+> PollEffect #05c338bce574e787
+< effects=11 ready=0 running=0 now=3485 alive=5/3/13/0/1/0/0 Ok(Effect(Some(ObjectReclaimed { object: Object#5.1@7 }))) #427f791ecc6385ec
+> DisarmTimer m0 #66e004cc92dab0ef
+< effects=11 ready=0 running=0 now=3485 alive=5/3/13/0/1/0/0 Err(Stale(Timer)) #cbad47cfabd81962
+> PreemptThread t4 #e114b05da86aced2
+< effects=11 ready=0 running=0 now=3485 alive=5/3/13/0/1/0/0 Err(Refused(NotRunning)) #c44430ed431145ef
+> CreateTimer p4 o13 #51eddc78d589ffc0
+< effects=11 ready=0 running=0 now=3485 alive=5/3/13/0/2/0/0 Ok(Timer(Timer#1.1@7)) #7468b74e273d87b9
+> DisarmTimer m2 #335038d3855d7c5e
+< effects=11 ready=0 running=0 now=3485 alive=5/3/13/0/2/0/0 Ok(WasArmed(false)) #e75e7034b12086b4
+> Signal o6 Add 1 #e948bfec9c059376
+< effects=11 ready=0 running=0 now=3485 alive=5/3/13/0/2/0/0 Err(Refused(SignalOverflow)) #9a8854369cf23aa4
+> Advance 4110 #70733554ce9089ef
+< effects=11 ready=0 running=0 now=4110 alive=5/3/13/0/2/0/0 Ok(Advanced(Advanced { fired: 0, reached: Instant(4110), more: false })) #f20305874a5a7412
+> Signal o0 Add 1 #21038ff330bcfb5e
+< effects=11 ready=0 running=0 now=4110 alive=5/3/13/0/2/0/0 Err(Stale(Object)) #230bb5f20b1be640
+> InterruptWait t4 #50dd52c88d82a029
+< effects=11 ready=0 running=0 now=4110 alive=5/3/13/0/2/0/0 Err(Refused(NotWaiting)) #d7b4eb6160a901fb
+> Send p5 c1 838383838383838383838383 Object o21 #49a9bc40423f04da
+< effects=11 ready=0 running=0 now=4110 alive=5/3/13/0/2/0/0 Err(Stale(Channel)) #c5df1af10a7ed4ce
+> ReleaseObject p1 o11 #0419a172e8ec33a3
+< effects=12 ready=0 running=0 now=4110 alive=5/3/12/0/2/0/0 Ok(Done) #ace12a6766baac59
+> ReleaseChannel p5 c0 Receive #42b7a745d865dc41
+< effects=12 ready=0 running=0 now=4110 alive=5/3/12/0/2/0/0 Err(Stale(Channel)) #f1ea3a08b6e70909
+> SuspendThread t1 #5214074bd3a2b0e5
+< effects=12 ready=0 running=0 now=4110 alive=5/3/12/0/2/0/0 Err(Stale(Thread)) #e4e8fb151678511c
+> CreateThread p5 Suspended #cf3da472a5951c67
+< effects=12 ready=0 running=0 now=4110 alive=5/4/13/0/2/0/0 Ok(Thread(Thread#3.1@7, Object#1.3@7)) #46c482574ce12d57
+> CreateThread p4 Ready #bc1ad839007152b3
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Ok(Thread(Thread#4.1@7, Object#13.1@7)) #2454e64bc34a8758
+> GrantThread 0 t1 #4721a4ce82fe57b8
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Stale(Thread)) #c79fdab624f9213e
+> Protect p5 8192 12287 r-x #2b3e4f77684c70ce
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Refused(NotMapped)) #717bf13a6cac7b29
+> ContinueThread t1 #cb33c6895046a668
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Stale(Thread)) #940b49d1d61ab56e
+> Receive p6 c1 16 #8bd8cfb84ac1caab
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Stale(Channel)) #4fae991e3f800c06
+> ReleaseChannel p0 c1 Receive #6c644c39889573d2
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Stale(Channel)) #41987540c26d4b3d
+> Unmap p1 16384 24575 #922cd3ae185127ed
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Ok(Count(0)) #722058006d426052
+> DisarmTimer m0 #61166f61d03eeca5
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Stale(Timer)) #0eb1aa89ff34507e
+> SuspendThread t1 #d0f71777447555a8
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Stale(Thread)) #1721bc34127a362e
+> DropTimer m0 #c942efe0b84fad28
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Stale(Timer)) #62e4d008ad230a21
+> ReleaseChannel p5 c1 Send #7313269a50704b07
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Stale(Channel)) #982a49455b37d652
+> ReleaseBacking p4 b0 #6d64d0627ef795e1
+< effects=12 ready=1 running=0 now=4110 alive=5/5/14/0/2/0/0 Err(Stale(Backing)) #d85412662058b3be
+> Advance 4319 #a0e376aa64f447ea
+< effects=12 ready=1 running=0 now=4319 alive=5/5/14/0/2/0/0 Ok(Advanced(Advanced { fired: 0, reached: Instant(4319), more: false })) #b8385aec8e8e17a2
+> Signal o8 Set 1 #d51f75bf3e9c1c7b
+< effects=12 ready=1 running=0 now=4319 alive=5/5/14/0/2/0/0 Ok(Count(0)) #5bb49101f89ab0f7
+> UnsuspendThread t2 #ed58504ed35973ad
+< effects=12 ready=1 running=0 now=4319 alive=5/5/14/0/2/0/0 Ok(Count(1)) #63d7e09ffd2918cc
+> ContinueThread t0 #2e57070585c54928
+< effects=12 ready=1 running=0 now=4319 alive=5/5/14/0/2/0/0 Err(Stale(Thread)) #5456bd3ccd318541
+> CreateThread p1 Ready #7d907204a8f55ad0
+< effects=12 ready=2 running=0 now=4319 alive=5/6/15/0/2/0/0 Ok(Thread(Thread#5.1@7, Object#14.1@7)) #6e648df384a9f82f
+> CreateProcess Bits64 4096 #15649fab90f03982
+< effects=12 ready=2 running=0 now=4319 alive=6/6/16/0/2/0/0 Ok(Process(Process#5.1@7, Object#15.1@7)) #db5e5869bf8ad7ce
+> CreateObject p4 Keep 0 3 #4ce2eab9baad0c94
+< effects=12 ready=2 running=0 now=4319 alive=6/6/17/0/2/0/0 Ok(Object(Object#16.1@7)) #0a98e6d2d87072d3
+> RetainBacking p4 b0 #c23e670d842f6846
+< effects=12 ready=2 running=0 now=4319 alive=6/6/17/0/2/0/0 Err(Stale(Backing)) #24968dec2809ce9a
+> CreateThread p2 Ready #e9040f3be56617bc
+< effects=12 ready=3 running=0 now=4319 alive=6/7/18/0/2/0/0 Ok(Thread(Thread#6.1@7, Object#17.1@7)) #0f70bfd03be2db77
+> CreateChannel p7 Messages 2 16 #8f75ce8e2ba8a9bd
+< effects=12 ready=3 running=0 now=4319 alive=6/7/20/0/2/0/1 Ok(Channel(ChannelCreated { channel: Channel#0.3@7, readable: Object#18.1@7, writable: Object#19.1@7 })) #fa45e5fbb7f3ddd3
+> CreateThread p6 Ready #40bf558625376539
+< effects=12 ready=4 running=0 now=4319 alive=6/8/21/0/2/0/1 Ok(Thread(Thread#7.1@7, Object#20.1@7)) #115c07094c431be6
+> PollEffect #894f80b0f06b4f59
+< effects=11 ready=4 running=0 now=4319 alive=6/8/21/0/2/0/1 Ok(Effect(Some(BackingReclaimed { backing: Backing#0.1@7 }))) #550a424d04dcfdab
+> Map p4 12288 16383 --- Backing b0 0 #43f8954fc9d9700c
+< effects=11 ready=4 running=0 now=4319 alive=6/8/21/0/2/0/1 Err(Stale(Backing)) #390977d9c5b7307d
+> Send p1 c2 c8c8 - #a0ce624e94effbff
+< effects=11 ready=4 running=0 now=4319 alive=6/8/21/0/2/0/1 Err(Refused(NotHeld)) #59f950b58a8496c6
+> CreateBacking p6 8192 #83a4ffedfeb157e2
+< effects=11 ready=4 running=0 now=4319 alive=6/8/21/1/2/0/1 Ok(Backing(Backing#0.2@7)) #4b75b7d82c0047e5
+> GrantThread 1 t5 #692538312c385538
+< effects=11 ready=4 running=0 now=4319 alive=6/8/21/1/2/0/1 Err(Refused(NotReady)) #d750ab70aec652bc
+> CreateTimer p6 o6 #6d4dab60f5895e83
+< effects=11 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Ok(Timer(Timer#2.1@7)) #ca81eacde88205ea
+> InterruptWait t6 #06ebbcdfa5fc18ad
+< effects=11 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Err(Refused(NotWaiting)) #cf8034ebcffdae7a
+> SetQuota p2 threads=4 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=20480 #00c0fb1ca49a1a37
+< effects=11 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Ok(Quota(Quota { threads: 4, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 28672 })) #6740d34889bd09c5
+> RetainObject p3 o9 #ca30d6659d6b71f7
+< effects=11 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Err(Stale(Process)) #3bea039445047188
+> PollEffect #c8cfed730835a937
+< effects=10 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Ok(Effect(Some(ObjectReclaimed { object: Object#3.1@7 }))) #250cb53d05d2a26f
+> Map p5 8192 12287 r-- Backing b0 4096 #08edf4eb3c9540a1
+< effects=10 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Err(Stale(Backing)) #325d91b61d98261f
+> DropTimer m0 #04e122a80ff8ecbf
+< effects=10 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Err(Stale(Timer)) #d95914bff3bcb081
+> PrepareIo p3 o14 - #7228403c23c47495
+< effects=10 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Err(Stale(Process)) #5110259337681b8b
+> ContinueThread t7 #e503d724a23c9ec8
+< effects=10 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Err(Refused(NotServicing)) #ad8f087d80618a69
+> PollEffect #5a97f4d4d802cc3c
+< effects=9 ready=4 running=0 now=4319 alive=6/8/21/1/3/0/1 Ok(Effect(Some(ObjectReclaimed { object: Object#4.1@7 }))) #00340fc2d1baeff3
+> CreateBacking p2 8192 #00d71a537eae9fd3
+< effects=9 ready=4 running=0 now=4319 alive=6/8/21/2/3/0/1 Ok(Backing(Backing#1.1@7)) #32016d6ef4752353
+> DisarmTimer m2 #c9fdaeedae5eed5c
+< effects=9 ready=4 running=0 now=4319 alive=6/8/21/2/3/0/1 Ok(WasArmed(false)) #b2ff80926b072703
+> InterruptWait t9 #b20123e1f3de1715
+< effects=9 ready=4 running=0 now=4319 alive=6/8/21/2/3/0/1 Err(Refused(NotWaiting)) #5e6e6bce9f7a7848
+> CreateThread p0 Suspended #f9459c84fa119fc6
+< effects=9 ready=4 running=0 now=4319 alive=6/8/21/2/3/0/1 Err(Stale(Process)) #859f2f71684a916b
+> ReleaseChannel p0 c1 Send #b15d7270b668d8f8
+< effects=9 ready=4 running=0 now=4319 alive=6/8/21/2/3/0/1 Err(Stale(Channel)) #c5b458dc5b7ee32b
+> Grant 0 #a2ae94a611151334
+< effects=9 ready=3 running=1 now=4319 alive=6/8/21/2/3/0/1 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#4.1@7, process: Process#2.2@7, worker: WorkerId(0), run: RunGen(11), map: MapGen(0), budget: Budget(100000) }))) #20832eef6f05530c
+> GrantThread 0 t9 #032fa6deb5f51144
+< effects=9 ready=3 running=1 now=4319 alive=6/8/21/2/3/0/1 Err(Refused(WorkerBusy)) #4fbaf081b0804a4c
+> CreateThread p6 Ready #7d4fcbc6c5cf5056
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Ok(Thread(Thread#8.1@7, Object#21.1@7)) #db82a5d850b31d85
+> Map p3 16384 20479 --- Backing b1 0 #dc778aaa3d690a22
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Err(Stale(Process)) #a46891cf80ec4cd6
+> Map p7 8192 12287 rw- Backing b2 0 #abf3f1c6241f83ed
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Ok(Generation(MapGen(1))) #ed32f1b83725a366
+> ArmTimer m3 4654 13857185578934 #d24f14ae68a53f1f
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Ok(Done) #38ff0cdbc97ca677
+> SetQuota p3 threads=2 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=24576 #fc74914198d1bc93
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Err(Stale(Process)) #d071757ccc079bcb
+> PreemptThread t3 #51e311a0dcdfdc36
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Err(Refused(NotRunning)) #bd1de3afca2cb4ba
+> CreateTimer p7 o0 #0923d71b18b2a4f4
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Err(Stale(Object)) #dbcc9d1d7d171b44
+> Protect p0 20480 28671 r-x #9367274d9b5c0f03
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Err(Stale(Process)) #242ddc1326a7645b
+> RetainObject p5 o0 #c52cbe0d6192ee1e
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Err(Stale(Object)) #70053dfe08a13212
+> SuspendThread t5 #066a056660f40c58
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Ok(Count(1)) #2a955f1218bf2dbd
+> CreateChannel p1 Stream 20 #2a81dd96df5b10dc
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Err(Exhausted(Effects)) #3cd63cf4ee68c637
+> Unmap p1 16384 24575 #f96323e23eadf8ff
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Ok(Count(0)) #2268808c1d1c2b75
+> RetainChannel p4 c2 Send #0911ccc63eea2c97
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Ok(Done) #ea8c93da8ea50c0f
+> Signal o17 Set 1 #a9dc036ed0c0754c
+< effects=9 ready=4 running=1 now=4319 alive=6/9/22/2/3/0/1 Ok(Count(1)) #10fad2e3bc965cf1
+> AbandonRun 0 g2 #d70c786f27b2dac1
+< effects=9 ready=4 running=0 now=4319 alive=6/9/22/2/3/0/1 Ok(Fate(Servicing)) #02502c5434519f05
+> PrepareIo p3 o28 o22 #d789bc3acab80842
+< effects=9 ready=4 running=0 now=4319 alive=6/9/22/2/3/0/1 Err(Stale(Process)) #fd82be65b66fab2f
+> ReleaseChannel p6 c1 Receive #bd755e4070390503
+< effects=9 ready=4 running=0 now=4319 alive=6/9/22/2/3/0/1 Err(Stale(Channel)) #7ec198e41be437b4
+> CreateBacking p3 4096 #0652eaac3aba815a
+< effects=9 ready=4 running=0 now=4319 alive=6/9/22/2/3/0/1 Err(Stale(Process)) #ae967cf03e560bf7
+> GrantThread 1 t5 #67be91bcf89a0b16
+< effects=9 ready=4 running=0 now=4319 alive=6/9/22/2/3/0/1 Err(Refused(NotReady)) #2a0d1cc02c3b5eb5
+> Advance 4528 #2011eb347947a879
+< effects=9 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Ok(Advanced(Advanced { fired: 0, reached: Instant(4528), more: false })) #3eb83b4bf8a5c7bc
+> ArmTimer m2 4894 2218176534165 #21693a0a6d89a003
+< effects=9 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Ok(Done) #6605d7031d15447a
+> ContinueThread t10 #0726778641c50085
+< effects=9 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Err(Refused(NotServicing)) #759808daea3db11b
+> PollEffect #8f9dda19e0be27a2
+< effects=8 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Ok(Effect(Some(ObjectReclaimed { object: Object#0.1@7 }))) #96bdf4078e708015
+> SetQuota p6 threads=7 ios=4294967295 holdings=4294967295 mappings=4294967295 mapped_bytes=8192 #8ed2742bdc13f6f7
+< effects=8 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Ok(Quota(Quota { threads: 4294967295, ios: 4294967295, holdings: 4294967295, mappings: 4294967295, mapped_bytes: 18446744073709551615 })) #d8bdb7ebe7eb1a57
+> SetPriority t7 41 #507db85453a0f69e
+< effects=8 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Ok(Priority(Priority(128))) #e506ae3e90c9bb47
+> Signal o2 Set 1 #4b3b58318a2c5ce0
+< effects=8 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Err(Stale(Object)) #3529e01ee0b38836
+> GrantThread 0 t2 #079328d7c5bd163d
+< effects=8 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Err(Refused(NotReady)) #488bbd557db7d401
+> CreateProcess Bits32 4096 #9b400bda408fb05b
+< effects=8 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Err(Exhausted(Effects)) #62f49ca726179a56
+> PollEffect #2a99ba111f07e9c9
+< effects=7 ready=4 running=0 now=4528 alive=6/9/22/2/3/0/1 Ok(Effect(Some(ProcessExited { process: Process#0.1@7, code: ExitCode(0) }))) #ba3387ae85c4e1bb
+> CreateProcess Bits32 4096 #1908d22ed3b31b8d
+< effects=7 ready=4 running=0 now=4528 alive=7/9/23/2/3/0/1 Ok(Process(Process#6.1@7, Object#22.1@7)) #c50aa84622f078a8
+> PollEffect #193c291ac7563dd7
+< effects=6 ready=4 running=0 now=4528 alive=7/9/23/2/3/0/1 Ok(Effect(Some(ProcessReclaimed { process: Process#0.1@7 }))) #b5ddd8bb6e56ba14
+> Grant 0 #fe29d6fc8a0a3267
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#6.1@7, process: Process#1.1@7, worker: WorkerId(0), run: RunGen(15), map: MapGen(0), budget: Budget(100000) }))) #775cee938aefde7a
+> ReleaseChannel p1 c0 Receive #9d193d4c991e1af0
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Err(Stale(Channel)) #fddfe154135ac476
+> ArmTimer m3 5285 - #0c95fbae914e8265
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Ok(Done) #a14ab7bb8e3ac04d
+> GrantThread 0 t9 #958957a7b6ab7a23
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Err(Refused(WorkerBusy)) #5284e1a163680d68
+> Unmap p7 8192 16383 #0ffb904c0a9d351e
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Ok(Count(4096)) #d4bfc1df666be3ab
+> ReleaseChannel p2 c0 Receive #1a1be58503106d3a
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Err(Stale(Channel)) #186a8090d947cb44
+> Receive p2 c0 16 #c45e498a6e67fdea
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Err(Stale(Channel)) #cad16ced2efcd554
+> Protect p1 8192 12287 r-- #b578e27d214eb259
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Err(Refused(NotMapped)) #a03241e9949f039f
+> ContinueThread t8 #2488b3d49246d4a7
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Err(Refused(NotServicing)) #3a891ff1b759acc0
+> Relinquish g3 1000000 Yielded #20bccb54d86d0fbc
+< effects=6 ready=4 running=0 now=4528 alive=7/9/23/2/3/0/1 Ok(Fate(Ready)) #e431c194ff1c2a1a
+> GrantThread 1 t6 #b770acb5fc4e1246
+< effects=6 ready=4 running=0 now=4528 alive=7/9/23/2/3/0/1 Err(Refused(NotReady)) #c18df0562bf40580
+> GrantThread 1 t8 #2a98b32e9cf3fb1a
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Ok(Permit(Some(RunPermit { instance: InstanceId(7), thread: Thread#6.1@7, process: Process#1.1@7, worker: WorkerId(1), run: RunGen(18), map: MapGen(0), budget: Budget(100000) }))) #29734e2dfb662315
+> ArmTimer m2 4806 - #bcd63a5c68e3c9bd
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Ok(Done) #10275e771edc70f5
+> Receive p8 c1 16 #15acb24d51c1a580
+< effects=6 ready=3 running=1 now=4528 alive=7/9/23/2/3/0/1 Err(Stale(Channel)) #3a459c53a0e8ef26
+> Advance 4971 #18bd48c1a997a022
+< effects=6 ready=3 running=1 now=4971 alive=7/9/23/2/3/0/1 Ok(Advanced(Advanced { fired: 1, reached: Instant(4971), more: false })) #d3382425ddf10d03
+> ReleaseChannel p3 c1 Receive #a9036f7d73aa5150
+< effects=6 ready=3 running=1 now=4971 alive=7/9/23/2/3/0/1 Err(Stale(Channel)) #ba38ee8253689998
+> Signal o30 Add 1 #d525641ad15c0ad9
+< effects=6 ready=3 running=1 now=4971 alive=7/9/23/2/3/0/1 Ok(Count(0)) #d8d82cfbbaab2aa9
+> Wait t1 Any No Never 1 o18 #de25c6f48f243728
+< effects=6 ready=3 running=1 now=4971 alive=7/9/23/2/3/0/1 Err(Stale(Thread)) #23aee355de17184b
+> ReleaseObject p0 o30 #01e6b5e6eff22b3a
+< effects=6 ready=3 running=1 now=4971 alive=7/9/23/2/3/0/1 Err(Stale(Process)) #d20c5ccaaa43f9fc
+> DropTimer m0 #619124d41a325246
+< effects=6 ready=3 running=1 now=4971 alive=7/9/23/2/3/0/1 Err(Stale(Timer)) #3f51b4daee108308
+> RetainBacking p4 b1 #52a55247742d7a9c
+< effects=6 ready=3 running=1 now=4971 alive=7/9/23/2/3/0/1 Ok(Done) #0fb3de1451f94f18
+> PreemptThread t8 #4eb7ba55fffeca18
+< effects=7 ready=3 running=1 now=4971 alive=7/9/23/2/3/0/1 Ok(Done) #b8ad3bed7617656f
+> DropTimer m3 #464fdf4b7efd12c8
+< effects=7 ready=3 running=1 now=4971 alive=7/9/23/2/2/0/1 Ok(Done) #e0929bac8f7a9c74
+> Advance 5118 #e2ee6f28a9ec8070
+< effects=7 ready=3 running=1 now=5118 alive=7/9/23/2/2/0/1 Ok(Advanced(Advanced { fired: 0, reached: Instant(5118), more: false })) #6b103d9ecb980f9a
+> CreateChannel p7 Stream 20 #c1c70c5b2a7de347
+< effects=7 ready=3 running=1 now=5118 alive=7/9/23/2/2/0/1 Err(Exhausted(Effects)) #046901a9b1f1b29e
+> TerminateThread t9 0 #9adc4b37b927ac63
+< effects=9 ready=2 running=1 now=5118 alive=7/8/22/2/2/0/1 Ok(Done) #bcdd33560ab20b4a
+> RetainBacking p4 b1 #44f5a536feff3026
+< effects=9 ready=2 running=1 now=5118 alive=7/8/22/2/2/0/1 Ok(Done) #14d3f95af236ca2d

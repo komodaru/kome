@@ -270,6 +270,9 @@ impl<'a> Flow<'a> {
         let syn::Expr::MethodCall(call) = expr else { return None };
         let method = call.method.to_string();
         if let Some(callee) = self.callee_of(expr) {
+            if callee.shares && !callee.lends && !callee.takes_guard && matches!(callee.receiver, Receiver::Unique | Receiver::Shared) {
+                return self.shared_by(callee, &call.receiver);
+            }
             // `&self` で貸すのは、内側の可変性 (錠の guard など) を通したときだけである。
             if !callee.lends || callee.takes_guard || !matches!(callee.receiver, Receiver::Unique | Receiver::Shared) {
                 return None;
@@ -293,6 +296,19 @@ impl<'a> Flow<'a> {
         } else {
             None
         }
+    }
+
+    /// 共有の参照を返すメソッドの結果が指す場所。受け手の型の欄が一つだけなら、その欄の中を指す
+    /// (参照は受け手の中のどこかを指し、欄が一つならそれしかない)。そうでなければ受け手の根。
+    /// この場所への書き込みとして数えるのは、内側の可変性のメソッド (`store` など) だけである
+    /// (共有の参照の上では、受け手を書き換える普通のメソッドは呼べない)。
+    fn shared_by(&self, callee: &Func, receiver: &syn::Expr) -> Option<Place> {
+        let mut place = self.root(receiver)?;
+        if place.field.is_none() && let Some(ty) = callee.type_name()
+            && let Some([(only, _)]) = self.funcs.fields_of(&callee.path, ty).map(Vec::as_slice) {
+                place.field = Some(only.clone());
+            }
+        Some(place)
     }
 
     pub(super) fn alias(&mut self, pat: &syn::Pat, source: &Place) {

@@ -180,7 +180,7 @@ kome の表は全て `Limits` で上限を持つ。上限に達した操作は�
 
 | 確保しない操作 | 分類 |
 | --- | --- |
-| `grant`、`grant_thread`、`relinquish`、`preempt_thread`、`set_priority` | 実行権の貸し出しと返却、優先度、譲らせる要求 (スケジューリング) |
+| `grant`、`grant_thread`、`relinquish`、`abandon_run`、`preempt_thread`、`set_priority` | 実行権の貸し出しと返却、返らない実行の取り戻し、優先度、譲らせる要求 (スケジューリング) |
 | `set_quota` | プロセスへの割り当ての変更 |
 | `continue_thread`、`suspend_thread`、`unsuspend_thread` | スレッドの再開と停止 |
 | `signal`、`interrupt_wait`、`advance` | 起床 (通知、割り込み、期限) |

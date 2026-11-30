@@ -25,7 +25,7 @@
 | `IoLifecycle` | 86 | 194 |
 | `WaitRace` | 67581 | 228420 |
 | `ProcessExit` | 1336 | 10257 |
-| `RunPermits` | 3296 | 27480 |
+| `RunPermits` | 9812 | 83766 |
 | `MemBarrier` | 312 | 1937 |
 | `ObjectLife` | 80 | 460 |
 | `ChannelWait` | 2920 | 46899 |
@@ -124,6 +124,7 @@
 | `sent[t]` | 履歴。いまの実行について出た `Effect::Interrupt` の数。`Run::Running` の `interrupted` と合うことを確かめる |
 | `suspend[t]` | `Thread::suspend` |
 | `queue` | `Kernel::ready` の席を、実行待ちになった順 (`Waiting::turn`) に並べたもの。各スレッドが持つ位置と、先頭の席も確かめる |
+| `lost[t]` | 外の世界。実行器が実行権を失った (試験が実行権を捨てた) 実行。試験が worker と実行の番号を覚えておき、出た `Effect::Interrupt` がそれを指すことと、貸した数が返っていない実行権と失ったものの和に合うことを確かめる |
 | `lentSuspended` | 履歴。停止要求があるスレッドの実行権を貸したか |
 | `overtaken` | 履歴。`Kernel::grant` が、貸す前の列の中で先に貸すべきスレッドを飛ばしたか (実装の比較を使わずに数える) |
 
@@ -133,6 +134,8 @@
 | `Return(t, next)` | `Kernel::relinquish` (理由は `Yielded`、`BudgetExhausted`、`Interrupted`、`Trap`) |
 | `Continue(t)`、`Preempt(t)` | `continue_thread`、`preempt_thread` |
 | `Suspend(t)`、`Unsuspend(t)` | `suspend_thread`、`unsuspend_thread` |
+| `Lose(t)` | 実行権を捨てる (実行器が落とす、panic で巻き戻す) |
+| `Abandon(t)` | `Kernel::abandon_run(worker, run)`。別の worker の名指しと二度めは拒まれることも確かめる |
 
 モデルの `MaxSuspend` (停止要求の数の上限) は探索を有限にするためのもので、試験も同じ数で止める。
 `Stop::Interrupted` で返せるのは中断を要求した実行だけであることは、返した後の状態が他の理由と

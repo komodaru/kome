@@ -18,6 +18,7 @@ pub struct Frame {
 
 /// 照合する操作の全て (名前の順)。
 pub const FRAMES: &[Frame] = &[
+    Frame { op: "abandon_run", changes: &["threads", "running", "ready", "seq", "processes", "objects", "due", "effects", "ios", "channels", "channel_bytes", "backings", "backing_bytes", "timers"] },
     Frame { op: "advance", changes: &["now", "due", "seq", "timers", "threads", "objects", "effects"] },
     Frame { op: "arm_timer", changes: &["timers", "due", "seq"] },
     Frame { op: "cancel_io", changes: &["ios", "effects"] },
@@ -32,8 +33,8 @@ pub const FRAMES: &[Frame] = &[
     Frame { op: "disarm_timer", changes: &["timers", "due"] },
     Frame { op: "drop_timer", changes: &["timers", "due", "objects", "effects"] },
     Frame { op: "exit_process", changes: &["processes", "threads", "objects", "ready", "due", "effects", "ios", "channels", "channel_bytes", "backings", "backing_bytes", "timers"] },
-    Frame { op: "grant", changes: &["ready", "threads", "running", "seq", "effects"] },
-    Frame { op: "grant_thread", changes: &["ready", "threads", "running", "seq", "effects"] },
+    Frame { op: "grant", changes: &["ready", "threads", "running", "seq"] },
+    Frame { op: "grant_thread", changes: &["ready", "threads", "running", "seq"] },
     Frame { op: "interrupt_wait", changes: &["threads", "objects", "due", "effects"] },
     Frame { op: "issue_io", changes: &["ios", "effects"] },
     Frame { op: "poll_effect", changes: &["effects"] },

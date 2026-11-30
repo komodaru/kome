@@ -69,6 +69,25 @@ pub(super) fn lends(output: &syn::ReturnType, guards: &BTreeSet<String>) -> bool
     }
 }
 
+/// 戻り値の型が共有の参照 (`&T`、`Option<&T>`、`Result<&T, E>`) を含むか。共有の参照でも、指す先に内側の
+/// 可変性 (原子変数、`Cell`、錠) があれば、呼んだ側がそれを通して受け手の中を書き換えられる。
+pub(super) fn shares(output: &syn::ReturnType) -> bool {
+    let syn::ReturnType::Type(_, ty) = output else { return false };
+    let mut found = Shares(false);
+    found.visit_type(ty);
+    found.0
+}
+
+/// 共有の参照を探す。
+struct Shares(bool);
+
+impl<'ast> Visit<'ast> for Shares {
+    fn visit_type_reference(&mut self, reference: &'ast syn::TypeReference) {
+        self.0 |= reference.mutability.is_none();
+        syn::visit::visit_type_reference(self, reference);
+    }
+}
+
 /// 型が書き換えられる参照を中に持つか (`&mut T`、`IterMut`、`RefMut`、錠の guard と、その別名)。
 pub(super) fn lends_type(ty: &syn::Type, guards: &BTreeSet<String>) -> bool {
     let mut found = Lends { found: false, guards };
@@ -280,6 +299,7 @@ impl Collect<'_> {
             result: returns(&sig.output, "Result"),
             option: returns(&sig.output, "Option"),
             lends: lends(&sig.output, &self.guards),
+            shares: shares(&sig.output),
             takes_guard: sig.inputs.iter().any(|input| matches!(input, syn::FnArg::Typed(typed) if guard_type(&typed.ty, &self.guards))),
             lent_ty: lent_ty(&sig.output),
             flux: flux_of(attrs),

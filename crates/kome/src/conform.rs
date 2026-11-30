@@ -776,6 +776,10 @@ enum PermitOp {
     Preempt(usize),
     Suspend(usize),
     Unsuspend(usize),
+    /// 実行器が実行権を失う (落とす)。
+    Lose(usize),
+    /// 失った実行権の実行を、貸した側が取り戻す (`Kernel::abandon_run`)。
+    Abandon(usize),
 }
 
 struct RunPermits;
@@ -798,7 +802,7 @@ impl Driven for RunPermits {
             ops.extend((0..3).map(|thread| GrantThread(worker, thread)));
         }
         for thread in 0..3 {
-            ops.extend([Continue(thread), Preempt(thread), Suspend(thread), Unsuspend(thread)]);
+            ops.extend([Continue(thread), Preempt(thread), Suspend(thread), Unsuspend(thread), Lose(thread), Abandon(thread)]);
             ops.extend(BACKS.map(|back| Return(thread, back)));
         }
         ops
@@ -815,6 +819,8 @@ impl Driven for RunPermits {
         drain(&mut k);
         let index = |thread: ThreadId| made.iter().position(|other| *other == thread).unwrap();
         let mut permits: [Option<RunPermit>; 3] = [None, None, None];
+        // 失った実行権の worker と実行の番号。実行権そのものは捨ててあり、もう誰も返せない。
+        let mut lost: [Option<(WorkerId, RunGen)>; 3] = [None; 3];
         let mut sent = [0u32; 3];
         let (mut lent_suspended, mut overtaken) = (false, false);
         for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
@@ -859,6 +865,20 @@ impl Driven for RunPermits {
                     k.suspend_count(made[at]).unwrap() < MAX_SUSPEND && taken(k.suspend_thread(made[at]).map(|_| ()))
                 }
                 PermitOp::Unsuspend(at) => taken(k.unsuspend_thread(made[at]).map(|_| ())),
+                PermitOp::Lose(at) => permits[at].take().is_some_and(|permit| {
+                    lost[at] = Some((permit.worker(), permit.run()));
+                    drop(permit);
+                    true
+                }),
+                PermitOp::Abandon(at) => lost[at].take().is_some_and(|(worker, run)| {
+                    // 別の worker の名でも、別の実行の番号でも取り戻せない。
+                    let other = WorkerId::new(worker.get().wrapping_add(1) % 3);
+                    assert!(matches!(k.abandon_run(other, run), Err(Error::Refused(Refusal::NotRunning | Refusal::StalePermit))));
+                    assert_eq!(k.abandon_run(worker, run), Ok(ThreadFate::Servicing), "失った実行権の実行を取り戻せない");
+                    assert_eq!(k.abandon_run(worker, run), Err(Error::Refused(Refusal::NotRunning)), "取り戻した実行を、もう一度取り戻せた");
+                    sent[at] = 0;
+                    true
+                }),
             };
             if !accepted {
                 assert!(last, "受け付けたはずの操作を、やり直したら受け付けなかった: {path:?}");
@@ -869,13 +889,14 @@ impl Driven for RunPermits {
                     panic!("この筋書きで出るはずのない出力: {effect:?}");
                 };
                 let at = index(thread);
-                let permit = permits[at].as_ref().expect("実行権が出ていないスレッドへ中断を要求した");
-                assert_eq!((permit.worker(), permit.run()), (worker, run), "中断の要求が、いまの実行を指していない");
+                let current = permits[at].as_ref().map(|permit| (permit.worker(), permit.run())).or(lost[at]);
+                assert_eq!(current, Some((worker, run)), "中断の要求が、いまの実行を指していない");
                 sent[at] = sent[at].checked_add(1).unwrap();
             }
         }
         k.audit().unwrap();
-        assert_eq!(k.running_count(), permits.iter().flatten().count(), "貸した数と、返っていない実行権の数が違う");
+        let out = permits.iter().flatten().count().checked_add(lost.iter().flatten().count()).unwrap();
+        assert_eq!(k.running_count(), out, "貸した数と、返っていない実行権 (失ったものを含む) の数が違う");
         let entry = |at: usize| k.threads.get(made[at]).unwrap();
         let run: Vec<&str> = (0..3)
             .map(|at| match entry(at).run {
@@ -912,6 +933,7 @@ impl Driven for RunPermits {
             format!("sent = {}", per_thread(&sent, u32::to_string)),
             format!("suspend = {}", per_thread(&suspend, u32::to_string)),
             format!("queue = <<{}>>", queue.join(", ")),
+            format!("lost = {}", per_thread(&lost, |held| truth(held.is_some()).to_owned())),
             format!("lentSuspended = {}", truth(lent_suspended)),
             format!("overtaken = {}", truth(overtaken)),
         ]))
