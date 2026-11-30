@@ -23,7 +23,7 @@ use kome::{
 };
 
 pub use store::{FlatStore, fault};
-use sync::{Arc, AtomicU64, Condvar, Mutex, MutexGuard, Ordering};
+use sync::{Arc, AtomicU64, Condvar, Mutex, MutexGuard, Ordering, panicking};
 
 /// ゲスト OS の側。呼ばれるのは常に錠の中で、`Kernel` を変えられるのはその間だけである。
 pub trait Personality<C> {
@@ -268,6 +268,32 @@ impl<C, P> Clone for Host<C, P> {
 
 type Guard<'a, C, P> = MutexGuard<'a, State<C, P>>;
 
+/// 外のコード (呼び出し側の関数、Personality、実行器) を動かす入口が、巻き戻し (panic) で抜ける
+/// ときに、ホストを閉じ、眠っている worker と待っている者を全て起こす。
+///
+/// 入口は錠を取る前にこれを作る。巻き戻しでは錠が先に放され (壊れた錠になる)、その後でこれが
+/// 起こすので、既に眠っていた者も起きて、壊れた錠を見て `Poisoned` で戻るか、閉じたホストを見て
+/// 戻る。錠を持たずに巻き戻した (実行器の中の panic) ときは、錠を取ってホストを閉じる。
+struct WakeOnUnwind<'a, C, P: Personality<C>> {
+    host: &'a Host<C, P>,
+}
+
+impl<C, P: Personality<C>> Drop for WakeOnUnwind<'_, C, P> {
+    /// # 契約
+    /// - 前: 作った入口の錠は放してある (錠より先に作る) @caller
+    /// - 後: 巻き戻しの途中なら、錠が壊れていなければホストを閉じ、待っている全員を起こす。そうでなければ何もしない @test(a_panic_wakes_those_already_asleep_in_every_entry)
+    /// - 変える: self.host
+    fn drop(&mut self) {
+        if !panicking() {
+            return;
+        }
+        if let Ok(mut guard) = self.host.inner.state.lock() {
+            guard.closed = true;
+        }
+        self.host.wake_everyone();
+    }
+}
+
 impl<C, P: Personality<C>> Host<C, P> {
     /// `workers` 個の worker を持つホストを作る。時刻は `clock` から読む。
     ///
@@ -429,10 +455,11 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 前: なし
     /// - 拒む: 錠が壊れていれば `Poisoned`。後の処理の失敗は `Kernel` か `NoWorker` で、ホストは閉じる @test(a_failing_worker_closes_the_host_for_the_others) @test(a_failing_callback_closes_the_host_through_every_entry)
     /// - 後: `act` を錠の中で一度だけ呼び、頼まれた仕事を処理し、起きる理由のある者を起こし、`act` の結果を返す @test(workers_run_every_thread_to_its_end) @test(an_idle_worker_is_woken_for_new_work)
-    /// - 順序: `act` の変化は、戻る前に待っている全員から見える @test(one_worker_and_the_waiter_never_miss_each_other)
+    /// - 順序: `act` の変化は、戻る前に待っている全員から見える。`act` か頼まれた仕事の処理が panic で巻き戻すときも、既に眠っていた worker と待っている者を起こす (錠は壊れ、それぞれ `Poisoned` で戻る) @test(one_worker_and_the_waiter_never_miss_each_other) @test(a_panic_wakes_those_already_asleep_in_every_entry)
     /// - 変える: self.inner
     /// - 失敗: 変えうる self.inner — `act` の変化と途中まで処理した仕事は残り、ホストは閉じる。錠が壊れていれば何も変えない @test(a_failing_callback_closes_the_host_through_every_entry)
     pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {
+        let _waker = WakeOnUnwind { host: self };
         let mut guard = self.lock()?;
         let before = guard.kernel.next_deadline();
         let result = act(&mut guard);
@@ -452,10 +479,11 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 前: なし
     /// - 拒む: 錠が壊れていれば `Poisoned`
     /// - 後: `done` が真になったか、ホストが閉じた @test(workers_run_every_thread_to_its_end) @test(the_host_closes_itself_when_the_personality_is_finished)
-    /// - 順序: 状態が変わるたびに起こされ、変化を取りこぼさない @test(one_worker_and_the_waiter_never_miss_each_other)
+    /// - 順序: 状態が変わるたびに起こされ、変化を取りこぼさない。`done` が panic で巻き戻すときも、ほかに待っている者と眠っている worker を起こす @test(one_worker_and_the_waiter_never_miss_each_other) @test(a_panic_wakes_those_already_asleep_in_every_entry)
     /// - 変える: self.inner
     /// - 失敗: 変えうる self.inner — 待っている間に錠が壊れたら、待っている者の数は戻らない (壊れた錠の中身は誰も使わない) @test(a_poisoned_host_refuses_every_entry)
     pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {
+        let _waker = WakeOnUnwind { host: self };
         let mut guard = self.lock()?;
         while !done(&guard) && !guard.closed {
             guard.watchers = guard.watchers.saturating_add(1);
@@ -467,17 +495,26 @@ impl<C, P: Personality<C>> Host<C, P> {
 
     /// 全ての worker に終わるよう伝える。実行中のゲストは、止まったところで終わる。
     ///
+    /// 錠が壊れていても、待っている全員を起こしてから `Poisoned` を返す (起こされた者は壊れた錠を
+    /// 見て `Poisoned` で戻る)。
+    ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 錠が壊れていれば `Poisoned`
+    /// - 拒む: 錠が壊れていれば、状態を変えずに待っている全員を起こして `Poisoned` @test(a_poisoned_host_refuses_every_entry) @test(closing_a_poisoned_host_still_wakes_those_already_asleep)
     /// - 後: ホストが閉じ、待っている全員が起こされる @test(workers_run_every_thread_to_its_end)
     /// - 順序: 実行中の worker は、ゲストが止まったところで戻る @test(workers_run_every_thread_to_its_end)
     /// - 変える: self.inner
     /// - 失敗: 何も変えない @test(a_poisoned_host_refuses_every_entry)
     pub fn close(&self) -> Result<(), HostFault> {
-        self.lock()?.closed = true;
+        let closed = match self.lock() {
+            Ok(mut guard) => {
+                guard.closed = true;
+                Ok(())
+            }
+            Err(fault) => Err(fault),
+        };
         self.wake_everyone();
-        Ok(())
+        closed
     }
 
     /// 閉じたときと失敗したときに、待っている全員を起こす。
@@ -523,8 +560,9 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 後: ホストが閉じるまで、貸されたスレッドを `executor` で実行して返す @test(workers_run_every_thread_to_its_end) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
     /// - 変える: executor, self.inner
     /// - 失敗: 変えうる executor, self.inner — ゲストを実行した後に失敗しうる。ホストを閉じ、他の worker も戻る @test(a_failing_worker_closes_the_host_for_the_others)
-    /// - 順序: 取りこぼした通知や二重の実行は起こらない @test(two_workers_share_one_thread) @test(two_workers_run_two_threads_to_their_ends)
+    /// - 順序: 取りこぼした通知や二重の実行は起こらない。実行器か Personality が panic で巻き戻すときも、ホストを閉じ、眠っている worker と待っている者を起こす @test(two_workers_share_one_thread) @test(two_workers_run_two_threads_to_their_ends) @test(a_panic_wakes_those_already_asleep_in_every_entry)
     pub fn work<E: Executor<Context = C>>(&self, worker: WorkerId, executor: &mut E) -> Result<(), HostFault> {
+        let _waker = WakeOnUnwind { host: self };
         // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。
         self.slot(worker)?;
         let result = self.work_until_closed(worker, executor);
@@ -592,3 +630,6 @@ impl<C, P: Personality<C>> Host<C, P> {
 fn flux_broken_host(count: u32) -> u32 {
     count + 1
 }
+
+#[cfg(all(test, not(any(loom, shuttle))))]
+mod tests;

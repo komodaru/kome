@@ -200,6 +200,16 @@ worker を起こす理由は、閉じた、貸せるスレッドがあるかも�
 仕事が全て終わったこと (`Personality::finished`) は、頼まれた仕事を処理した直後に見つかる。worker は
 眠る前に閉じたかを確かめ直すので、最初から終わっているホストでも、起こす者のいない眠りには入らない。
 
+外のコード (`with` に渡した関数、`wait_until` の条件、Personality、実行器) が panic で巻き戻しても、
+既に眠っている者を残さない。外のコードを動かす入口 (`with`、`wait_until`、`work`) は錠を取る前に
+巻き戻しの見張り (`WakeOnUnwind`) を置き、巻き戻すときは、錠が壊れていなければホストを閉じ、眠っている
+worker と待っている者を全て起こす。錠の中の panic では錠が壊れ、起きた者はそれぞれ `Poisoned` で戻る。
+錠の外 (実行器) の panic ではホストが閉じ、起きた者は閉じたホストを見て戻る。`close` も、錠を取れなくても
+全員を起こしてから `Poisoned` を返す。壊れた状態の処理を続けることはしない。Loom と Shuttle は錠の壊れを
+扱わないので、これは実スレッドの試験が、待つ者が条件変数で眠ったことを錠で確かめてから、五つの panic の
+場所ごとに確かめる (`a_panic_wakes_those_already_asleep_in_every_entry`、
+`closing_a_poisoned_host_still_wakes_those_already_asleep`)。検査: lint `host-single-writer`。
+
 この順序が通知を取りこぼさず、どのスレッドも決まった回数だけ実行して終了することは、Loom が
 スレッドの進み方を試して確かめる (`scripts/ci/loom.sh`)。試す範囲は次のとおり。
 

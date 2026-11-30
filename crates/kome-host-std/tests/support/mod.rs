@@ -196,3 +196,65 @@ pub fn interrupt_names_one_run(
     })
     .unwrap();
 }
+
+/// 試験が panic させる所。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanicAt {
+    /// `Host::with` に渡した関数。
+    Callback,
+    /// `Host::wait_until` に渡した条件。
+    Done,
+    /// 頼まれた仕事を Personality が処理する所 (錠の中)。
+    Effect,
+    /// 実行器 (錠の外)。
+    Executor,
+    /// 止まった実行を Personality が処理する所 (錠の中)。
+    Stopped,
+}
+
+/// 決めた所で panic する Personality。それ以外は `Watch` と同じ。
+#[derive(Debug)]
+pub struct Panicky {
+    pub at: PanicAt,
+    pub watch: Watch,
+}
+
+impl Personality<Guest> for Panicky {
+    fn stopped(&mut self, kernel: &mut Kernel, contexts: &mut Contexts<Guest>, ran: &Ran) -> Result<(), Error> {
+        assert_ne!(self.at, PanicAt::Stopped, "止まった実行の処理で panic する");
+        self.watch.stopped(kernel, contexts, ran)
+    }
+
+    fn effect(&mut self, kernel: &mut Kernel, effect: Effect) -> Result<(), Error> {
+        assert_ne!(self.at, PanicAt::Effect, "頼まれた仕事の処理で panic する");
+        self.watch.effect(kernel, effect)
+    }
+}
+
+/// 必ず panic する実行器。
+pub struct Boom;
+
+impl Executor for Boom {
+    type Context = Guest;
+
+    fn run(&mut self, _permit: &RunPermit, _guest: &mut Guest) -> Stopped {
+        panic!("実行器の中で panic する")
+    }
+}
+
+/// スレッドを一本持ち、`at` で panic するホスト。
+pub fn panicky_host(at: PanicAt) -> (Host<Guest, Panicky>, ThreadId) {
+    let (kernel, made) = one_worker_kernel(1);
+    let thread = made[0];
+    let host = Host::new(kernel, Panicky { at, watch: Watch::default() }, 1, Clock::elapsed());
+    host.with(|state| state.contexts.insert(thread, Guest { left: 0, steps: 0 }).unwrap()).unwrap();
+    (host, thread)
+}
+
+/// worker が一つの Kernel と、一つのプロセスの中の `threads` 本の実行待ちのスレッド。
+pub fn one_worker_kernel(threads: usize) -> (Kernel, Vec<ThreadId>) {
+    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).unwrap();
+    let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
+    let made = (0..threads).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
+    (kernel, made)
+}

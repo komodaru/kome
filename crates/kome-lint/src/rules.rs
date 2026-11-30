@@ -558,6 +558,12 @@ pub const RULES: &[Rule] = &[
         check: host_single_writer,
         keeps: &[
             Keep { path: HOST_RS, needle: "            let told = if cfg!(loom_broken) { permit.is_some() } else { news || settled || permit.is_some() };\n", why: "実行権を返した後、頼まれた仕事を処理した後、実行権を貸した後に、待っている者を起こす", broken: "            let told = permit.is_some();\n" },
+            Keep { path: HOST_RS, needle: "    pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {\n        let _waker = WakeOnUnwind { host: self };\n        let mut guard = self.lock()?;", why: "with は錠を取る前に巻き戻しの見張りを置く (act か仕事の処理の panic で、既に眠っていた者も起こす。レビュー e7323e7 §3)", broken: "    pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {\n        let mut guard = self.lock()?;" },
+            Keep { path: HOST_RS, needle: "    pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {\n        let _waker = WakeOnUnwind { host: self };\n        let mut guard = self.lock()?;", why: "wait_until は錠を取る前に巻き戻しの見張りを置く (done の panic で、ほかに眠っていた者も起こす)", broken: "    pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {\n        let mut guard = self.lock()?;" },
+            Keep { path: HOST_RS, needle: "        let _waker = WakeOnUnwind { host: self };\n        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。", why: "work は巻き戻しの見張りを置く (実行器か Personality の panic で、ホストを閉じて全員を起こす)", broken: "        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。" },
+            Keep { path: HOST_RS, needle: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.closed = true;\n        }\n        self.host.wake_everyone();", why: "巻き戻しの見張りは、ホストを閉じて (錠が壊れていなければ) 全員を起こす", broken: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.closed = true;\n        }" },
+            Keep { path: HOST_RS, needle: "            Err(fault) => Err(fault),\n        };\n        self.wake_everyone();\n        closed", why: "close は錠を取れなくても全員を起こしてから失敗を返す (レビュー e7323e7 §3)", broken: "            Err(fault) => return Err(fault),\n        };\n        self.wake_everyone();\n        closed" },
+            Keep { path: "crates/kome-host-std/tests/host.rs", needle: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback, PanicAt::Done, PanicAt::Effect, PanicAt::Executor, PanicAt::Stopped] {", why: "眠ってから panic させる順序で、全ての panic の場所を試す", broken: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback] {" },
             Keep { path: HOST_RS, needle: "            returned = Some(before);\n", why: "実行権を返したことを、返す前の期限と一緒に覚えておく", broken: "" },
             Keep { path: HOST_RS, needle: "            let before = returned.take().unwrap_or_else(|| guard.kernel.next_deadline());\n", why: "期限が変わったかは、実行権を返す前の期限と比べる", broken: "            let before = guard.kernel.next_deadline();\n" },
             Keep { path: HOST_RS, needle: "        self.wake(&guard, before);\n        drop(guard);\n        settled.map(|_| result)", why: "外からの操作の後に、待っている者を起こす", broken: "        drop(guard);\n        settled.map(|_| result)" },
@@ -2206,8 +2212,10 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
     let host = repo.text(HOST_RS);
     // 同期の部品は sync.rs だけが選ぶ。ほかの場所が標準のものを直接使うと、Loom から見えない。
     let sync_rs = "crates/kome-host-std/src/sync.rs";
+    // src/tests.rs は、Loom と Shuttle では組まない実スレッドの試験 (錠の中身に触れる) だけを持つ。
+    let real_threads = "crates/kome-host-std/src/tests.rs";
     for (path, text) in repo.under("crates/kome-host-std/src/", ".rs") {
-        if path == sync_rs {
+        if path == sync_rs || path == real_threads {
             continue;
         }
         for (at, line) in text.lines().enumerate() {

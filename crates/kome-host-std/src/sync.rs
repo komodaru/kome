@@ -7,3 +7,6 @@ pub(crate) use loom::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicU64, 
 pub(crate) use shuttle::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicU64, atomic::Ordering};
 #[cfg(not(any(loom, shuttle)))]
 pub(crate) use std::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicU64, atomic::Ordering};
+
+// 巻き戻し (panic) は、どの検査の道具の下でも本物の巻き戻しなので、標準のものを使う。
+pub(crate) use std::thread::panicking;

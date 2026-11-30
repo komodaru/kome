@@ -346,10 +346,8 @@ fn a_failing_callback_closes_the_host_through_every_entry() {
     // 外からの操作 (with) の中で Personality が失敗しても、worker の経路と同じくホストは閉じる
     // (Personality の契約: ホストは失敗を返して閉じる)。閉じたホストでは worker は何も実行せずに戻り、
     // 待つ者も待たずに戻る。
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).unwrap();
-    let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
-    let (doomed, _) = kernel.create_thread(process, Start::Ready).unwrap();
-    let (other, _) = kernel.create_thread(process, Start::Ready).unwrap();
+    let (kernel, made) = support::one_worker_kernel(2);
+    let (doomed, other) = (made[0], made[1]);
     let host = Host::new(kernel, RefuseExits, 1, clock());
     host.with(|state| state.contexts.insert(other, support::Guest { left: 0, steps: 0 }).unwrap()).unwrap();
     let failed = host.with(|state| state.kernel.terminate_thread(doomed, ExitCode::new(7)).unwrap());
@@ -376,6 +374,42 @@ fn a_poisoned_host_refuses_every_entry() {
     assert_eq!(host.close(), Err(HostFault::Poisoned));
     assert_eq!(host.wait_until(|_| true), Err(HostFault::Poisoned));
     assert_eq!(host.work(WorkerId::new(0), &mut support::Stepper), Err(HostFault::Poisoned));
+}
+
+/// 既に眠っている待つ者がいる間に、どの入口の外のコードが panic で巻き戻しても、その者は起きて
+/// 戻る (e7323e7 レビュー §3)。錠の中の panic なら錠が壊れて `Poisoned`、錠の外 (実行器) の panic なら
+/// ホストが閉じて `Ok`。待つ者が条件変数で眠ってから panic させる順序は、錠で決める: 条件は錠の中で
+/// 呼ばれ、待つ者は条件の後で錠を放して眠るので、知らせを受けてから錠を取る者は眠った後に動く。
+#[test]
+fn a_panic_wakes_those_already_asleep_in_every_entry() {
+    use support::PanicAt;
+    for at in [PanicAt::Callback, PanicAt::Done, PanicAt::Effect, PanicAt::Executor, PanicAt::Stopped] {
+        let (host, made) = support::panicky_host(at);
+        let (asleep, entered) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let waiter = host.clone();
+        let waiting = thread::spawn(move || {
+            let returned = waiter.wait_until(|_| {
+                let _ = asleep.send(());
+                false
+            });
+            let _ = finished.send(returned);
+        });
+        entered.recv().unwrap();
+        let trigger = host.clone();
+        let panicked = thread::spawn(move || match at {
+            PanicAt::Callback => trigger.with(|_| panic!("関数の中で panic する")),
+            PanicAt::Done => trigger.wait_until(|_| panic!("条件の中で panic する")),
+            PanicAt::Effect => trigger.with(|state| state.kernel.terminate_thread(made, ExitCode::new(0)).unwrap()),
+            PanicAt::Executor => trigger.work(WorkerId::new(0), &mut support::Boom),
+            PanicAt::Stopped => trigger.work(WorkerId::new(0), &mut support::Stepper),
+        })
+        .join();
+        assert!(panicked.is_err(), "{at:?}: panic しなかった");
+        let expected = if at == PanicAt::Executor { Ok(()) } else { Err(HostFault::Poisoned) };
+        assert_eq!(result.recv_timeout(Duration::from_secs(20)), Ok(expected), "{at:?}: 眠っていた者が起きない");
+        waiting.join().unwrap();
+    }
 }
 
 #[test]
