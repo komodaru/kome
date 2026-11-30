@@ -3997,6 +3997,34 @@ fn run_once_refuses_foreign_contexts_before_it_borrows() {
     }
 }
 
+/// 名指しで借りた実行権 (`grant_thread`) で一回実行する。成功すれば文脈が進み、始める所と終える所の
+/// どちらで失敗しても、理由を一つの口 (`NotRun::error`) で読め、実行権は返っている。
+#[test]
+fn run_permit_runs_a_named_thread_and_names_where_it_stopped() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (t, _) = thread(&mut k, p);
+    let (u, _) = thread(&mut k, p);
+    let mut contexts = Contexts::new(&k);
+    contexts.insert(u, 40).unwrap();
+    let mut executor = Counter { stops: Vec::new(), runs: Vec::new() };
+    let permit = ok!(k, k.grant_thread(W0, u));
+    let ran = ok!(k, run_permit(&mut k, permit, &mut executor, &mut contexts));
+    assert_eq!((ran.thread(), ran.fate(), executor.runs.last().map(|run| run.2)), (u, ThreadFate::Ready, Some(41)));
+    // 始める所の失敗 (文脈が無い)。
+    let permit = ok!(k, k.grant_thread(W0, t));
+    let refused = run_permit(&mut k, permit, &mut executor, &mut contexts).unwrap_err();
+    assert!(matches!(refused, NotRun::NotStarted(NotStarted::Failed(_))));
+    assert_eq!((refused.error(), k.running_count()), (Error::Refused(Refusal::NoContext), 0));
+    // 終える所の失敗 (状況と合わない理由)。
+    executor.stops = vec![Stop::Interrupted];
+    let permit = ok!(k, k.grant_thread(W0, u));
+    let refused = run_permit(&mut k, permit, &mut executor, &mut contexts).unwrap_err();
+    assert!(matches!(refused, NotRun::NotFinished(NotFinished::Failed(_))));
+    assert_eq!((refused.error(), k.running_count()), (Error::Refused(Refusal::NotInterrupted), 0));
+    k.audit().unwrap();
+}
+
 #[test]
 fn a_bad_stop_with_a_pending_exit_ends_the_thread_and_drops_its_context() {
     // 実行中に終了を頼まれたスレッドの実行器が、状況と合わない理由を返す (レビュー 21f94c7 §5)。

@@ -1,12 +1,16 @@
-//! 錠の中身に触れる試験。公開の入口では作れない状態 (誰も起こさずに壊れた錠) を作る。
+//! 錠の中身に触れる試験。公開の入口では作れない状態 (誰も起こさずに壊れた錠) を作り、
+//! 公開の入口からは見えない順序 (worker が眠ったこと) を錠の中で確かめる。
 
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use kome::{Contexts, Effect, Error, InstanceId, Kernel, Limits, Ran};
+use kome::{
+    AddrWidth, Contexts, Effect, Error, Executor, ExitCode, InstanceId, Instant, Kernel, Limits, PageSize, Ran, Refusal,
+    RunPermit, Start, Stop, Stopped, ThreadId, ThreadPhase, WorkerId,
+};
 
-use crate::{Clock, Host, HostFault, Personality};
+use crate::{Clock, Host, HostFault, Interrupt, Personality, Phase};
 
 /// 錠が誰も起こさずに壊れていても、閉じると既に眠っていた者が起きて `Poisoned` で戻る
 /// (e7323e7 レビュー §3: close は錠を取れなくても起こす)。
@@ -46,4 +50,246 @@ fn closing_a_poisoned_host_still_wakes_those_already_asleep() {
     assert_eq!(host.close(), Err(HostFault::Poisoned));
     assert_eq!(result.recv_timeout(Duration::from_secs(20)), Ok(Err(HostFault::Poisoned)), "閉じても眠っていた者が起きない");
     waiting.join().unwrap();
+}
+
+/// 決めた回の呼び出しで失敗し、失敗した後に呼ばれたら記録する Personality。
+#[derive(Debug, Default)]
+struct FailOnce {
+    /// 何回目の `effect` で失敗するか (1 から)。0 なら `effect` では失敗しない。
+    fail_effect: u32,
+    /// 何回目の `stopped` で失敗するか (1 から)。0 なら `stopped` では失敗しない。
+    fail_stopped: u32,
+    effects: u32,
+    stopped: u32,
+    failed: bool,
+    /// 失敗した後に呼ばれた呼び口。
+    after: Vec<&'static str>,
+    /// 渡された頼まれた仕事 (出た順)。
+    seen: Vec<Effect>,
+}
+
+/// 失敗するときの理由 (試験が見分けられる値)。
+const REFUSED: Error = Error::Refused(Refusal::NoContext);
+
+impl Personality<u32> for FailOnce {
+    fn stopped(&mut self, _kernel: &mut Kernel, _contexts: &mut Contexts<u32>, _ran: &Ran) -> Result<(), Error> {
+        if self.failed {
+            self.after.push("stopped");
+        }
+        self.stopped = self.stopped.saturating_add(1);
+        if self.stopped == self.fail_stopped {
+            self.failed = true;
+            return Err(REFUSED);
+        }
+        Ok(())
+    }
+
+    fn effect(&mut self, _kernel: &mut Kernel, effect: Effect) -> Result<(), Error> {
+        if self.failed {
+            self.after.push("effect");
+        }
+        self.seen.push(effect);
+        self.effects = self.effects.saturating_add(1);
+        if self.effects == self.fail_effect {
+            self.failed = true;
+            return Err(REFUSED);
+        }
+        Ok(())
+    }
+
+    fn finished(&self) -> bool {
+        false
+    }
+}
+
+/// worker が一つ、一つのプロセスに `threads` 本のスレッド (文脈は 0) を持つホスト。
+fn failing_host(threads: usize, personality: FailOnce, clock: Clock) -> Result<(Host<u32, FailOnce>, Vec<ThreadId>), String> {
+    let text = |error: Error| format!("{error:?}");
+    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).map_err(text)?;
+    let page = PageSize::new(4096).ok_or("頁の大きさ")?;
+    let (process, _) = kernel.create_process(AddrWidth::Bits32, page).map_err(text)?;
+    let made = (0..threads).map(|_| kernel.create_thread(process, Start::Ready).map(|(thread, _)| thread)).collect::<Result<Vec<_>, _>>().map_err(text)?;
+    let host = Host::new(kernel, personality, 1, clock);
+    host.with(|state| made.iter().try_for_each(|thread| state.contexts.insert(*thread, 0))).map_err(|fault| format!("{fault:?}"))?.map_err(text)?;
+    Ok((host, made))
+}
+
+/// 錠の中で、眠っている worker の数が `idle` になるまで待つ (時間で順序を推し量らない)。
+fn until_idle(host: &Host<u32, FailOnce>, idle: u32) -> Result<(), String> {
+    loop {
+        if host.inner.state.lock().map_err(|_| "錠が壊れた")?.idle == idle {
+            return Ok(());
+        }
+        thread::yield_now();
+    }
+}
+
+/// Personality が通常の失敗 (`Err`) を返したら、ホストは同じ錠の中で `Failed` に確定し、その
+/// Personality を二度と呼ばない (レビュー d39ef85 §1.1)。処理待ちの頼まれた仕事が二つあって最初の
+/// 一つで失敗しても、既に眠っていた worker が起きたとき、`with` が後で呼ばれたとき、どちらでも
+/// 残りの仕事を Personality に渡さず、出た順に `unhandled` に残す。時計も進めない。
+#[test]
+fn a_failed_personality_is_never_called_again() {
+    let (clock, hand) = Clock::manual(Instant::from_nanos(0));
+    let (host, made) = failing_host(3, FailOnce { fail_effect: 1, ..FailOnce::default() }, clock).unwrap();
+    host.with(|state| {
+        for thread in &made {
+            state.kernel.suspend_thread(*thread).unwrap();
+        }
+        assert_eq!((state.phase(), state.unhandled().len()), (Phase::Open, 0));
+    })
+    .unwrap();
+    thread::scope(|scope| {
+        let worker = {
+            let host = host.clone();
+            scope.spawn(move || host.work(WorkerId::new(0), &mut Count))
+        };
+        // 貸せるスレッドが無いので worker は眠る。眠ったことを錠の中で確かめてから失敗させる。
+        until_idle(&host, 1).unwrap();
+        let failed = host.with(|state| {
+            state.kernel.terminate_thread(made[0], ExitCode::new(1)).unwrap();
+            state.kernel.terminate_thread(made[1], ExitCode::new(2)).unwrap();
+        });
+        assert_eq!(failed, Err(HostFault::Kernel(REFUSED)));
+        // 眠っていた worker は起きて、残りの仕事を Personality に渡さずに戻る。
+        assert_eq!(worker.join().unwrap(), Ok(()));
+    });
+    // 時計を進めても、`with` は時刻を進めず、Personality を呼ばない。監査は通る。
+    hand.advance_to(Instant::from_nanos(1_000));
+    host.with(|state| {
+        state.kernel.audit().unwrap();
+        assert_eq!(state.phase(), Phase::Failed(HostFault::Kernel(REFUSED)));
+        assert_eq!((state.personality.effects, state.personality.stopped, state.personality.after.len()), (1, 0, 0));
+        assert_eq!(state.kernel.now(), Instant::from_nanos(0), "失敗した後に時計を進めた");
+        // 終了した二本の文脈は捨てた。生きている一本の文脈は残る。
+        assert_eq!((state.contexts.len(), state.contexts.remove(made[2])), (1, Ok(Some(0))));
+        state.contexts.insert(made[2], 0).unwrap();
+        // 渡したのは失敗した一つだけで、残り (二本の終了を含む) は出た順に残る。
+        let left = state.take_unhandled();
+        let exited: Vec<ThreadId> = left.iter().filter_map(|effect| if let Effect::ThreadExited { thread, .. } = effect { Some(*thread) } else { None }).collect();
+        assert_eq!((state.personality.seen.len(), exited), (1, vec![made[0], made[1]]), "{left:?}");
+        assert!(state.unhandled().is_empty());
+    })
+    .unwrap();
+    // 失敗した後に出た仕事も Personality には渡さない。
+    host.with(|state| state.kernel.terminate_thread(made[2], ExitCode::new(3)).unwrap()).unwrap();
+    host.with(|state| {
+        assert_eq!((state.personality.effects, state.personality.after.len(), state.contexts.len()), (1, 0, 0));
+        let left = state.take_unhandled();
+        assert!(left.iter().any(|effect| matches!(effect, Effect::ThreadExited { thread, .. } if *thread == made[2])), "{left:?}");
+        assert!(left.iter().any(|effect| matches!(effect, Effect::ProcessExited { .. })), "{left:?}");
+        state.kernel.audit().unwrap();
+    })
+    .unwrap();
+}
+
+/// 失敗した後に起きた失敗も、`close` も、最初の失敗を消さない。
+#[test]
+fn a_failed_host_keeps_its_first_failure() {
+    let (host, made) = failing_host(1, FailOnce { fail_effect: 1, ..FailOnce::default() }, Clock::elapsed()).unwrap();
+    let failed = host.with(|state| state.kernel.terminate_thread(made[0], ExitCode::new(1)).unwrap());
+    assert_eq!(failed, Err(HostFault::Kernel(REFUSED)));
+    // 後の失敗 (錠の中で次に見つかったもの) は、返すが段階を上書きしない。
+    assert_eq!(host.inner.state.lock().unwrap().fail(HostFault::NoWorker), HostFault::NoWorker);
+    host.close().unwrap();
+    assert_eq!(host.with(|state| state.phase()), Ok(Phase::Failed(HostFault::Kernel(REFUSED))));
+    // 開いているホストの close は Closing にする。
+    let (open, _) = failing_host(0, FailOnce::default(), Clock::elapsed()).unwrap();
+    open.close().unwrap();
+    assert_eq!(open.with(|state| state.phase()), Ok(Phase::Closing));
+}
+
+/// 文脈を一つ進めて譲る実行器。
+struct Count;
+
+impl Executor for Count {
+    type Context = u32;
+
+    fn run(&mut self, permit: &RunPermit, context: &mut u32) -> Stopped {
+        *context = context.saturating_add(1);
+        Stopped::new(Stop::Yielded, permit.budget())
+    }
+}
+
+/// 実行に入ったことを知らせ、中断を求められるまで実行し続ける実行器。
+struct Held {
+    interrupt: Interrupt,
+    entered: mpsc::Sender<()>,
+}
+
+impl Executor for Held {
+    type Context = u32;
+
+    fn run(&mut self, permit: &RunPermit, context: &mut u32) -> Stopped {
+        *context = context.saturating_add(1);
+        let _ = self.entered.send(());
+        while !self.interrupt.requested(permit) {
+            thread::yield_now();
+        }
+        Stopped::new(Stop::Interrupted, permit.budget())
+    }
+}
+
+/// 失敗する前から実行中だった worker が戻ると、ホストは文脈を戻して実行権を返すが、Personality の
+/// `stopped` は呼ばない。失敗した後も、外から求めた中断は実行中の worker に届き、終了したスレッドの
+/// 文脈は捨てる (ホストの内側の後始末だけは続ける)。
+#[test]
+fn a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts() {
+    let (host, made) = failing_host(2, FailOnce { fail_effect: 1, ..FailOnce::default() }, Clock::elapsed()).unwrap();
+    let (runner, doomed) = (made[0], made[1]);
+    host.with(|state| state.kernel.suspend_thread(doomed).map(|_| ())).unwrap().unwrap();
+    let (entered, inside) = mpsc::channel();
+    let mut held = Held { interrupt: host.interrupt(WorkerId::new(0)).unwrap(), entered };
+    thread::scope(|scope| {
+        let worker = {
+            let host = host.clone();
+            scope.spawn(move || host.work(WorkerId::new(0), &mut held))
+        };
+        inside.recv().unwrap();
+        // 実行中の間に、Personality を失敗させる。
+        let failed = host.with(|state| state.kernel.terminate_thread(doomed, ExitCode::new(5)).unwrap());
+        assert_eq!(failed, Err(HostFault::Kernel(REFUSED)));
+        // 失敗した後でも、中断の求めは実行中の worker に届く。
+        host.with(|state| state.kernel.preempt_thread(runner)).unwrap().unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(()));
+    });
+    host.with(|state| {
+        state.kernel.audit().unwrap();
+        assert_eq!((state.kernel.running_count(), state.kernel.thread_phase(runner)), (0, Ok(ThreadPhase::Ready)));
+        assert_eq!((state.personality.effects, state.personality.stopped, state.personality.after.len()), (1, 0, 0));
+        // 実行した文脈は戻り、終了したスレッドの文脈は捨てた。割り込みは unhandled に残さない。
+        assert_eq!((state.contexts.len(), state.contexts.remove(runner)), (1, Ok(Some(1))));
+        assert!(state.unhandled().iter().all(|effect| !matches!(effect, Effect::Interrupt { .. })), "{:?}", state.unhandled());
+    })
+    .unwrap();
+}
+
+/// worker の `stopped` が失敗したら、同じ錠の中で `Failed` に確定し、ほかの worker が戻した実行も
+/// Personality に渡さない (worker 二つ。Loom が全ての進み方で確かめる筋書きの実スレッド版)。
+#[test]
+fn a_failing_stopped_is_final_for_every_worker() {
+    for _ in 0..50 {
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
+        let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
+        let made: Vec<ThreadId> = (0..4).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
+        let host = Host::new(kernel, FailOnce { fail_stopped: 2, ..FailOnce::default() }, 2, Clock::elapsed());
+        host.with(|state| made.iter().for_each(|thread| state.contexts.insert(*thread, 0).unwrap())).unwrap();
+        let results: Vec<_> = thread::scope(|scope| {
+            let running: Vec<_> = [0, 1]
+                .into_iter()
+                .map(|worker| {
+                    let host = host.clone();
+                    scope.spawn(move || host.work(WorkerId::new(worker), &mut Count))
+                })
+                .collect();
+            running.into_iter().map(|worker| worker.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|result| **result == Err(HostFault::Kernel(REFUSED))).count(), 1, "{results:?}");
+        host.with(|state| {
+            state.kernel.audit().unwrap();
+            assert_eq!((state.phase(), state.kernel.running_count()), (Phase::Failed(HostFault::Kernel(REFUSED)), 0));
+            assert_eq!((state.personality.stopped, state.personality.after.len()), (2, 0), "{:?}", state.personality.after);
+        })
+        .unwrap();
+    }
 }

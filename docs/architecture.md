@@ -210,6 +210,29 @@ worker と待っている者を全て起こす。錠の中の panic では錠が
 場所ごとに確かめる (`a_panic_wakes_those_already_asleep_in_every_entry`、
 `closing_a_poisoned_host_still_wakes_those_already_asleep`)。検査: lint `host-single-writer`。
 
+ホストの段階 (`Phase`) は `Open`、`Closing`、`Failed` の三つで、`Open` から先へだけ進む。`Closing`
+(`close`、`Personality::finished`、実行器の panic) では新しい実行を始めないが、進行中の実行の返却と頼まれた
+仕事は Personality に任せる (`close` の後に `with` で `preempt_thread` を呼べば、その割り込みも届く)。
+`Failed` は kome か Personality が失敗したときで、最初の失敗を持つ。Personality の契約は途中まで状態を変えて
+から失敗することを認めているので、`Failed` の後は Personality を一度も呼ばない (レビュー d39ef85 §1.1)。
+
+- 失敗は、失敗を見つけたのと同じ錠の中で確定する。`settle` は失敗を返す前に、worker の一周は錠の中で得た
+  結果を `State::checked` に通してから、`Failed` にする。確定と、ほかの worker が次に Personality を呼ぶかの
+  判断が同じ錠で順序づくので、間に別の worker が入る隙間が無い。
+- Personality の呼び口は `Live` だけで、`Live` は `Failed` のホストでは作れない (`State::live` が `None`)。
+- `Failed` の後もホストの内側の後始末は続ける。戻ってきた実行は文脈を戻して実行権を返し (`stopped` は
+  呼ばない)、`Effect::Interrupt` は実行中の worker に届け、`Effect::ThreadExited` のスレッドの文脈を捨てる。
+  時計は進めない。
+- それ以外の頼まれた仕事 (I/O の開始と取り消し、実体や資源の回収、待機の結果、終了の知らせ) は、誰にも
+  処理されないまま出た順に `State::unhandled` に残る。外の I/O を始めた者や実体の中身を持つ者 (ホストの
+  持ち主) が `State::take_unhandled` で取り出して、自分の資源を片付ける。
+
+失敗した Personality を呼び直さないことは、実スレッドの試験 (眠っていた worker の起床、`with` の後、
+失敗する前から実行中だった worker の返却、`stopped` の失敗)、Loom (worker 二つ、全ての進み方)、Shuttle
+(worker 3 個、種から決まる回で失敗、2 万通り) が確かめる。失敗を錠を放した後に確定する誤り
+(`--cfg host_fail_late`) が Loom と Shuttle で見つかることも、それぞれのスクリプトが確かめる。
+検査: lint `host-failed-final`。
+
 この順序が通知を取りこぼさず、どのスレッドも決まった回数だけ実行して終了することは、Loom が
 スレッドの進み方を試して確かめる (`scripts/ci/loom.sh`)。試す範囲は次のとおり。
 
@@ -221,6 +244,7 @@ worker と待っている者を全て起こす。錠の中の panic では錠が
 | worker 一つ、止めてあるスレッド一本を外から再開する、終了を待つ者 | 全て |
 | worker 二つ、仕事が最初から終わっているホスト、誰も閉じない | 全て |
 | worker 一つ、スレッド二本を続けて実行する。一本目に中断を求め、二本目が自分への求めまで止まらない | 全て |
+| worker 二つ、スレッド二本 (すぐ終了)、先に戻った方の `stopped` が失敗する。失敗した Personality を呼び直さない | 切り替えが 3 回まで |
 
 Loom が見るのは錠と通知の順序で、時刻は進めない (期限で起きる経路は実スレッドの試験が見る)。
 通知を一つ抜いた変種 (`--cfg loom_broken`) が行き詰まりとして見つかることも、同じスクリプトが確かめる。

@@ -6,8 +6,8 @@
 #[cfg(test)]
 mod support;
 
-use kome::{Instant, WorkerId};
-use kome_host_std::Clock;
+use kome::{Contexts, Effect, Error, Instant, Kernel, Ran, Refusal, WorkerId};
+use kome_host_std::{Clock, Host, HostFault, Personality, Phase};
 use loom::thread;
 
 /// `workers` 個の worker が、`threads` 本のスレッドを終了まで実行する。試した進み方の全てで、
@@ -97,5 +97,54 @@ fn an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker() {
             let running = thread::spawn(work);
             Box::new(move || running.join().unwrap())
         });
+    });
+}
+
+/// 最初の `stopped` で失敗し、失敗した後に呼ばれたら panic する Personality。
+#[derive(Debug, Default)]
+struct FailFirstStop {
+    failed: bool,
+}
+
+impl Personality<support::Guest> for FailFirstStop {
+    fn stopped(&mut self, _kernel: &mut Kernel, _contexts: &mut Contexts<support::Guest>, _ran: &Ran) -> Result<(), Error> {
+        assert!(!self.failed, "失敗した Personality の stopped を呼び直した");
+        self.failed = true;
+        Err(Error::Refused(Refusal::NoContext))
+    }
+
+    fn effect(&mut self, _kernel: &mut Kernel, _effect: Effect) -> Result<(), Error> {
+        assert!(!self.failed, "失敗した Personality の effect を呼び直した");
+        Ok(())
+    }
+}
+
+/// worker 二つがスレッド二本を同時に実行し、先に戻った方の `stopped` が失敗する。失敗は見つけた
+/// 錠の中で確定するので、どの進み方でも、もう一方の worker が戻した実行を失敗した Personality へ
+/// 渡すことは無く (渡せば Personality が panic する)、両方の worker が戻り、実行権は全て返っている
+/// (レビュー d39ef85 §1.1)。錠を放してから確定する誤り (`--cfg host_fail_late`) は、この筋書きで
+/// 見つかる (`scripts/ci/loom.sh`)。
+#[test]
+fn a_failed_personality_is_never_called_again_by_another_worker() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let (kernel, made) = support::workers_kernel(2, 2);
+        let host = Host::new(kernel, FailFirstStop::default(), 2, Clock::manual(Instant::from_nanos(0)).0);
+        host.with(|state| made.iter().for_each(|thread| state.contexts.insert(*thread, support::Guest { left: 0, steps: 0 }).unwrap())).unwrap();
+        let running: Vec<_> = (0..2)
+            .map(|worker| {
+                let host = host.clone();
+                thread::spawn(move || host.work(WorkerId::new(worker), &mut support::Stepper))
+            })
+            .collect();
+        let results: Vec<_> = running.into_iter().map(|worker| worker.join().unwrap()).collect();
+        let refused = HostFault::Kernel(Error::Refused(Refusal::NoContext));
+        assert_eq!(results.iter().filter(|result| **result == Err(refused)).count(), 1, "{results:?}");
+        host.with(|state| {
+            state.kernel.audit().unwrap();
+            assert_eq!((state.phase(), state.kernel.running_count()), (Phase::Failed(refused), 0));
+        })
+        .unwrap();
     });
 }

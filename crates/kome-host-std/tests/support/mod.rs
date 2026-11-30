@@ -253,7 +253,12 @@ pub fn panicky_host(at: PanicAt) -> (Host<Guest, Panicky>, ThreadId) {
 
 /// worker が一つの Kernel と、一つのプロセスの中の `threads` 本の実行待ちのスレッド。
 pub fn one_worker_kernel(threads: usize) -> (Kernel, Vec<ThreadId>) {
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).unwrap();
+    workers_kernel(1, threads)
+}
+
+/// worker が `workers` 個の Kernel と、一つのプロセスの中の `threads` 本の実行待ちのスレッド。
+pub fn workers_kernel(workers: u32, threads: usize) -> (Kernel, Vec<ThreadId>) {
+    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let made = (0..threads).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
     (kernel, made)

@@ -52,6 +52,7 @@ const BENCH_SH: &str = "scripts/ci/bench-gate.sh";
 const BENCH_COUNTS: &str = "docs/bench-counts.tsv";
 const BENCH_COUNTS_RS: &str = "crates/kome-bench/src/counts.rs";
 const HOST_TESTS_RS: &str = "crates/kome-host-std/tests/host.rs";
+const HOST_TESTS_RS_INNER: &str = "crates/kome-host-std/src/tests.rs";
 const FAST_RS: &str = "crates/kome/src/fast.rs";
 const WASM32_SH: &str = "scripts/ci/wasm32.sh";
 const FAST_MODEL_RS: &str = "crates/kome-testkit/src/fast.rs";
@@ -493,8 +494,8 @@ pub const RULES: &[Rule] = &[
             Keep { path: HOST_TESTS_RS, needle: LATE_INTERRUPT_TEST, why: "実スレッド: 前の実行への中断の求めが次のスレッドを止めない", broken: "fn an_interrupt()" },
             Keep { path: SCHED_RS, needle: "        let run_gen = self.seq;\n", why: "実行の番号を、Kernel の通し番号から取る (スレッドごとに数えない)", broken: "        let run_gen = entry.run_gen.saturating_add(1);\n" },
             Keep { path: SCHED_RS, needle: "        self.unqueue(at)?;\n        self.seq = seq;\n", why: "貸すたびに、通し番号を進める", broken: "        self.unqueue(at)?;\n" },
-            Keep { path: HOST_RS, needle: "            if guard.closed {\n                self.wake(&guard, before);\n                return Ok(());\n            }\n", why: "worker は、頼まれた仕事を処理した後、眠る前に閉じたかを確かめ直す", broken: "" },
-            Keep { path: HOST_RS, needle: "        if settled.is_err() {\n            // 閉じたので、眠っている worker と待っている者は wake が起こす。\n            guard.closed = true;\n        }\n", why: "外からの操作 (with) の中で Personality が失敗したら、worker の経路と同じくホストを閉じる (レビュー 21f94c7 §5)", broken: "" },
+            Keep { path: HOST_RS, needle: "            if guard.phase != Phase::Open {\n                self.wake(&guard, before);\n                return Ok(());\n            }\n", why: "worker は、頼まれた仕事を処理した後、眠る前に段階が Open でなくなったかを確かめ直す", broken: "" },
+            Keep { path: HOST_RS, needle: "        let settled = self.settle(&mut guard);\n        self.wake(&guard, before);\n", why: "外からの操作 (with) の中で Personality が失敗したら、worker の経路と同じく settle が同じ錠の中で Failed に確定し、起こす (レビュー 21f94c7 §5、d39ef85 §1.1)", broken: "        let settled = self.settle_phase(&mut guard);\n        self.wake(&guard, before);\n" },
             Keep { path: HOST_RS, needle: "self.wanted.load(Ordering::SeqCst) == permit.run().get()", why: "中断の求めは、実行の番号が一致するときだけ見える", broken: "self.wanted.load(Ordering::SeqCst) != NO_INTERRUPT" },
             Keep { path: HOST_RS, needle: "self.slot(worker)?.ask(run);", why: "中断の求めは、Effect::Interrupt が名指しした実行の番号で立てる", broken: "self.slot(worker)?.ask(kome::RunGen::new(0));" },
             Keep { path: HOST_RS, needle: "        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。\n        self.slot(worker)?;\n        let result = self.work_until_closed(worker, executor);", why: "work は interrupt と同じ worker の番号の検査を入口で通す (レビュー cfdfa0a §1.6)", broken: "        let result = self.work_until_closed(worker, executor);" },
@@ -557,6 +558,34 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "host-failed-final",
+        about: "参照ホストは、kome か Personality の失敗を見つけたのと同じ錠の中で Failed に確定し、Failed の後は Personality を呼ばない (呼び口は Live だけで、Live は Failed では作れない)。Failed の後もホストの内側の後始末 (実行権の返却、文脈の回収、割り込み) は続け、残りの頼まれた仕事は unhandled に残す (レビュー d39ef85 §1.1)",
+        check: host_failed_final,
+        keeps: &[
+            Keep { path: HOST_RS, needle: "    fn live(&mut self) -> Option<Live<'_, C, P>> {\n        match self.phase {\n            Phase::Failed(_) => None,\n", why: "Personality の呼び口 (Live) を、Failed のホストでは作らない", broken: "    fn live(&mut self) -> Option<Live<'_, C, P>> {\n        match self.phase {\n            Phase::Failed(_) => Some(Live { kernel: &mut self.kernel, contexts: &mut self.contexts, personality: &mut self.personality }),\n" },
+            Keep { path: HOST_RS, needle: "            Phase::Open | Phase::Closing => self.phase = Phase::Failed(fault),\n            Phase::Failed(_) => {}\n", why: "最初の失敗を残す (後の失敗や close で上書きしない)", broken: "            Phase::Open | Phase::Closing | Phase::Failed(_) => self.phase = Phase::Failed(fault),\n" },
+            Keep { path: HOST_RS, needle: "            Phase::Open => self.phase = Phase::Closing,\n            Phase::Closing | Phase::Failed(_) => {}\n", why: "close は Failed を Closing に戻さない", broken: "            Phase::Open | Phase::Failed(_) => self.phase = Phase::Closing,\n            Phase::Closing => {}\n" },
+            Keep { path: HOST_RS, needle: "        let settled = self.settle_phase(state);\n        state.checked(settled)\n", why: "settle の失敗は、返す前に同じ錠の中で Failed に確定する", broken: "        self.settle_phase(state)\n" },
+            Keep { path: HOST_RS, needle: "        match state.phase {\n            Phase::Failed(_) => return self.drain_effects(state),\n", why: "Failed のホストは時計を進めず、Personality にも渡さない (頼まれた仕事は内側の後始末だけをして unhandled へ)", broken: "        match state.phase {\n            Phase::Failed(_) => {}\n" },
+            Keep { path: HOST_RS, needle: "            match state.live() {\n                Some(mut live) => live.effect(effect)?,\n                None => state.unhandled.push(effect),\n            }\n", why: "Failed の後の頼まれた仕事は、Personality に渡さず出た順に unhandled に残す", broken: "            if let Some(mut live) = state.live() {\n                live.effect(effect)?;\n            }\n" },
+            Keep { path: HOST_RS, needle: "            let told = match state.live() {\n                Some(mut live) => live.stopped(&ran),\n                None => Ok(()),\n            };\n            state.checked(told)?;\n", why: "Failed の後に戻った実行は、実行権を返すだけで Personality に渡さない。stopped の失敗は同じ錠の中で確定する", broken: "            state.personality.stopped(&mut state.kernel, &mut state.contexts, &ran)?;\n" },
+            Keep { path: HOST_RS, needle: "        let late = cfg!(host_fail_late);\n        result.map_err(|error| if late { error.into() } else { self.fail(error.into()) })\n", why: "錠の中で得た失敗は、同じ錠の中で Failed に確定してから返す", broken: "        result.map_err(Into::into)\n" },
+            Keep { path: HOST_TESTS_RS_INNER, needle: "fn a_failed_personality_is_never_called_again() {", why: "実スレッド: 眠っていた worker の起床と with の後に、失敗した Personality を呼ばない", broken: "fn a_failed_personality() {" },
+            Keep { path: HOST_TESTS_RS_INNER, needle: "fn a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts() {", why: "実スレッド: 失敗する前から実行中だった worker は実行権を返し、stopped を呼ばない。割り込みと文脈の回収は続く", broken: "fn a_failed_host() {" },
+            Keep { path: HOST_TESTS_RS_INNER, needle: "fn a_failing_stopped_is_final_for_every_worker() {", why: "実スレッド: stopped の失敗の後に、ほかの worker が Personality を呼ばない", broken: "fn a_failing_stopped() {" },
+            Keep { path: LOOM_RS, needle: "fn a_failed_personality_is_never_called_again_by_another_worker() {", why: "Loom: 失敗した Personality を別の worker が呼び直す進み方が無い", broken: "fn a_failed_personality() {" },
+            Keep { path: LOOM_SH, needle: "if RUSTFLAGS=\"--cfg loom --cfg host_fail_late\" cargo test -p kome-host-std --test loom --release --locked a_failed_personality_is_never_called_again_by_another_worker >\"$log\" 2>&1; then\n", why: "Loom が、失敗を錠を放した後に確定する誤りを見つけることを確かめる", broken: "if false; then\n" },
+            Keep { path: SHUTTLE_RS, needle: "fn a_failed_personality_is_never_called_again_in_any_schedule() {", why: "Shuttle: 種から決まる回で失敗する Personality を、どの進み方でも呼び直さない", broken: "fn a_failed_personality() {" },
+            Keep { path: SHUTTLE_SH, needle: "if RUSTFLAGS=\"--cfg shuttle --cfg host_fail_late\" \"${broken[@]}\" a_failed_personality_is_never_called_again_in_any_schedule >\"$log\" 2>&1; then\n", why: "Shuttle が、失敗を錠を放した後に確定する誤りを見つけることを確かめる", broken: "if false; then\n" },
+        ],
+        breaks: &[
+            |repo| repo.edit(HOST_RS, |text| text.replacen("                None => Ok(()),\n            };\n            state.checked(told)?;", "                None => state.personality.stopped(&mut state.kernel, &mut state.contexts, &ran),\n            };\n            state.checked(told)?;", 1)),
+            |repo| repo.edit(HOST_RS, |text| text.replacen("            let permit = guard.checked(granted)?;", "            let permit = granted?;", 1)),
+            |repo| repo.edit(HOST_RS, |text| text.replacen("    phase: Phase,\n", "    phase: Phase,\n    closed: bool,\n", 1)),
+            |repo| repo.edit(HOST_RS, |text| text.replacen("            let finished = finish_run(", "            state.personality.finished();\n            let finished = finish_run(", 1)),
+        ],
+    },
+    Rule {
         id: "host-single-writer",
         about: "参照ホストは錠の外でだけゲストを実行し、同期の部品を Loom と Shuttle に差し替えられる形で使い、Loom が小さな筋書きの進み方を全て、Shuttle が大きな筋書きを種から決まる進み方で試す",
         check: host_single_writer,
@@ -565,13 +594,13 @@ pub const RULES: &[Rule] = &[
             Keep { path: HOST_RS, needle: "    pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {\n        let _waker = WakeOnUnwind { host: self };\n        let mut guard = self.lock()?;", why: "with は錠を取る前に巻き戻しの見張りを置く (act か仕事の処理の panic で、既に眠っていた者も起こす。レビュー e7323e7 §3)", broken: "    pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {\n        let mut guard = self.lock()?;" },
             Keep { path: HOST_RS, needle: "    pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {\n        let _waker = WakeOnUnwind { host: self };\n        let mut guard = self.lock()?;", why: "wait_until は錠を取る前に巻き戻しの見張りを置く (done の panic で、ほかに眠っていた者も起こす)", broken: "    pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {\n        let mut guard = self.lock()?;" },
             Keep { path: HOST_RS, needle: "        let _waker = WakeOnUnwind { host: self };\n        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。", why: "work は巻き戻しの見張りを置く (実行器か Personality の panic で、ホストを閉じて全員を起こす)", broken: "        // 番号の誤りはホストの状態と関係が無いので、閉じずに拒む。" },
-            Keep { path: HOST_RS, needle: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.closed = true;\n        }\n        self.host.wake_everyone();", why: "巻き戻しの見張りは、ホストを閉じて (錠が壊れていなければ) 全員を起こす", broken: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.closed = true;\n        }" },
-            Keep { path: HOST_RS, needle: "            Err(fault) => Err(fault),\n        };\n        self.wake_everyone();\n        closed", why: "close は錠を取れなくても全員を起こしてから失敗を返す (レビュー e7323e7 §3)", broken: "            Err(fault) => return Err(fault),\n        };\n        self.wake_everyone();\n        closed" },
+            Keep { path: HOST_RS, needle: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.close();\n        }\n        self.host.wake_everyone();", why: "巻き戻しの見張りは、ホストを閉じて (錠が壊れていなければ) 全員を起こす", broken: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.close();\n        }" },
+            Keep { path: HOST_RS, needle: "        let closed = self.lock().map(|mut guard| State::close(&mut guard));\n        self.wake_everyone();\n        closed", why: "close は錠を取れなくても全員を起こしてから失敗を返す (レビュー e7323e7 §3)", broken: "        let closed = self.lock().map(|mut guard| State::close(&mut guard));\n        closed" },
             Keep { path: "crates/kome-host-std/tests/host.rs", needle: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback, PanicAt::Done, PanicAt::Effect, PanicAt::Executor, PanicAt::Stopped] {", why: "眠ってから panic させる順序で、全ての panic の場所を試す", broken: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback] {" },
             Keep { path: HOST_RS, needle: "            returned = Some(before);\n", why: "実行権を返したことを、返す前の期限と一緒に覚えておく", broken: "" },
             Keep { path: HOST_RS, needle: "            let before = returned.take().unwrap_or_else(|| guard.kernel.next_deadline());\n", why: "期限が変わったかは、実行権を返す前の期限と比べる", broken: "            let before = guard.kernel.next_deadline();\n" },
             Keep { path: HOST_RS, needle: "        self.wake(&guard, before);\n        drop(guard);\n        settled.map(|_| result)", why: "外からの操作の後に、待っている者を起こす", broken: "        drop(guard);\n        settled.map(|_| result)" },
-            Keep { path: HOST_RS, needle: "state.closed || state.kernel.ready_count() != 0 || state.kernel.next_deadline() != before;", why: "眠っている worker は、閉じたとき、貸せるスレッドがあるかもしれないとき、期限が変わったときに起こす", broken: "state.closed || state.kernel.ready_count() != 0;" },
+            Keep { path: HOST_RS, needle: "state.phase != Phase::Open || state.kernel.ready_count() != 0 || state.kernel.next_deadline() != before;", why: "眠っている worker は、閉じたとき、貸せるスレッドがあるかもしれないとき、期限が変わったときに起こす", broken: "state.phase != Phase::Open || state.kernel.ready_count() != 0;" },
             Keep { path: HOST_RS, needle: "        guard.idle = guard.idle.saturating_add(1);\n", why: "眠る worker を、錠の中で数えてから眠らせる", broken: "" },
             Keep { path: HOST_RS, needle: "            guard.watchers = guard.watchers.saturating_add(1);\n", why: "待つ者を、錠の中で数えてから待たせる", broken: "" },
             Keep { path: HOST_RS, needle: "                guard = self.sleep(guard)?;", why: "貸せるスレッドが無ければ、錠を放すのと待ち始めるのを一つの操作で行う", broken: "                drop(guard);\n                guard = self.lock()?;" },
@@ -2212,6 +2241,35 @@ fn run_queue_kept(repo: &Repo, report: &mut Report) {
     }
 }
 
+fn host_failed_final(repo: &Repo, report: &mut Report) {
+    let host = repo.text(HOST_RS);
+    // Personality の呼び口は Live の中に一つずつだけある。ほかの場所から呼べば、Failed を確かめずに呼べる。
+    for (hook, inside) in [
+        ("personality.stopped(", "self.personality.stopped(&mut *self.kernel, &mut *self.contexts, ran)"),
+        ("personality.effect(", "self.personality.effect(&mut *self.kernel, effect)"),
+        ("personality.finished(", "self.personality.finished()"),
+    ] {
+        if host.matches(hook).count() != 1 || !host.contains(inside) {
+            report.add_at(repo, HOST_RS, "struct Live<", format!("Personality の `{hook}` を Live の外から呼んでいる、または Live の中に無い (Failed の後に呼ばない約束を型で守れない)"));
+        }
+    }
+    // 終わりの印は段階 (Phase) だけにする。真偽値の印を足すと、通常の終了と失敗を区別できなくなる。
+    if host.contains("closed: bool") {
+        report.add_at(repo, HOST_RS, "closed: bool", "ホストの終わりを真偽値で持っている。Phase (Open / Closing / Failed) で持つ");
+    }
+    // worker の一周の中で、錠を持ったまま得た失敗は checked で同じ錠の中で確定してから返す。
+    let body = host.split("    fn work_until_closed<").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or("");
+    if body.is_empty() {
+        report.add_at(repo, HOST_RS, "fn work(", "work_until_closed を読めない");
+    }
+    for line in body.lines().filter(|line| !line.trim_start().starts_with("//") && line.contains('?')) {
+        let allowed = ["self.lock()?", "self.sleep(guard)?", "self.settle(&mut guard)?", ".checked("];
+        if !allowed.iter().any(|ok| line.contains(ok)) {
+            report.add_at(repo, HOST_RS, line.trim(), format!("worker が錠の中の失敗を確定せずに返している (`{}`)。state.checked(..) を通す", line.trim()));
+        }
+    }
+}
+
 fn host_single_writer(repo: &Repo, report: &mut Report) {
     let host = repo.text(HOST_RS);
     // 同期の部品は sync.rs だけが選ぶ。ほかの場所が標準のものを直接使うと、Loom から見えない。
@@ -2240,8 +2298,8 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
     }
     let kept = [
         ("            drop(guard);\n            let (permit, context) = run.parts();\n            let stopped = executor.run(permit, context);\n            guard = self.lock()?;\n", "ゲストは錠を放してから実行し、戻ったら取り直す"),
-        ("            let mut run = start_run(&mut state.kernel, permit, &mut state.contexts)?;", "文脈は start_run で取り出す"),
-        ("            let ran = finish_run(&mut state.kernel, run, stopped, &mut state.contexts)?;", "実行権は finish_run で返す"),
+        ("            let started = start_run(&mut state.kernel, permit, &mut state.contexts);\n            let mut run = state.checked(started)?;", "文脈は start_run で取り出す"),
+        ("            let finished = finish_run(&mut state.kernel, run, stopped, &mut state.contexts);\n            let ran = state.checked(finished)?;", "実行権は finish_run で返す"),
     ];
     for (needed, what) in kept {
         if !host.contains(needed) {

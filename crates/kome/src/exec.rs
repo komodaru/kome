@@ -558,7 +558,7 @@ impl<C> NotRun<C> {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 始める所か終える所の理由 @test(a_run_that_cannot_proceed_still_returns_its_permit)
+    /// - 後: 始める所か終える所の理由 @test(run_permit_runs_a_named_thread_and_names_where_it_stopped)
     #[must_use]
     pub const fn error(&self) -> Error {
         match self {
@@ -609,7 +609,7 @@ pub fn run_once<E: Executor>(
 /// # 契約
 /// - 前: なし
 /// - 拒む: `kernel` が貸していない実行権か、`contexts` が別の実行インスタンスの置き場なら (後者は `Foreign`)、何も変えず `NotStarted(Rejected)` で実行権を返す。文脈が無いか、実行器が状況と合わない理由を返せば、実行権を返してスレッドをサービス中にし (終了の要求が保留されていれば終了させて文脈を取り除き)、その失敗を返す @test(a_run_that_cannot_proceed_still_returns_its_permit) @test(a_permit_of_another_kernel_never_runs_and_comes_back_whole)
-/// - 後: 文脈を載せて一度実行し、文脈を戻し、止まった理由で実行権を返して結果を返す。終了したスレッドの文脈は取り除く @test(a_context_follows_its_thread_across_workers)
+/// - 後: 文脈を載せて一度実行し、文脈を戻し、止まった理由で実行権を返して結果を返す。終了したスレッドの文脈は取り除く @test(run_permit_runs_a_named_thread_and_names_where_it_stopped)
 /// - 変える: kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held, contexts.issued
 /// - 失敗: 変えうる kernel.threads, kernel.running, kernel.ready, kernel.seq, kernel.processes, kernel.objects, kernel.due, kernel.effects, kernel.ios, kernel.channels, kernel.channel_bytes, kernel.backings, kernel.backing_bytes, kernel.timers, executor, contexts.slots, contexts.held — `Rejected` の他の失敗では実行権を返し、スレッドをサービス中にしている @test(a_run_that_cannot_proceed_still_returns_its_permit)
 pub fn run_permit<E: Executor>(
