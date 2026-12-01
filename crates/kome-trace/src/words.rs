@@ -287,9 +287,9 @@ pub(crate) fn write_input(tables: &Tables, input: &Input<'_>) -> Option<String> 
         }
         Input::RetainObject(holder, held) => format!("RetainObject {} {}", process(*holder)?, object(*held)?),
         Input::ReleaseObject(holder, held) => format!("ReleaseObject {} {}", process(*holder)?, object(*held)?),
-        Input::Signal(target, op) => match op {
-            SignalOp::Add(count) => format!("Signal {} Add {count}", object(*target)?),
-            SignalOp::Set(count) => format!("Signal {} Set {count}", object(*target)?),
+        Input::Signal(holder, target, op) => match op {
+            SignalOp::Add(count) => format!("Signal {} {} Add {count}", process(*holder)?, object(*target)?),
+            SignalOp::Set(count) => format!("Signal {} {} Set {count}", process(*holder)?, object(*target)?),
         },
         Input::Wait(waiter, targets, mode, deadline, interruptible) => {
             let mut line = format!("Wait {} {} {}", thread(*waiter)?, wait_word(*mode), interruptible_word(*interruptible));
@@ -707,6 +707,7 @@ pub(crate) fn apply_input(
             kernel.apply(input)
         }
         "Signal" => {
+            let holder = w.named('p', &tables.processes)?;
             let object = w.named('o', &tables.objects)?;
             let op = match w.word()? {
                 "Add" => SignalOp::Add(w.number()?),
@@ -714,7 +715,7 @@ pub(crate) fn apply_input(
                 other => return Err(unknown("数の変更", other)),
             };
             w.end()?;
-            kernel.apply(Input::Signal(object, op))
+            kernel.apply(Input::Signal(holder, object, op))
         }
         "Wait" => {
             let thread = w.named('t', &tables.threads)?;

@@ -164,6 +164,14 @@ fn the_generator_reaches_every_quota() {
     assert_eq!(reached, BTreeSet::from(all));
 }
 
+/// 保持していない資源を名指す操作 (待機、数の変更、タイマと I/O の通知先、マッピング) が、
+/// 実際に生成され、`NotHeld` で拒まれるところまで届いていること。
+#[test]
+fn the_generator_names_resources_the_process_does_not_hold() {
+    let reached = (0..200).any(|seed| drive(&noise(seed, 3000)).unwrap().reached.contains("auth:not-held"));
+    assert!(reached, "保持していない資源を名指す操作に届かない");
+}
+
 /// ゲストのアドレスでの読み書きが空回りしていないこと: 書き込み、読み出し、ページの境界をまたぐ
 /// 読み出し、先頭での失敗、範囲の途中での失敗、backend が途中のバイトで失敗する書き込みに到達する。
 #[test]

@@ -13,7 +13,7 @@
 
 use kome::{
     AddrWidth, Contexts, Deadline, Effect, Error, Executor, ExitCode, InstanceId, Instant, Interruptible, Kernel,
-    Limits, ObjectId, PageSize, Ran, RunPermit, SignalMode, SignalOp, SignalSpec, Start, Stop, Stopped, ThreadFate,
+    Limits, ObjectId, PageSize, ProcessId, Ran, RunPermit, SignalMode, SignalOp, SignalSpec, Start, Stop, Stopped, ThreadFate,
     ThreadId, ThreadPhase, TimerId, WaitMode, WaitOutcome, WaitStart, WorkerId,
 };
 use kome_host_std::{Clock, Host, HostFault, Interrupt, Personality, Phase, State};
@@ -126,7 +126,8 @@ impl Town {
             }
             Some(Call::Enter) => kernel.wait(thread, &[self.gate], WaitMode::Any, Deadline::Never, Interruptible::Yes)?,
             Some(Call::Open) => {
-                kernel.signal(self.gate, SignalOp::Set(1))?;
+                let process = kernel.process_of(thread)?;
+                kernel.signal(process, self.gate, SignalOp::Set(1))?;
                 self.seen.insert("call:open");
                 return kernel.continue_thread(thread);
             }
@@ -231,7 +232,7 @@ fn landed(result: Result<Result<(), Error>, HostFault>) -> bool {
     }
 }
 
-fn meddle(host: &Host<Actor, Town>, threads: &[ThreadId], gate: ObjectId, plan: &[Meddle]) -> BTreeSet<&'static str> {
+fn meddle(host: &Host<Actor, Town>, threads: &[ThreadId], (process, gate): (ProcessId, ObjectId), plan: &[Meddle]) -> BTreeSet<&'static str> {
     let mut seen = BTreeSet::new();
     for act in plan {
         thread::yield_now();
@@ -263,12 +264,12 @@ fn meddle(host: &Host<Actor, Town>, threads: &[ThreadId], gate: ObjectId, plan: 
                 }
             }
             Meddle::Open => {
-                landed(host.with(|state| state.kernel.signal(gate, SignalOp::Set(1)).map(|_| ())));
+                landed(host.with(|state| state.kernel.signal(process, gate, SignalOp::Set(1)).map(|_| ())));
             }
         }
     }
     // 最後に必ず門を開ける。門で待つスレッドが、開ける者のいないまま残らないように。
-    landed(host.with(|state| state.kernel.signal(gate, SignalOp::Set(1)).map(|_| ())));
+    landed(host.with(|state| state.kernel.signal(process, gate, SignalOp::Set(1)).map(|_| ())));
     seen
 }
 
@@ -400,7 +401,7 @@ fn storm() -> Told {
     };
     let meddler = {
         let (host, threads) = (host.clone(), threads.clone());
-        thread::spawn(move || meddle(&host, &threads, gate, &plan))
+        thread::spawn(move || meddle(&host, &threads, (process, gate), &plan))
     };
 
     host.wait_until(|state| state.personality().process_exited).unwrap();

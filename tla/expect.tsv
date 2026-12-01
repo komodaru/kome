@@ -43,6 +43,7 @@ ObjectLifeReclaimPinned.cfg	ObjectLife	NoReclaimInUse
 ObjectLifeForgetReclaim.cfg	ObjectLife	NothingLeaks
 ObjectLifeUseAfterReclaim.cfg	ObjectLife	GoneStaysGone
 ObjectLifeNotifyAgain.cfg	ObjectLife	ReclaimsOnce
+ObjectLifeNameUnheld.cfg	ObjectLife	OnlyHoldersName
 ObjectLifeReach.cfg	ObjectLife	ReachHeldByWaiter
 ChannelWait.cfg	ChannelWait	ok
 ChannelWaitSplitLevels.cfg	ChannelWait	Truthful

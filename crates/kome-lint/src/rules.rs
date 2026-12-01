@@ -48,6 +48,8 @@ const DUP_TABLE: &str = "const DUP_ONE: [u32; 24] = [3, 5, 7, 11, 13, 17, 19, 23
 const COVER_SH: &str = "scripts/ci/cover.sh";
 const COVER_RS: &str = "crates/kome-lint/src/cover.rs";
 const ISSUER_GUARD: &str = "if slot.generation != id.generation || slot.issuer != id.issuer {";
+const BACKING_UNCHARGED: &str = "maker.charged.backing_bytes = maker.charged.backing_bytes.checked_sub(len)";
+const CHARGED_AUDITED: &str = "ensure(process.charged == recount, Invariant::ProcessTree,";
 const BENCH_GATE: &str = "docs/bench-gate.tsv";
 const BENCH_LIB: &str = "crates/kome-bench/src/lib.rs";
 const BENCH_SH: &str = "scripts/ci/bench-gate.sh";
@@ -466,6 +468,46 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "holders-name",
+        about: "資源を名指す操作 (待機、数の変更、タイマと I/O の通知先・対象、マッピング、運ぶ) は、名指したプロセスの保持を確かめてから行う。固定を足す関数は can_pin か can_notify を通す (レビュー 38ccff8 §7.3)",
+        check: holders_name,
+        keeps: &[
+            Keep { path: "crates/kome/src/process.rs", needle: "        if self.count_of(id) == 0 { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }", why: "保持を確かめる関数が、保持の数が 0 のときに NotHeld で拒んでいない", broken: "        if self.count_of(id) == u32::MAX { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }" },
+            Keep { path: "crates/kome/src/mem.rs", needle: "                if owner.backings.count_of(backing) == 0 {\n                    return Err(Error::Refused(Refusal::NotHeld));\n                }", why: "map が、保持していない実体のマッピングを拒んでいない", broken: "" },
+            Keep { path: TESTS_RS, needle: "fn only_a_holder_may_name_a_resource() {", why: "保持していない資源を名指す操作の試験が無い", broken: "fn only_holders() {" },
+            Keep { path: SIM_RS, needle: "self.named(process, &[], source.map(|(backing, _)| backing), result.is_ok(), result.as_ref().err())?;", why: "決定的シミュレーションが、マッピングの結果を実体の保持と比べていない", broken: "" },
+            Keep { path: SIM_TESTS_RS, needle: "reached.contains(\"auth:not-held\")", why: "決定的シミュレーションが、保持していない資源を名指して拒まれるところへ届くことを確かめていない", broken: "reached.contains(\"auth\")" },
+            Keep { path: "tla/ObjectLife.tla", needle: "    /\\ alive[p] /\\ (holds[p] > 0 \\/ NameUnheld)", why: "TLA+ のモデルが、名指す操作に保持を求めていない", broken: "    /\\ alive[p]" },
+            Keep { path: EXPECT, needle: "ObjectLifeNameUnheld.cfg\tObjectLife\tOnlyHoldersName", why: "保持の確かめを外した変種で反例が出ることを確かめていない", broken: "" },
+        ],
+        breaks: &[
+            |repo| repo.edit(OBJECT_RS, |text| text.replacen("        self.processes.find(process, &self.lineage)?.objects.require(object)?;\n        entry.pins", "        entry.pins", 1)),
+            |repo| repo.edit(OBJECT_RS, |text| text.replacen("        self.processes.find(process, &self.lineage)?.objects.require(object)?;\n        if entry.driven {", "        self.processes.find(process, &self.lineage)?;\n        if entry.driven {", 1)),
+            |repo| repo.edit(TIMER_RS, |text| text.replacen("        self.can_notify(process, object, 1)?;\n", "", 1)),
+            |repo| repo.edit(IPC_RS, |text| text.replacen("                self.can_pin(process, object, 1)?;\n", "", 1)),
+            |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_for_host(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.pin(object)\n    }\n}"),
+            |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_quietly(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?.add_pin()\n    }\n}"),
+        ],
+    },
+    Rule {
+        id: "hot-paths",
+        about: "よく通る道の手数を、大きさに比例させない・要素ごとに回さない: 待機列は両端キューで先頭から外し、起こした待機の残りは一箇所だけ見る。通信路の中身は切れ目ごとに一括で写す。割り当ての確認はプロセスの記録で行う (レビュー 38ccff8 §P3-§P6)",
+        check: hot_paths,
+        keeps: &[
+            Keep { path: OBJECT_RS, needle: "    pub(crate) waiters: Queue<ThreadId>,", why: "待機列が両端キューでない (先頭から外すたびに列の全体を動かすと、一度に起きる待機者の数の二乗になる)", broken: "    pub(crate) waiters: List<ThreadId>," },
+            Keep { path: "crates/kome/src/store.rs", needle: "        if self.items.front().is_some_and(&matches) {\n            return self.items.pop_front();\n        }", why: "両端キューの先頭を外す安い道が無い", broken: "" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "let listed = self.objects.get(object).is_some_and(|o| o.waiters.get(at) == Some(&thread));", why: "起こした待機が残っていないかを、列の全体を見て確かめている (二乗の手数)", broken: "let listed = self.objects.get(object).is_some_and(|o| o.waiters.iter().any(|w| *w == thread));" },
+            Keep { path: "crates/kome/src/store.rs", needle: "        let (front, back) = self.items.as_slices();", why: "通信路の中身を、切れ目ごとの一括の写しで取り出していない", broken: "" },
+            Keep { path: "crates/kome/src/store.rs", needle: "        self.items.extend(values);\n", why: "通信路へ足す中身を、要素ごとの反復で写している", broken: "        self.items.extend(values.iter().copied());\n" },
+            Keep { path: "crates/kome/src/store.rs", needle: "    fn draining_copies_the_front_in_order_even_across_the_wrap() {", why: "環状の端をまたぐ取り出しの試験が無い", broken: "    fn drain_wrap() {" },
+            Keep { path: BENCH_RS, needle: "\"待機者 1024 本を通知一回で起こす\"", why: "多くの待機者を一度に起こす手数を測り、二乗に戻る退行を判定で捕まえる", broken: "\"待機者を起こす\"" },
+        ],
+        breaks: &[
+            |repo| repo.edit("crates/kome/src/store.rs", |text| text.replacen("        let moved = out.len().min(self.items.len());\n", "        let moved = out.len().min(self.items.len());\n        for (slot, value) in out.iter_mut().zip(self.items.iter()) {\n            *slot = *value;\n        }\n", 1)),
+            |repo| repo.edit("crates/kome/src/wait.rs", |text| text.replacen("                Some(outcome) => {\n", "                Some(outcome) => {\n                    let _seen = self.objects.get(object).is_some_and(|o| o.waiters.iter().any(|w| *w == thread));\n", 1)),
+        ],
+    },
+    Rule {
         id: "process-quota",
         about: "プロセスごとの上限を見る箇所は、プロセスへの割り当て (Quota) も見る",
         check: process_quota,
@@ -488,10 +530,11 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("total <= owner.quota.mapped_bytes()", "total <= u64::MAX")),
             |repo| repo.edit("crates/kome/src/audit.rs", |text| text.replace("space.backed == space.count_mapped_bytes()", "space.backed == space.backed")),
             |repo| repo.edit("crates/kome/src/process.rs", |text| text.replace("self.limits.holdings().min(quota)", "self.limits.holdings()")),
-            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("is_none_or(|charged| charged > quota)", "is_none_or(|charged| charged > u64::MAX)")),
-            |repo| repo.edit(IPC_RS, |text| text.replace("let quota = self.alive(process)?.quota.channel_bytes();", "let quota = u64::MAX;")),
-            |repo| repo.edit(TIMER_RS, |text| text.replace(">= usize::try_from(quota).unwrap_or(usize::MAX) {", ">= usize::MAX {")),
-            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("backing.owner == process)", "true)")),
+            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("*charged <= owner.quota.backing_bytes()", "*charged <= u64::MAX")),
+            |repo| repo.edit(IPC_RS, |text| text.replace("*charged <= owner.quota.channel_bytes()", "*charged <= u64::MAX")),
+            |repo| repo.edit(TIMER_RS, |text| text.replace("*charged <= owner.quota.timers()", "*charged <= u32::MAX")),
+            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace(BACKING_UNCHARGED, "maker.charged.backing_bytes = maker.charged.backing_bytes.checked_sub(0)")),
+            |repo| repo.edit("crates/kome/src/audit.rs", |text| text.replace(CHARGED_AUDITED, "ensure(process.charged == process.charged || recount == recount, Invariant::ProcessTree,")),
         ],
     },
     Rule {
@@ -1153,7 +1196,7 @@ pub const RULES: &[Rule] = &[
             // 名前と違う操作を呼ぶ。
             |repo| repo.edit(crate::frames::SIM_RS, |text| text.replacen("self.quiet(\"set_quota\", |k| k.set_quota(", "self.quiet(\"set_priority\", |k| k.set_quota(", 1)),
             // 表に無い操作を照合つきで呼ぶ、照合しない操作が表にある。
-            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("    Frame { op: \"drop_timer\", changes: &[\"timers\", \"due\", \"objects\", \"effects\"] },\n", "", 1)),
+            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("    Frame { op: \"drop_timer\", changes: &[\"timers\", \"due\", \"objects\", \"effects\", \"processes\"] },\n", "", 1)),
         ],
     },
     Rule {
@@ -2954,6 +2997,31 @@ fn backend_boundary(repo: &Repo, report: &mut Report) {
     }
 }
 
+fn hot_paths(repo: &Repo, report: &mut Report) {
+    // 待機を確定する道 (settle) と通信路の取り出し (drain_into) は、列の全体や要素ごとの反復をしない。
+    for (path, function, banned, why) in [
+        ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", ".waiters.iter()", "待機を確定する道が待機列の全体を見ている (一度に起きる待機者の数の二乗になる)"),
+        ("crates/kome/src/store.rs", "    pub(crate) fn drain_into(", "for (slot, value)", "通信路の中身を要素ごとに写している"),
+    ] {
+        let text = repo.text(path);
+        let Some(start) = text.find(function) else {
+            report.add(path, 1, format!("`{}` が見つからない", function.trim()));
+            continue;
+        };
+        let body = text.get(start..).and_then(|rest| rest.find("\n    }\n").and_then(|end| rest.get(..end))).unwrap_or("");
+        if body.contains(banned) {
+            report.add_at(repo, path, function, why);
+        }
+    }
+}
+
+fn holders_name(repo: &Repo, report: &mut Report) {
+    let files: Vec<(&str, &str)> = kernel_files(repo).collect();
+    for (path, line, message) in crate::holders::check(&files) {
+        report.add(&path, line, message);
+    }
+}
+
 fn process_quota(repo: &Repo, report: &mut Report) {
     let process_rs = "crates/kome/src/process.rs";
     // 状態全体の上限のうち、プロセスごとに数えるものは、割り当てと合わせる関数を通してだけ読む。
@@ -2979,11 +3047,13 @@ fn process_quota(repo: &Repo, report: &mut Report) {
         ("crates/kome/src/thread.rs", ">= u64::from(owner.quota.threads()) {", "create_thread が、スレッドの数の割り当てを見ていない"),
         (IO_RS, "if ios > owner.quota.ios() {", "prepare_io が、I/O 要求の数の割り当てを見ていない"),
         ("crates/kome/src/mem.rs", "total <= owner.quota.mapped_bytes()", "map が、実体つきのバイト数の割り当てを見ていない"),
-        ("crates/kome/src/mem.rs", "let quota = self.alive(process)?.quota.backing_bytes();\n        if self.backing_bytes_of(process).checked_add(len).is_none_or(|charged| charged > quota) {", "create_backing が、作った実体の長さの割り当てを見ていない (レビュー 38ccff8 §S1)"),
-        (IPC_RS, "let quota = self.alive(process)?.quota.channel_bytes();\n        if self.channel_bytes_of(process).checked_add(capacity).is_none_or(|charged| charged > quota) {", "create_channel が、作った通信路の容量の割り当てを見ていない (レビュー 38ccff8 §S1)"),
-        (TIMER_RS, "if self.timers.iter().filter(|(_, timer)| timer.process == process).count() >= usize::try_from(quota).unwrap_or(usize::MAX) {", "create_timer が、タイマの数の割り当てを見ていない (レビュー 38ccff8 §S1)"),
-        ("crates/kome/src/mem.rs", "self.backings.iter().filter(|(_, backing)| backing.owner == process)", "作った実体の長さを、作ったプロセスで数えていない"),
-        (IPC_RS, "self.channels.iter().filter(|(_, channel)| channel.owner == process)", "作った通信路の容量を、作ったプロセスで数えていない"),
+        (TIMER_RS, "let charged = owner.charged.timers.checked_add(1).filter(|charged| *charged <= owner.quota.timers());", "create_timer が、タイマの数の割り当てを見ていない (レビュー 38ccff8 §S1)"),
+        ("crates/kome/src/mem.rs", "let charged = owner.charged.backing_bytes.checked_add(len).filter(|charged| *charged <= owner.quota.backing_bytes());", "create_backing が、作った実体の長さの割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
+        (IPC_RS, "let charged = owner.charged.channel_bytes.checked_add(capacity).filter(|charged| *charged <= owner.quota.channel_bytes());", "create_channel が、作った通信路の容量の割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
+        (TIMER_RS, "maker.charged.timers = maker.charged.timers.checked_sub(1)", "タイマを消すときに、作ったプロセスの記録から引いていない"),
+        ("crates/kome/src/mem.rs", BACKING_UNCHARGED, "実体を回収するときに、作ったプロセスの記録から引いていない"),
+        (IPC_RS, "maker.charged.channel_bytes = maker.charged.channel_bytes.checked_sub(capacity)", "通信路を回収するときに、作ったプロセスの記録から引いていない"),
+        ("crates/kome/src/audit.rs", CHARGED_AUDITED, "監査が、プロセスが作った資源の量の記録を、表から数え直した値と比べていない"),
         (TESTS_RS, "fn a_quota_bounds_the_timers_and_bytes_a_process_creates() {", "タイマ・実体の長さ・通信路の容量の割り当ての試験が無い"),
         ("crates/kome/src/audit.rs", "space.backed == space.count_mapped_bytes()", "監査が、空間の持つ実体つきのバイト数を、表から数え直した値と比べていない"),
     ];

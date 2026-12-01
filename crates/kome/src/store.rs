@@ -362,6 +362,18 @@ impl<T> Queue<T> {
         self.items.try_reserve(extra).map_err(|_| Error::Exhausted(Resource::HostMemory))
     }
 
+    /// 後から `extra` 個を確保せずに末尾へ足せるだけの容量を取る。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
+    /// - 後: 容量が長さ + `extra` 以上。要素は変わらない @test(a_queue_keeps_its_order_when_the_front_and_the_middle_leave)
+    /// - 変える: self.items @capacity
+    /// - 失敗: 何も変えない
+    pub(crate) fn reserve(&mut self, extra: usize) -> Result<(), Error> {
+        self.items.try_reserve(extra).map_err(|_| Error::Exhausted(Resource::HostMemory))
+    }
+
     /// 確保済みの容量。検査が、予約した容量が残っていることを確かめるのに使う。
     ///
     /// # 契約
@@ -392,6 +404,18 @@ impl<T> Queue<T> {
         } else {
             Err(value)
         }
+    }
+
+    /// 前もって [`Queue::reserve`] で取った容量へ、末尾に足す。容量が無いのは内部の障害。
+    ///
+    /// # 契約
+    /// - 前: [`Queue::reserve`] で容量を取ってある @caller
+    /// - 拒む: 容量が無ければ `Broken(owner)` で、何も足さない
+    /// - 後: `value` が末尾に一つ増える。確保しない @test(a_queue_keeps_its_order_when_the_front_and_the_middle_leave)
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない
+    pub(crate) fn push_reserved(&mut self, value: T, owner: Invariant) -> Result<(), Error> {
+        self.push_back_within(value).map_err(|_| Error::Broken(owner))
     }
 
     /// # 契約
@@ -444,6 +468,11 @@ impl<T> Queue<T> {
     /// - 変える: self.items
     /// - 失敗: 何も変えない @test(remove_first_keeps_the_order_of_the_rest)
     pub(crate) fn remove_first(&mut self, matches: impl Fn(&T) -> bool) -> Option<T> {
+        // 先頭は待機列で最もよく外れる位置で、二つに分かれた中身を順に見る道と `VecDeque::remove` の
+        // 一般の道を通らずに済ませる。
+        if self.items.front().is_some_and(&matches) {
+            return self.items.pop_front();
+        }
         let at = self.items.iter().position(matches)?;
         self.items.remove(at)
     }
@@ -463,7 +492,8 @@ impl<T: Copy> Queue<T> {
         if after > self.items.capacity() {
             return Err(());
         }
-        self.items.extend(values.iter().copied());
+        // 要素ごとの反復ではなく、切れ目ごとの一括の写しにする (レビュー 38ccff8 §P6)。
+        self.items.extend(values);
         Ok(())
     }
 
@@ -474,10 +504,16 @@ impl<T: Copy> Queue<T> {
     /// - 後: 先頭の `min(len, out.len())` 個を順に `out` の先頭へ写して取り除き、その数を返す。確保しない
     /// - 変える: out, self.items
     pub(crate) fn drain_into(&mut self, out: &mut [T]) -> usize {
-        let mut moved = 0usize;
-        for (slot, value) in out.iter_mut().zip(self.items.iter()) {
-            *slot = *value;
-            moved = moved.saturating_add(1);
+        // 中身は環状の容量の二つの切れ目にある。要素ごとに写さず、切れ目ごとに一括で写す (レビュー 38ccff8 §P6)。
+        let moved = out.len().min(self.items.len());
+        let (front, back) = self.items.as_slices();
+        let from_front = moved.min(front.len());
+        let from_back = moved.saturating_sub(from_front);
+        if let (Some(to), Some(from)) = (out.get_mut(..from_front), front.get(..from_front)) {
+            to.copy_from_slice(from);
+        }
+        if let (Some(to), Some(from)) = (out.get_mut(from_front..moved), back.get(..from_back)) {
+            to.copy_from_slice(from);
         }
         self.items.drain(..moved);
         moved
@@ -610,5 +646,66 @@ mod tests {
                 assert_eq!(queue.capacity(), capacity, "外しても確保は変わらない");
             }
         }
+    }
+
+    /// 中身が環状の容量の端をまたいでいても、先頭から順に写して取り除く。容量 8 の列で、先頭の位置
+    /// (0..8)、長さ (0..=8)、写し先の大きさ (0..=9) の全ての組で、要素ごとのモデルと比べる。
+    #[test]
+    fn draining_copies_the_front_in_order_even_across_the_wrap() {
+        for start in 0usize..8 {
+            for len in 0usize..=8 {
+                for room in 0usize..=9 {
+                    let mut queue: Queue<u8> = Queue::new();
+                    queue.reserve_total(8).unwrap();
+                    let capacity = queue.capacity();
+                    // 先頭を `start` だけ進めて、中身が端をまたぐようにする。
+                    let filler = vec![0xEEu8; start.min(capacity)];
+                    queue.extend_within(&filler).unwrap();
+                    let mut skipped = [0u8; 8];
+                    assert_eq!(queue.drain_into(&mut skipped[..filler.len()]), filler.len());
+                    let values: Vec<u8> = (0..len).map(|at| u8::try_from(at).unwrap() + 1).collect();
+                    queue.extend_within(&values).unwrap();
+                    let mut out = vec![0u8; room];
+                    let moved = queue.drain_into(&mut out);
+                    let expected = len.min(room);
+                    assert_eq!(moved, expected);
+                    assert_eq!(out.get(..moved), values.get(..moved));
+                    assert!(out.iter().skip(moved).all(|byte| *byte == 0), "写した数の後ろを書き換えた");
+                    assert_eq!(queue.iter().copied().collect::<Vec<u8>>(), values.get(moved..).unwrap().to_vec());
+                    assert_eq!(queue.capacity(), capacity, "取り出しで確保が変わった");
+                }
+            }
+        }
+    }
+
+    /// 待機列の使い方: 前もって容量を取り、末尾へ足し、先頭か途中から外す。どの順で外しても、残りは
+    /// 足した順のままで、外した後に容量を取り直さなくても、外した数だけ確保せずに足せる。
+    #[test]
+    fn a_queue_keeps_its_order_when_the_front_and_the_middle_leave() {
+        for leave in 0u32..64 {
+            let mut queue: Queue<u32> = Queue::new();
+            let mut model: Vec<u32> = Vec::new();
+            for value in 0..6 {
+                queue.reserve(1).unwrap();
+                queue.push_reserved(value, Invariant::WaitOnce).unwrap();
+                model.push(value);
+            }
+            // `leave` の各ビットが立っている値を、先頭から順に外す。
+            for value in 0..6 {
+                if leave & (1 << value) != 0 {
+                    assert_eq!(queue.remove_first(|item| *item == value), Some(value));
+                    model.retain(|item| *item != value);
+                }
+            }
+            assert_eq!(queue.iter().copied().collect::<Vec<u32>>(), model);
+            let capacity = queue.capacity();
+            for value in 0..6usize.saturating_sub(model.len()) {
+                queue.push_reserved(u32::try_from(value).unwrap() + 10, Invariant::WaitOnce).unwrap();
+            }
+            assert_eq!(queue.capacity(), capacity, "外した分は確保せずに足せる");
+        }
+        let mut empty: Queue<u32> = Queue::new();
+        assert_eq!(empty.push_reserved(1, Invariant::WaitOnce), Err(Error::Broken(Invariant::WaitOnce)));
+        assert!(empty.is_empty());
     }
 }

@@ -470,10 +470,9 @@ impl Kernel {
             .filter(|total| *total <= self.limits.backing_bytes())
             .ok_or(Error::Exhausted(Resource::BackingBytes))?;
         let limit = self.holdings_limit(process);
-        let quota = self.alive(process)?.quota.backing_bytes();
-        if self.backing_bytes_of(process).checked_add(len).is_none_or(|charged| charged > quota) {
-            return Err(Error::Exhausted(Resource::BackingBytes));
-        }
+        let owner = self.alive(process)?;
+        let charged = owner.charged.backing_bytes.checked_add(len).filter(|charged| *charged <= owner.quota.backing_bytes());
+        let charged = charged.ok_or(Error::Exhausted(Resource::BackingBytes))?;
         let owner = self.alive_mut(process)?;
         owner.backings.room_for_new(limit)?;
         self.backings.reserve()?;
@@ -481,6 +480,7 @@ impl Kernel {
         let backing = self.backings.insert_reserved(Backing { len, owner: process, holds: 1, maps: 0, limbo: 0, transit: 0 })?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.backings.add_new(backing)?;
+        owner.charged.backing_bytes = charged;
         self.backing_bytes = total;
         Ok(backing)
     }
@@ -550,7 +550,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。範囲が揃っていないか幅を超えれば `Refused(Misaligned)`/`Refused(OutOfSpace)`、重なれば `Refused(Overlap)`。実体が無ければ `Stale`/`Foreign`、位置が揃っていなければ `Refused(Misaligned)`、実体を超えれば `Refused(BeyondBacking)`。マッピングの数・実体の参照・対応づけのバイト数・世代が尽きれば `Exhausted(..)` @test(map_refuses_bad_placements_without_changing_state) @test(a_mapping_must_end_inside_its_backing)
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。範囲が揃っていないか幅を超えれば `Refused(Misaligned)`/`Refused(OutOfSpace)`、重なれば `Refused(Overlap)`。実体が無ければ `Stale`/`Foreign`、`process` が実体を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)、位置が揃っていなければ `Refused(Misaligned)`、実体を超えれば `Refused(BeyondBacking)`。マッピングの数・実体の参照・対応づけのバイト数・世代が尽きれば `Exhausted(..)` @test(map_refuses_bad_placements_without_changing_state) @test(a_mapping_must_end_inside_its_backing)
     /// - 後: 空いた範囲にマッピングが入り、世代が一つ進んで返る。予約だけなら権限は `NONE` @test(translate_follows_mappings_and_reports_the_first_fault) @test(the_map_generation_counts_changes)
     /// - 変える: self.processes, self.backings
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(map_refuses_bad_placements_without_changing_state)
@@ -577,6 +577,10 @@ impl Kernel {
             MapSource::Reserved => (Prot::NONE, None),
             MapSource::Backing { backing, offset } => {
                 let entry = self.backings.find(backing, &self.lineage)?;
+                // 写すプロセスが実体を保持していること。別のプロセスへ写すときは、先にそのプロセスに保持させる。
+                if owner.backings.count_of(backing) == 0 {
+                    return Err(Error::Refused(Refusal::NotHeld));
+                }
                 if !space.page.divides(offset.get()) {
                     return Err(Error::Refused(Refusal::Misaligned));
                 }
@@ -1121,14 +1125,16 @@ impl Kernel {
         }
     }
 
-    /// `process` が作り、まだ回収されていない実体の長さの合計 (割り当て [`crate::Quota::backing_bytes`] に
-    /// 数える量)。数え直すので、手数は実体の数に比例する (作るときだけ通る)。
+    /// `process` が持つ `backing` の保持の数。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: `process` が作った生きている実体の長さの合計 (溢れれば `u64::MAX`) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
-    pub(crate) fn backing_bytes_of(&self, process: ProcessId) -> u64 {
-        self.backings.iter().filter(|(_, backing)| backing.owner == process).fold(0u64, |total, (_, backing)| total.saturating_add(backing.len))
+    /// - 拒む: `process` か `backing` が生きていなければ `Stale`/`Foreign`
+    /// - 後: `process` が持つ `backing` の保持の数 (持っていなければ 0) @test(only_a_holder_may_name_a_resource)
+    /// - 順序: なし
+    pub fn backing_holds(&self, process: ProcessId, backing: BackingId) -> Result<u32, Error> {
+        self.backings.find(backing, &self.lineage)?;
+        Ok(self.processes.find(process, &self.lineage)?.backings.count_of(backing))
     }
 
     /// 保持を一つ外す。プロセス側の記録は呼び出し側が既に減らしている。
@@ -1137,7 +1143,7 @@ impl Kernel {
     /// - 前: プロセス側の保持の記録は呼んだ側が減らしてある
     /// - 拒む: 実体が無いか保持が 0 なら `Broken(MemBackingAlive)`
     /// - 後: 保持が一つ減り、使われなくなった実体は回収される @test(a_mapped_backing_outlives_its_last_hold)
-    /// - 変える: self.backings, self.backing_bytes, self.effects
+    /// - 変える: self.backings, self.backing_bytes, self.effects, self.processes
     /// - 失敗: 何も変えない
     /// - 不変: 使用中の実体を解放しない @inv(MEM-1)
     pub(crate) fn drop_backing_hold(&mut self, backing: BackingId) -> Result<(), Error> {
@@ -1150,7 +1156,7 @@ impl Kernel {
     /// - 前: なし
     /// - 拒む: 実体が無いか合計が食い違えば `Broken(MemBackingAlive)`
     /// - 後: 保持・マッピング・保留・運ばれている保持が全て 0 なら記録を消して `BackingReclaimed` を出し、そうでなければ何もしない @test(a_mapped_backing_outlives_its_last_hold)
-    /// - 変える: self.backings, self.backing_bytes, self.effects
+    /// - 変える: self.backings, self.backing_bytes, self.effects, self.processes
     /// - 失敗: 何も変えない
     /// - 不変: 使用中の実体を解放せず、回収の通知は一度だけ @inv(MEM-1) @inv(FX-1)
     pub(crate) fn reclaim_backing_if_unused(&mut self, backing: BackingId) -> Result<(), Error> {
@@ -1158,9 +1164,12 @@ impl Kernel {
         if entry.holds != 0 || entry.maps != 0 || entry.limbo != 0 || entry.transit != 0 {
             return Ok(());
         }
-        let len = entry.len;
+        let (len, maker) = (entry.len, entry.owner);
         self.backings.remove(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
         self.backing_bytes = self.backing_bytes.checked_sub(len).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+        if let Some(maker) = self.processes.get_mut(maker) {
+            maker.charged.backing_bytes = maker.charged.backing_bytes.checked_sub(len).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+        }
         self.effects.emit(Effect::BackingReclaimed { backing })
     }
 }

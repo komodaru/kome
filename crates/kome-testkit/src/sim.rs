@@ -381,6 +381,30 @@ impl Sim {
         process.zip(other)
     }
 
+    /// 資源を選び、それを保持するプロセスを選ぶことが多い (保持しないプロセスも選ぶ。拒否の道を通すため)。
+    fn holder_of(&self, r: &mut Reader<'_>, fits: impl Fn(&ObjectId) -> bool) -> Option<(ProcessId, ObjectId)> {
+        let object = r.prefer(&self.objects, fits)?;
+        let process = r.prefer(&self.processes, |process| self.k.object_holds(*process, object).is_ok_and(|held| held > 0))?;
+        Some((process, object))
+    }
+
+    /// 資源を名指した操作の結果が、保持に合っているか: 保持しない資源を名指して受理されたら誤り、
+    /// 全て保持しているのに `NotHeld` で拒まれたら誤り (レビュー 38ccff8 §7.3)。保持は操作で変わらない。
+    fn named(&mut self, process: ProcessId, objects: &[ObjectId], backing: Option<BackingId>, accepted: bool, refusal: Option<&Error>) -> Result<(), String> {
+        let object_held = |object: &ObjectId| self.k.object_holds(process, *object).is_ok_and(|held| held > 0);
+        let all = objects.iter().all(object_held) && backing.is_none_or(|backing| self.k.backing_holds(process, backing).is_ok_and(|held| held > 0));
+        if accepted && !all {
+            return Err(format!("保持していない資源を名指した操作を受理した: {process:?} {objects:?} {backing:?}"));
+        }
+        if let Some(Error::Refused(Refusal::NotHeld)) = refusal {
+            if all {
+                return Err(format!("保持している資源を名指した操作を NotHeld で拒んだ: {process:?} {objects:?} {backing:?}"));
+            }
+            self.reached.insert("auth:not-held");
+        }
+        Ok(())
+    }
+
     /// プロセスと、ページの範囲 (最初のページと数) を選ぶ。
     fn process_and_pages(&self, r: &mut Reader<'_>) -> Option<(ProcessId, u64, u64)> {
         let process = r.prefer(&self.processes, self.alive())?;
@@ -1278,9 +1302,11 @@ impl Sim {
                 done(self.quiet("release_object", |k| k.release_object(process, object)))
             }
             14 | 15 => {
-                let Some(object) = r.prefer(&self.objects, self.exists()) else { return Ok(Outcome::Skipped) };
+                let Some((process, object)) = self.holder_of(r, self.exists()) else { return Ok(Outcome::Skipped) };
                 let op = if r.flag() { SignalOp::Add(r.below(3)) } else { SignalOp::Set(r.below(4)) };
-                match self.quiet("signal", |k| k.signal(object, op)) {
+                let signalled = self.quiet("signal", |k| k.signal(process, object, op));
+                self.named(process, &[object], None, signalled.is_ok(), signalled.as_ref().err())?;
+                match signalled {
                     Ok(previous) => {
                         if let Some(count) = self.counted.get_mut(&object) {
                             *count = match op {
@@ -1295,9 +1321,11 @@ impl Sim {
             }
             16..=18 => {
                 let Some(thread) = r.prefer(&self.threads, self.in_phase(ThreadPhase::Servicing)) else { return Ok(Outcome::Skipped) };
+                let holder = self.k.process_of(thread).ok();
                 let mut targets = Vec::new();
                 for _ in 0..r.below(4) {
-                    targets.extend(r.prefer(&self.objects, self.exists()));
+                    let held = |object: &ObjectId| self.k.signal_count(*object).is_ok() && holder.is_some_and(|process| self.k.object_holds(process, *object).is_ok_and(|held| held > 0));
+                    targets.extend(r.prefer(&self.objects, held));
                 }
                 let mode = if r.flag() { WaitMode::All } else { WaitMode::Any };
                 let now = self.k.now().nanos();
@@ -1307,7 +1335,15 @@ impl Sim {
                     _ => Deadline::At(Instant::from_nanos(now.saturating_add(r.below(5).saturating_mul(40)))),
                 };
                 let interruptible = if r.flag() { Interruptible::Yes } else { Interruptible::No };
-                match self.loud("wait", |k| k.wait(thread, &targets, mode, deadline, interruptible)) {
+                let waited = self.loud("wait", |k| k.wait(thread, &targets, mode, deadline, interruptible));
+                if let Some(process) = holder {
+                    // 重なった対象と、上限を超える数の対象は、保持より先に拒む。
+                    let distinct = targets.iter().enumerate().all(|(at, target)| !targets.iter().take(at).any(|earlier| earlier == target));
+                    if distinct && wide(targets.len())? <= u64::from(limits().wait_targets()) {
+                        self.named(process, &targets, None, waited.is_ok(), waited.as_ref().err())?;
+                    }
+                }
+                match waited {
                     Ok(WaitStart::Done(outcome)) => {
                         self.consumed(&Waiting { targets, mode, deadline }, outcome)?;
                         Outcome::Accepted
@@ -1333,12 +1369,13 @@ impl Sim {
                 }
             }
             20 => {
-                let Some((process, object)) = self.holder_and(r, &self.objects, self.exists()) else { return Ok(Outcome::Skipped) };
+                let Some((process, object)) = self.holder_of(r, self.exists()) else { return Ok(Outcome::Skipped) };
                 let mine = self.timer_owner.values().filter(|owner| **owner == process).count();
                 let after = (wide(mine)?.saturating_add(1), u64::from(self.share(process).timers));
                 let total = (wide(self.timer_owner.len())?.saturating_add(1), u64::from(limits().timers()));
                 let made = self.loud("create_timer", |k| k.create_timer(process, object));
                 self.within_shared(made.map(|_| ()), Resource::Timers, after, total, "quota:timers")?;
+                self.named(process, &[object], None, made.is_ok(), made.as_ref().err())?;
                 match made {
                     Ok(timer) => {
                         self.timer_owner.insert(timer, process);
@@ -1422,6 +1459,8 @@ impl Sim {
                 let after = u64::try_from(live).map_err(|e| e.to_string())?.saturating_add(1);
                 let made = self.loud("prepare_io", |k| k.prepare_io(process, links));
                 self.within(made.map(|_| ()), Resource::ProcessIos, after, u64::from(self.share(process).ios), "quota:ios")?;
+                let named: Vec<ObjectId> = target.into_iter().chain(notify).collect();
+                self.named(process, &named, None, made.is_ok(), made.as_ref().err())?;
                 match made {
                     Ok(io) => {
                         self.ios.push(io);
@@ -1620,8 +1659,11 @@ impl Sim {
                 }
             }
             41..=43 => {
-                let Some((process, first, count)) = self.process_and_pages(r) else { return Ok(Outcome::Skipped) };
                 let source = if r.below(3) == 0 { None } else { r.prefer(&self.backings, self.backed()).map(|b| (b, r.below(3).saturating_mul(PAGE))) };
+                // 実体を名指すときは、それを保持するプロセスを選ぶことが多い (保持しないプロセスも選ぶ。拒否の道を通すため)。
+                let held = |process: &ProcessId| source.is_none_or(|(backing, _)| self.k.backing_holds(*process, backing).is_ok_and(|held| held > 0));
+                let Some(process) = r.prefer(&self.processes, |process| self.alive()(process) && held(process)) else { return Ok(Outcome::Skipped) };
+                let (first, count) = (r.below(PAGES), r.below(4).saturating_add(1));
                 let perm = Perm::from_bits(r.byte() & 7);
                 let prot = prot_of(perm);
                 let map_source = match source {
@@ -1632,6 +1674,7 @@ impl Sim {
                 let overlap = self.spaces.get(&process).is_some_and(|space| space.any(first, count));
                 let count_before = self.k.mapping_count(process).ok();
                 let result = map_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, map_source, prot);
+                self.named(process, &[], source.map(|(backing, _)| backing), result.is_ok(), result.as_ref().err())?;
                 self.mappings_within(process, count_before, result.map(|_| ()), |k| k.map(process, range, map_source, prot).map(|_| ()))?;
                 if source.is_some() {
                     let used = self.spaces.get(&process).map_or(0, Pages::backed_pages);

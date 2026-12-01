@@ -77,8 +77,36 @@ fn waiting(bench: &Bench) {
     bench.measure("待機を始めて通知で起こす", || {
         let started = must(k.wait(thread, &[object], WaitMode::Any, Deadline::Never, Interruptible::No));
         assert_eq!(started, WaitStart::Blocked);
-        must(k.signal(object, SignalOp::Add(1)));
+        must(k.signal(p, object, SignalOp::Add(1)));
         some(k.poll_effect())
+    });
+}
+
+/// 一つの資源を待つスレッドが多いとき。通知一回で全員が起きる手数は、待機者の数に比例しなければならない
+/// (二乗にならない)。一回の測定で、全員が待機を始め、通知一回で起き、数を戻す。
+fn crowded_wait(bench: &Bench) {
+    const WAITERS: usize = 1024;
+    let (mut k, p) = kernel();
+    let gate = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
+    let mut waiters = Vec::with_capacity(WAITERS);
+    for _ in 0..WAITERS {
+        let (thread, _) = must(k.create_thread(p, Start::Ready));
+        let permit = some(must(k.grant(W0)));
+        must(k.relinquish(permit, Stop::Trap, Budget::new(0)).map_err(|refused| refused.error()));
+        waiters.push(thread);
+    }
+    bench.measure("待機者 1024 本を通知一回で起こす", || {
+        for thread in &waiters {
+            let started = must(k.wait(*thread, &[gate], WaitMode::Any, Deadline::Never, Interruptible::No));
+            assert_eq!(started, WaitStart::Blocked);
+        }
+        must(k.signal(p, gate, SignalOp::Set(1)));
+        let mut woken = 0usize;
+        while k.poll_effect().is_some() {
+            woken = woken.saturating_add(1);
+        }
+        assert_eq!(woken, WAITERS);
+        must(k.signal(p, gate, SignalOp::Set(0)))
     });
 }
 
@@ -158,7 +186,7 @@ fn timers(bench: &Bench) {
         let advanced = must(k.advance(Instant::from_nanos(now)));
         assert!(!advanced.more() && advanced.fired() == 1);
         while k.poll_effect().is_some() {}
-        must(k.signal(object, SignalOp::Set(0)))
+        must(k.signal(p, object, SignalOp::Set(0)))
     });
 }
 
@@ -251,6 +279,7 @@ fn main() {
     let bench = Bench::from_args(Allocations { enter: kome_noalloc::enter, leave: kome_noalloc::leave, count: kome_noalloc::count });
     scheduling(&bench);
     waiting(&bench);
+    crowded_wait(&bench);
     channels(&bench);
     memory(&bench);
     timers(&bench);

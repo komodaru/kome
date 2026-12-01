@@ -2,7 +2,8 @@
 (* 一つの資源の寿命: プロセスの保持、kome 自身の固定 (待機、I/O 要求)、破棄。
 
    プロセス P が資源を作って保持する。別のプロセス Q も保持でき、Q のスレッドは資源を待ち、
-   Q の I/O 要求は資源を通知先にする。待機と I/O 要求は、続いている間、資源を固定する。
+   Q の I/O 要求は資源を通知先にする。資源を名指す操作 (待機、通知、I/O の通知先) は、名指した
+   プロセスが資源を保持しているときだけ受け付ける (Refused(NotHeld))。待機と I/O 要求は、続いている間、資源を固定する。
    資源は、保持も固定も無くなったときに、ちょうど一度だけ破棄される。プロセスが終了すると、
    その保持、待機、I/O 要求は全て無くなる。
 
@@ -17,6 +18,7 @@
      pins      資源が数えている固定の数 (Object::pins)
      object    資源が表にあるか (破棄したら Gone)
      reclaims  破棄を通知した回数 (Effect::ObjectReclaimed)
+     trespass  保持していないプロセスが資源を名指す操作を受け付けたことがあるか (実装では常に FALSE)
 
    確かめる性質:
      CountsMatch      資源が数えている保持と固定は、実際の保持者と固定している者の数と一致する。
@@ -24,6 +26,7 @@
      NothingLeaks     保持も固定も無い資源は、破棄してある。
      ReclaimsOnce     破棄の通知は一度だけ。
      GoneStaysGone    破棄した資源には、保持も待機も I/O 要求も付かない。
+     OnlyHoldersName  資源を名指す操作は、保持しているプロセスのものだけを受け付ける。
 
    定数は、守るべき規則を一つずつ外した変種を作る。変種では反例が出なければならない
    (scripts/ci/tla.sh)。 *)
@@ -37,7 +40,8 @@ CONSTANTS
     ReclaimPinned,   \* TRUE: 保持が無くなれば、固定が残っていても破棄する (誤り)
     ForgetReclaim,   \* TRUE: 最後の固定を外したときに、破棄しない (誤り)
     UseAfterReclaim, \* TRUE: 破棄した資源を、もう一度保持できる (誤り)
-    NotifyAgain      \* TRUE: 破棄した資源について、もう一度破棄を通知する (誤り)
+    NotifyAgain,     \* TRUE: 破棄した資源について、もう一度破棄を通知する (誤り)
+    NameUnheld       \* TRUE: 保持していないプロセスも資源を名指せる (誤り)
 
 VARIABLES
     holds,    \* プロセスが持つ保持の数
@@ -48,9 +52,10 @@ VARIABLES
     handles,  \* 資源が数えている保持の数
     pins,     \* 資源が数えている固定の数
     object,   \* 資源
-    reclaims  \* 破棄を通知した回数
+    reclaims, \* 破棄を通知した回数
+    trespass  \* 保持していないプロセスの名指しを受け付けたか
 
-vars == <<holds, alive, waiting, io, count, handles, pins, object, reclaims>>
+vars == <<holds, alive, waiting, io, count, handles, pins, object, reclaims, trespass>>
 
 Processes == {P, Q}
 
@@ -62,12 +67,19 @@ TypeOK ==
     /\ handles \in 0..(2 * MaxHolds) /\ pins \in 0..2
     /\ object \in {"Live", "Gone"}
     /\ reclaims \in 0..2
+    /\ trespass \in BOOLEAN
 
 Init ==
     /\ holds = [p \in Processes |-> IF p = P THEN 1 ELSE 0]
     /\ alive = [p \in Processes |-> TRUE]
     /\ waiting = FALSE /\ io = FALSE /\ count = 0
     /\ handles = 1 /\ pins = 0 /\ object = "Live" /\ reclaims = 0
+    /\ trespass = FALSE
+
+\* プロセス p が資源を名指せるか。生きていて、保持していなければならない。
+Names(p) ==
+    /\ alive[p] /\ (holds[p] > 0 \/ NameUnheld)
+    /\ trespass' = (trespass \/ holds[p] = 0)
 
 Live == object = "Live"
 
@@ -83,25 +95,25 @@ Retain(p) ==
     /\ Live \/ UseAfterReclaim
     /\ holds' = [holds EXCEPT ![p] = @ + 1]
     /\ handles' = handles + 1
-    /\ UNCHANGED <<alive, waiting, io, count, pins, object, reclaims>>
+    /\ UNCHANGED <<alive, waiting, io, count, pins, object, reclaims, trespass>>
 
 Release(p) ==
     /\ Live /\ alive[p] /\ holds[p] > 0
     /\ holds' = [holds EXCEPT ![p] = @ - 1]
     /\ Settle(handles - 1, pins)
-    /\ UNCHANGED <<alive, waiting, io, count>>
+    /\ UNCHANGED <<alive, waiting, io, count, trespass>>
 
 \* Q のスレッドが資源を待つ。数があれば、待たずに一つ使う。
 Wait ==
-    /\ Live /\ alive[Q] /\ ~waiting
+    /\ Live /\ Names(Q) /\ ~waiting
     /\ IF count > 0
        THEN count' = count - 1 /\ UNCHANGED <<waiting, pins>>
        ELSE waiting' = TRUE /\ pins' = pins + 1 /\ UNCHANGED count
     /\ UNCHANGED <<holds, alive, io, handles, object, reclaims>>
 
-\* 数を一つ増やす。待っているスレッドがあれば、それが使って起き、固定を外す。
-Signal ==
-    /\ Live /\ count = 0
+\* プロセス p が数を一つ増やす。待っているスレッドがあれば、それが使って起き、固定を外す。
+Signal(p) ==
+    /\ Live /\ Names(p) /\ count = 0
     /\ IF waiting
        THEN /\ waiting' = FALSE
             /\ Settle(handles, IF WakeKeepsPin THEN pins ELSE pins - 1)
@@ -111,7 +123,7 @@ Signal ==
 
 \* Q が、資源を通知先にする I/O 要求を作る。
 IoPrepare ==
-    /\ Live /\ alive[Q] /\ ~io
+    /\ Live /\ Names(Q) /\ ~io
     /\ io' = TRUE /\ pins' = pins + 1
     /\ UNCHANGED <<holds, alive, waiting, count, handles, object, reclaims>>
 
@@ -119,7 +131,7 @@ IoRelease ==
     /\ io
     /\ io' = FALSE
     /\ Settle(handles, pins - 1)
-    /\ UNCHANGED <<holds, alive, waiting, count>>
+    /\ UNCHANGED <<holds, alive, waiting, count, trespass>>
 
 \* プロセスの終了: 保持、待機、I/O 要求が全て無くなる。
 Exit(p) ==
@@ -130,11 +142,11 @@ Exit(p) ==
     /\ io' = (io /\ p # Q)
     /\ LET dropped == IF p = Q THEN (IF waiting THEN 1 ELSE 0) + (IF io THEN 1 ELSE 0) ELSE 0
        IN Settle(IF ExitKeepsHolds THEN handles ELSE handles - holds[p], pins - dropped)
-    /\ UNCHANGED count
+    /\ UNCHANGED <<count, trespass>>
 
 Next ==
-    \/ \E p \in Processes : Retain(p) \/ Release(p) \/ Exit(p)
-    \/ Wait \/ Signal \/ IoPrepare \/ IoRelease
+    \/ \E p \in Processes : Retain(p) \/ Release(p) \/ Exit(p) \/ Signal(p)
+    \/ Wait \/ IoPrepare \/ IoRelease
 
 Spec == Init /\ [][Next]_vars
 
@@ -150,6 +162,8 @@ NothingLeaks == (holds[P] + holds[Q] = 0 /\ Pinners = 0) => ~Live
 ReclaimsOnce == reclaims <= 1 /\ ((reclaims = 1) <=> ~Live)
 
 GoneStaysGone == ~Live => (holds[P] + holds[Q] = 0 /\ ~waiting /\ ~io)
+
+OnlyHoldersName == ~trespass
 
 \* 到達確認: 作ったプロセスが終了した後も、別のプロセスの待機だけで資源が生きている
 \* (違反として検出されるのが正しい)。

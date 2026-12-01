@@ -3,6 +3,7 @@
 //! どの試験も、操作のたびに `audit` を通す (`ok` と `drain`)。
 
 use alloc::collections::BTreeMap;
+use crate::process::Charged;
 use crate::thread::Run;
 use crate::*;
 
@@ -200,8 +201,8 @@ fn an_exit_signal_moves_only_with_the_exit() {
     let driven = Error::Refused(Refusal::DrivenObject);
     for exit in [target_exit, process_exit] {
         let before = k.snapshot().unwrap();
-        assert_eq!(k.signal(exit, SignalOp::Set(1)), Err(driven), "終わっていないものの終了を外から立てた");
-        assert_eq!(k.signal(exit, SignalOp::Add(1)), Err(driven));
+        assert_eq!(k.signal(p, exit, SignalOp::Set(1)), Err(driven), "終わっていないものの終了を外から立てた");
+        assert_eq!(k.signal(p, exit, SignalOp::Add(1)), Err(driven));
         assert_eq!(k.create_timer(p, exit), Err(driven), "終了の通知をタイマで立てられる");
         assert_eq!(k.prepare_io(p, IoLinks::NONE.with_notify(exit)), Err(driven), "終了の通知を I/O の完了で立てられる");
         assert_eq!(k, before);
@@ -210,7 +211,7 @@ fn an_exit_signal_moves_only_with_the_exit() {
     ok!(k, k.terminate_thread(target, ExitCode::new(3)));
     assert_eq!(k.thread_phase(watcher), Ok(ThreadPhase::Servicing));
     // 終わったスレッドの通知は下ろせない。後から待つ者もすぐに成立する。
-    assert_eq!(k.signal(target_exit, SignalOp::Set(0)), Err(driven), "終わったスレッドの終了の通知を下ろせた");
+    assert_eq!(k.signal(p, target_exit, SignalOp::Set(0)), Err(driven), "終わったスレッドの終了の通知を下ろせた");
     assert_eq!(k.signal_count(target_exit), Ok(1));
     assert_eq!(wait_any(&mut k, watcher, &[target_exit]), WaitStart::Done(WaitOutcome::Signaled { index: 0 }));
     // 終了の通知は待機の対象と I/O の対象 (固定するだけ) には使える。
@@ -462,7 +463,7 @@ fn a_restored_state_behaves_like_the_original() {
         assert_eq!(kernel.relinquish(permit, Stop::Trap, Budget::new(5)).ok(), Some(ThreadFate::Servicing));
         let (q, _) = process(kernel);
         let _ = thread(kernel, q);
-        assert!(kernel.signal(object, SignalOp::Set(1)).is_ok());
+        assert!(kernel.signal(p, object, SignalOp::Set(1)).is_ok());
         assert!(kernel.exit_process(p, ExitCode::new(3)).is_ok());
         assert!(kernel.audit().is_ok());
     }
@@ -510,7 +511,7 @@ fn suspension_combines_with_every_run_state() {
     assert_eq!(trap(&mut k, W0), a);
     assert_eq!(wait_any(&mut k, a, &[e]), WaitStart::Blocked);
     assert_eq!(ok!(k, k.suspend_thread(a)), 0);
-    assert_eq!(ok!(k, k.signal(e, SignalOp::Set(1))), 0);
+    assert_eq!(ok!(k, k.signal(p, e, SignalOp::Set(1))), 0);
     assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: a, outcome: WaitOutcome::Signaled { index: 0 } }]);
     ok!(k, k.continue_thread(a));
     assert_eq!(ok!(k, k.grant(W0)), None);
@@ -542,7 +543,7 @@ fn a_satisfied_wait_does_not_register() {
     let (t, _) = thread(&mut k, p);
     let sem = semaphore(&mut k, p, 1, 5);
     let ev = event(&mut k, p);
-    ok!(k, k.signal(ev, SignalOp::Set(1)));
+    ok!(k, k.signal(p, ev, SignalOp::Set(1)));
     assert_eq!(trap(&mut k, W0), t);
     assert_eq!(wait_any(&mut k, t, &[sem]), WaitStart::Done(WaitOutcome::Signaled { index: 0 }));
     assert_eq!(k.signal_count(sem), Ok(0), "消費する資源の数が減っていない");
@@ -562,7 +563,7 @@ fn waiters_are_woken_in_registration_order() {
         assert_eq!(trap(&mut k, W0), *t);
         assert_eq!(wait_any(&mut k, *t, &[sem]), WaitStart::Blocked);
     }
-    assert_eq!(ok!(k, k.signal(sem, SignalOp::Add(2))), 0);
+    assert_eq!(ok!(k, k.signal(p, sem, SignalOp::Add(2))), 0);
     let expected: Vec<Effect> = threads[..2]
         .iter()
         .map(|thread| Effect::WaitDone { thread: *thread, outcome: WaitOutcome::Signaled { index: 0 } })
@@ -570,8 +571,8 @@ fn waiters_are_woken_in_registration_order() {
     assert_eq!(drain(&mut k), expected);
     assert_eq!(k.signal_count(sem), Ok(0));
     assert_eq!(k.thread_phase(threads[2]), Ok(ThreadPhase::Blocked));
-    assert_eq!(k.signal(sem, SignalOp::Add(11)), Err(Error::Refused(Refusal::SignalOverflow)));
-    assert_eq!(k.signal(sem, SignalOp::Set(11)), Err(Error::Refused(Refusal::SignalOverflow)));
+    assert_eq!(k.signal(p, sem, SignalOp::Add(11)), Err(Error::Refused(Refusal::SignalOverflow)));
+    assert_eq!(k.signal(p, sem, SignalOp::Set(11)), Err(Error::Refused(Refusal::SignalOverflow)));
 }
 
 #[test]
@@ -588,13 +589,13 @@ fn wait_all_takes_everything_at_once_or_nothing() {
     assert_eq!(trap(&mut k, W0), any);
     assert_eq!(wait_any(&mut k, any, &[a]), WaitStart::Blocked);
     // a だけが成立: 「すべて」の待機は a を先に取らない。後から登録した待機が a を取る。
-    ok!(k, k.signal(a, SignalOp::Add(1)));
+    ok!(k, k.signal(p, a, SignalOp::Add(1)));
     assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: any, outcome: WaitOutcome::Signaled { index: 0 } }]);
     assert_eq!(k.signal_count(a), Ok(0));
-    ok!(k, k.signal(b, SignalOp::Add(1)));
+    ok!(k, k.signal(p, b, SignalOp::Add(1)));
     assert!(drain(&mut k).is_empty());
     assert_eq!(k.signal_count(b), Ok(1), "「すべて」の待機が一部だけを消費した");
-    ok!(k, k.signal(a, SignalOp::Add(1)));
+    ok!(k, k.signal(p, a, SignalOp::Add(1)));
     assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: all, outcome: WaitOutcome::AllSignaled }]);
     assert_eq!((k.signal_count(a), k.signal_count(b)), (Ok(0), Ok(0)));
 }
@@ -649,10 +650,10 @@ fn a_thread_reuses_the_room_of_its_earlier_wait() {
     // 起こされて終わる待機。
     assert_eq!(k.wait(t, &[e, other], WaitMode::Any, Deadline::Never, Interruptible::Yes), Ok(WaitStart::Blocked));
     assert_eq!(room(&k), Some((0, 0)), "待っている間は、列は待機が持つ");
-    k.signal(e, SignalOp::Add(1)).unwrap();
+    k.signal(p, e, SignalOp::Add(1)).unwrap();
     let kept = room(&k).unwrap();
     assert!(kept.0 == 0 && kept.1 >= 2, "終わった待機の列が、空になって残っていない: {kept:?}");
-    k.signal(e, SignalOp::Set(0)).unwrap();
+    k.signal(p, e, SignalOp::Set(0)).unwrap();
     // 中断で終わる待機。同じ容量のまま使い回す。
     assert_eq!(k.wait(t, &[other, e], WaitMode::All, Deadline::Never, Interruptible::Yes), Ok(WaitStart::Blocked));
     k.interrupt_wait(t).unwrap();
@@ -685,7 +686,7 @@ fn terminating_a_blocked_thread_removes_its_wait() {
     assert_eq!(ok!(k, started), WaitStart::Blocked);
     ok!(k, k.terminate_thread(t, ExitCode::new(0)));
     assert_eq!(k.next_deadline(), None);
-    ok!(k, k.signal(e, SignalOp::Set(1)));
+    ok!(k, k.signal(p, e, SignalOp::Set(1)));
     let effects = drain(&mut k);
     assert!(!effects.iter().any(|e| matches!(e, Effect::WaitDone { .. })), "終了したスレッドの待機が確定した");
 }
@@ -703,7 +704,7 @@ fn spec_must_be_consistent() {
 
 #[test]
 fn a_wait_times_out_exactly_once_at_its_deadline() {
-    let (mut k, _, t, e) = serviced_with_event();
+    let (mut k, p, t, e) = serviced_with_event();
     let poll = k.wait(t, &[e], WaitMode::Any, Deadline::At(at(0)), Interruptible::No);
     assert_eq!(ok!(k, poll), WaitStart::Done(WaitOutcome::TimedOut));
     let started = k.wait(t, &[e], WaitMode::Any, Deadline::At(at(100)), Interruptible::No);
@@ -713,7 +714,7 @@ fn a_wait_times_out_exactly_once_at_its_deadline() {
     assert_eq!(ok!(k, k.advance(at(100))).fired(), 1);
     assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: t, outcome: WaitOutcome::TimedOut }]);
     // 時間切れの後に来た通知は、確定済みの待機を変えない。
-    ok!(k, k.signal(e, SignalOp::Set(1)));
+    ok!(k, k.signal(p, e, SignalOp::Set(1)));
     assert!(drain(&mut k).is_empty());
     assert_eq!(k.advance(at(99)), Err(Error::Refused(Refusal::TimeReversed)));
     assert_eq!(k.now(), at(100));
@@ -1342,7 +1343,7 @@ fn audit_detects_a_lost_wakeup() {
 #[test]
 fn audit_detects_a_wait_missing_from_its_target() {
     let mut w = world();
-    w.k.objects.get_mut(w.event).unwrap().waiters.pop();
+    w.k.objects.get_mut(w.event).unwrap().waiters.pop_front();
     assert_eq!(broken(&w.k), Invariant::WaitOnce);
 }
 
@@ -1354,7 +1355,8 @@ fn audit_detects_a_wait_resolved_twice() {
     assert_eq!(broken(&w.k), Invariant::ObjectRefs);
     let mut w = world();
     let blocked = w.blocked;
-    w.k.objects.get_mut(w.event).unwrap().waiters.push(blocked).unwrap();
+    w.k.objects.get_mut(w.event).unwrap().waiters.reserve(1).unwrap();
+    w.k.objects.get_mut(w.event).unwrap().waiters.push_reserved(blocked, Invariant::WaitOnce).unwrap();
     assert_eq!(broken(&w.k), Invariant::WaitOnce);
 }
 
@@ -1428,6 +1430,16 @@ fn audit_detects_a_thread_outside_its_process() {
     let mut w = world();
     w.k.processes.get_mut(w.p).unwrap().ios = 0;
     assert_eq!(broken(&w.k), Invariant::ProcessTree);
+    // 作った資源の量の記録 (タイマ、実体の長さ、通信路の容量) が表と食い違う。
+    for wrong in [
+        |charged: &mut Charged| charged.timers = charged.timers.wrapping_add(1),
+        |charged: &mut Charged| charged.backing_bytes = charged.backing_bytes.wrapping_sub(PAGE),
+        |charged: &mut Charged| charged.channel_bytes = charged.channel_bytes.wrapping_add(1),
+    ] {
+        let mut w = world();
+        wrong(&mut w.k.processes.get_mut(w.p).unwrap().charged);
+        assert_eq!(broken(&w.k), Invariant::ProcessTree);
+    }
 }
 
 #[test]
@@ -2051,6 +2063,7 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             ("終了済みのプロセスがタイマを持っている", drained(|d| d.k.timers.get_mut(d.timer).unwrap().process = d.p)),
+            ("プロセスが作った資源の量の記録が、表から数え直した値と合わない", bent(|w| w.k.processes.get_mut(w.p).unwrap().charged.timers += 1)),
             (
                 "I/O が、存在しないプロセスまたは資源を指している",
                 bent(|w| {
@@ -2082,7 +2095,7 @@ fn audit_names_every_violation_it_can_report() {
             ("資源の数が上限を超えている", bent(|w| w.k.objects.get_mut(w.event).unwrap().count = 2)),
             (
                 "待機が対象の待機列にちょうど一度現れない",
-                bent(|w| assert!(w.k.objects.get_mut(w.event).unwrap().waiters.pop().is_some())),
+                bent(|w| assert!(w.k.objects.get_mut(w.event).unwrap().waiters.pop_front().is_some())),
             ),
             ("待機の対象が重複している", bent(|w| wait_mut(&mut w.k, w.blocked).targets.push(w.event).unwrap())),
             ("成立している待機が登録されたまま残っている", bent(|w| w.k.objects.get_mut(w.event).unwrap().count = 1)),
@@ -2090,7 +2103,11 @@ fn audit_names_every_violation_it_can_report() {
             ("期限を過ぎた待機が登録されたまま残っている", bent(|w| w.k.now = at(100))),
             (
                 "待機列に、この資源を待っていないスレッドがある",
-                bent(|w| w.k.objects.get_mut(w.event).unwrap().waiters.push(w.ready).unwrap()),
+                bent(|w| {
+                    let waiters = &mut w.k.objects.get_mut(w.event).unwrap().waiters;
+                    waiters.reserve(1).unwrap();
+                    waiters.push_reserved(w.ready, Invariant::WaitOnce).unwrap();
+                }),
             ),
             (
                 "期限の列が (時刻, 登録順) の順でない",
@@ -2374,6 +2391,7 @@ fn readers_and_writers_wait_on_the_channel() {
     let (reader, _) = thread(&mut k, p);
     let (writer, _) = thread(&mut k, p);
     let made = ok!(k, k.create_channel(p, ChannelSpec::stream(2)));
+    watch_ends(&mut k, p, &made);
     let c = made.channel();
     assert_eq!(trap(&mut k, W0), reader);
     assert_eq!(wait_any(&mut k, reader, &[made.readable()]), WaitStart::Blocked);
@@ -2386,8 +2404,8 @@ fn readers_and_writers_wait_on_the_channel() {
     assert_eq!(take(&mut k, p, c, 1), Ok((b"h".to_vec(), None)));
     assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: writer, outcome: WaitOutcome::Signaled { index: 0 } }]);
     // 通知の数は外からは変えられない。
-    assert_eq!(k.signal(made.readable(), SignalOp::Set(0)), Err(Error::Refused(Refusal::DrivenObject)));
-    assert_eq!(k.signal(made.writable(), SignalOp::Add(1)), Err(Error::Refused(Refusal::DrivenObject)));
+    assert_eq!(k.signal(p, made.readable(), SignalOp::Set(0)), Err(Error::Refused(Refusal::DrivenObject)));
+    assert_eq!(k.signal(p, made.writable(), SignalOp::Add(1)), Err(Error::Refused(Refusal::DrivenObject)));
     // タイマや I/O の通知先にもできない (kome の外の出来事で数が変わってしまう)。
     let driven = Err(Error::Refused(Refusal::DrivenObject));
     assert_eq!(k.create_timer(p, made.readable()).map(|_| ()), driven);
@@ -2405,9 +2423,17 @@ fn waiting_for_both_ends(spec: ChannelSpec) -> (Kernel, ProcessId, ThreadId, Cha
     let (p, _) = process(&mut k);
     let (both, _) = thread(&mut k, p);
     let made = ok!(k, k.create_channel(p, spec));
+    watch_ends(&mut k, p, &made);
     assert_eq!(trap(&mut k, W0), both);
     assert_eq!(wait_for_both_ends(&mut k, both, &made), WaitStart::Blocked);
     (k, p, both, made)
+}
+
+/// 通信路の通知を待てるように、`process` に「読める」と「書ける」の保持を持たせる。
+/// 通知を名指す待機は、保持しているプロセスのスレッドからだけ受け付ける。
+fn watch_ends(k: &mut Kernel, process: ProcessId, made: &ChannelCreated) {
+    ok!(k, k.retain_object(process, made.readable()));
+    ok!(k, k.retain_object(process, made.writable()));
 }
 
 fn wait_for_both_ends(k: &mut Kernel, thread: ThreadId, made: &ChannelCreated) -> WaitStart {
@@ -2684,6 +2710,7 @@ fn the_census_counts_every_kind_of_resource() {
     let mut w = world();
     let (q, _) = process(&mut w.k);
     ok!(w.k, w.k.create_backing(q, PAGE));
+    ok!(w.k, w.k.retain_object(q, w.event));
     let second = ok!(w.k, w.k.create_timer(q, w.event));
     ok!(w.k, w.k.prepare_io(q, IoLinks::NONE));
     let census = w.k.census();
@@ -2940,10 +2967,10 @@ fn a_restored_state_lends_the_thread_that_was_ready() {
 
 #[test]
 fn a_restored_state_wakes_a_wait_and_reports_it() {
-    let (mut original, _, t, event) = serviced_with_event();
+    let (mut original, p, t, event) = serviced_with_event();
     assert_eq!(wait_any(&mut original, t, &[event]), WaitStart::Blocked);
     let mut k = restored(&original);
-    assert_eq!(ok!(k, k.signal(event, SignalOp::Set(1))), 0);
+    assert_eq!(ok!(k, k.signal(p, event, SignalOp::Set(1))), 0);
     assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: t, outcome: WaitOutcome::Signaled { index: 0 } }]);
     // 起きたスレッドは、続行させると実行待ちの列へ入り、実行権を借りられる。
     assert_eq!(k.thread_phase(t), Ok(ThreadPhase::Servicing));
@@ -3460,7 +3487,8 @@ fn a_foreign_id_is_refused_in_every_position() {
         Input::RetainObject(p, fo),
         Input::ReleaseObject(fp, o),
         Input::ReleaseObject(p, fo),
-        Input::Signal(fo, SignalOp::Set(1)),
+        Input::Signal(fp, o, SignalOp::Set(1)),
+        Input::Signal(p, fo, SignalOp::Set(1)),
         Input::Wait(ft, &own_target, WaitMode::Any, Deadline::Never, Interruptible::No),
         Input::Wait(t, &foreign_target, WaitMode::Any, Deadline::Never, Interruptible::No),
         Input::InterruptWait(ft),
@@ -3518,6 +3546,10 @@ fn a_foreign_id_is_refused_in_every_position() {
     assert_eq!(k.process_of(ft), Err(Error::Foreign));
     assert_eq!(k.executed(ft), Err(Error::Foreign));
     assert_eq!(k.signal_count(fo), Err(Error::Foreign));
+    assert_eq!(k.object_holds(fp, o), Err(Error::Foreign));
+    assert_eq!(k.object_holds(p, fo), Err(Error::Foreign));
+    assert_eq!(k.backing_holds(fp, b), Err(Error::Foreign));
+    assert_eq!(k.backing_holds(p, fb), Err(Error::Foreign));
     assert_eq!(k.backing_len(fb), Err(Error::Foreign));
     assert_eq!(k.io_phase(fio), Err(Error::Foreign));
     assert_eq!(k.io_outcome(fio), Err(Error::Foreign));
@@ -4823,4 +4855,57 @@ fn every_accepted_space_change_is_told_once_and_drops_the_code_it_must() {
     // プロセスのアドレス空間が無くなったことは、ホストが両方へ伝える。
     Both::new(&mut seen, &mut code).cleared(p);
     assert_eq!((seen.gone, &code.cache().gone), (vec![p], &vec![p]));
+}
+
+/// 資源を名指す操作 (待機、数の変更、タイマと I/O の通知先・対象、マッピング、運ぶ) は、名指した
+/// プロセスが保持しているときだけ受け付ける。保持していなければ `Refused(NotHeld)` で、何も変えない。
+/// 保持を一つ得れば同じ操作が通り、保持の数は `object_holds`/`backing_holds` で読める。
+#[test]
+fn only_a_holder_may_name_a_resource() {
+    let not_held = Error::Refused(Refusal::NotHeld);
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (q, _) = process(&mut k);
+    let (waiter, _) = thread(&mut k, q);
+    assert_eq!(trap(&mut k, W0), waiter);
+    let object = event(&mut k, p);
+    let backing = ok!(k, k.create_backing(p, PAGE));
+    let channel = ok!(k, k.create_channel(q, ChannelSpec::messages(4).each_up_to(16))).channel();
+    assert_eq!(k.object_holds(p, object), Ok(1));
+    assert_eq!(k.object_holds(q, object), Ok(0));
+    assert_eq!(k.backing_holds(p, backing), Ok(1));
+    assert_eq!(k.backing_holds(q, backing), Ok(0));
+    let before = k.census();
+
+    let waited = k.wait(waiter, &[object], WaitMode::Any, Deadline::Never, Interruptible::No);
+    assert_eq!(waited.err(), Some(not_held), "保持していない資源を待てた");
+    assert_eq!(k.signal(q, object, SignalOp::Set(1)).err(), Some(not_held), "保持していない資源の数を変えられた");
+    assert_eq!(k.create_timer(q, object).err(), Some(not_held), "保持していない資源をタイマの通知先にできた");
+    assert_eq!(k.prepare_io(q, IoLinks::NONE.with_notify(object)).err(), Some(not_held), "保持していない資源を I/O の通知先にできた");
+    assert_eq!(k.prepare_io(q, IoLinks::NONE.with_target(object)).err(), Some(not_held), "保持していない資源を I/O の対象にできた");
+    let mapped = k.map(q, range(0x1000, PAGE), backed(backing, 0), Prot::READ);
+    assert_eq!(mapped.err(), Some(not_held), "保持していない実体をマッピングできた");
+    let parcel = k.send(q, channel, b"x", Some(Parcel::Object(object)));
+    assert_eq!(parcel.err(), Some(not_held), "保持していない資源を運べた");
+    let parcel = k.send(q, channel, b"x", Some(Parcel::Backing(backing)));
+    assert_eq!(parcel.err(), Some(not_held), "保持していない実体を運べた");
+    // 拒んだ操作は何も変えない。
+    assert_eq!(k.census(), before);
+    assert_eq!(k.signal_count(object), Ok(0));
+    assert_eq!(k.mapping_at(q, GuestAddr::new(0x1000)), Ok(None));
+    assert!(k.audit().is_ok());
+
+    // 保持を得れば、同じ操作が通る。
+    ok!(k, k.retain_object(q, object));
+    ok!(k, k.retain_backing(q, backing));
+    assert_eq!(k.object_holds(q, object), Ok(1));
+    assert_eq!(k.backing_holds(q, backing), Ok(1));
+    assert_eq!(ok!(k, k.signal(q, object, SignalOp::Set(1))), 0);
+    let waited = k.wait(waiter, &[object], WaitMode::Any, Deadline::Never, Interruptible::No);
+    assert_eq!(ok!(k, waited), WaitStart::Done(WaitOutcome::Signaled { index: 0 }));
+    ok!(k, k.create_timer(q, object));
+    ok!(k, k.prepare_io(q, IoLinks::NONE.with_notify(object)));
+    ok!(k, k.map(q, range(0x1000, PAGE), backed(backing, 0), Prot::READ));
+    assert_eq!(ok!(k, k.send(q, channel, b"x", Some(Parcel::Object(object)))), Sent::Accepted(1));
+    assert!(k.audit().is_ok());
 }

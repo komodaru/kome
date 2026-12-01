@@ -350,7 +350,7 @@ impl Driven for WaitRace {
                 }
                 WaitOp::Signal(object) => {
                     sent[object] < MAX_SIGNALS && {
-                        match k.signal(objects[object], SignalOp::Add(1)) {
+                        match k.signal(p, objects[object], SignalOp::Add(1)) {
                             Ok(_) => {
                                 sent[object] = sent[object].checked_add(1).unwrap();
                                 true
@@ -660,7 +660,7 @@ impl Driven for ProcessExit {
                 ),
                 // 待機中のスレッドだけを起こす。待っていない相手への通知は、この筋書きでは行わない。
                 ExitOp::Wake(at) => {
-                    k.thread_phase(made[at]) == Ok(ThreadPhase::Blocked) && taken(k.signal(gates[at], SignalOp::Add(1)).map(|_| ()))
+                    k.thread_phase(made[at]) == Ok(ThreadPhase::Blocked) && taken(k.signal(p, gates[at], SignalOp::Add(1)).map(|_| ()))
                 }
                 ExitOp::Terminate(at) => taken(k.terminate_thread(made[at], CODE)),
                 ExitOp::IoPrepare => {
@@ -1098,7 +1098,8 @@ enum LifeOp {
     Release(usize),
     Exit(usize),
     Wait,
-    Signal,
+    /// プロセス (0 は P、1 は Q) が数を一つ増やす。
+    Signal(usize),
     IoPrepare,
     IoRelease,
 }
@@ -1111,7 +1112,7 @@ impl Driven for ObjectLife {
 
     fn ops() -> Vec<LifeOp> {
         use LifeOp::*;
-        vec![Retain(0), Retain(1), Release(0), Release(1), Exit(0), Exit(1), Wait, Signal, IoPrepare, IoRelease]
+        vec![Retain(0), Retain(1), Release(0), Release(1), Exit(0), Exit(1), Wait, Signal(0), Signal(1), IoPrepare, IoRelease]
     }
 
     fn run(path: &[LifeOp]) -> Option<String> {
@@ -1134,7 +1135,7 @@ impl Driven for ObjectLife {
                 LifeOp::Wait => {
                     taken(k.wait(waiter, &[object], WaitMode::Any, Deadline::Never, Interruptible::No).map(|_| ()))
                 }
-                LifeOp::Signal => taken(k.signal(object, SignalOp::Add(1)).map(|_| ())),
+                LifeOp::Signal(at) => taken(k.signal(owners[at], object, SignalOp::Add(1)).map(|_| ())),
                 LifeOp::IoPrepare => {
                     io.is_none() && {
                         match k.prepare_io(owners[1], IoLinks::NONE.with_notify(object)) {
@@ -1183,6 +1184,8 @@ impl Driven for ObjectLife {
             format!("pins = {}", entry.map_or(0, |object| object.pins)),
             format!("object = {}", quoted(if entry.is_some() { "Live" } else { "Gone" })),
             format!("reclaims = {reclaims}"),
+            // 実装は保持していないプロセスの名指しを受け付けない。受け付ければ、モデルに無い遷移として突き合わせで落ちる。
+            format!("trespass = {}", truth(false)),
         ]))
     }
 }

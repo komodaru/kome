@@ -123,8 +123,9 @@ Widen ==
     /\ UNCHANGED <<run, stale, asked, hold, limbo, backing, lentBehind>>
 
 \* 外した実体を、もう一度対応づける。
+\* 実体を対応づけるのは、P が実体を保持している間だけ (保持していなければ Refused(NotHeld))。
 Map ==
-    /\ map = "Off" /\ backing = "Live"
+    /\ map = "Off" /\ backing = "Live" /\ hold
     /\ map' = "ReadWrite"
     /\ UNCHANGED <<run, stale, asked, hold, limbo, backing, lentBehind>>
 
