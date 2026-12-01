@@ -137,6 +137,14 @@ fn memory(bench: &Bench) {
     });
     let miss = GuestAddr::new((16 + 77) * PAGE + 100);
     bench.measure("表の項目を埋める (マッピング 128 個)", || must(tlb.fill(&k, &layout, &code, miss, Access::Read)));
+    // 台帳に実体が多いとき。表を埋めるたびに実体の置き場所を引くので、実体の数に比例してはならない。
+    let mut crowded = LinearLayout::new(2048 * PAGE, some(PageSize::new(PAGE)));
+    for _ in 0..1023 {
+        let other = must(k.create_backing(p, PAGE));
+        must(crowded.place(other, PAGE));
+    }
+    must(crowded.place(backing, 256 * PAGE));
+    bench.measure("表の項目を埋める (台帳に実体 1024 個)", || must(tlb.fill(&k, &crowded, &code, miss, Access::Read)));
 }
 
 fn timers(bench: &Bench) {

@@ -410,6 +410,8 @@ impl Space {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Backing {
     pub(crate) len: u64,
+    /// 作ったプロセス。長さは、回収されるまでこのプロセスの割り当て ([`crate::Quota::backing_bytes`]) に数える。
+    pub(crate) owner: ProcessId,
     /// プロセスが持つ保持の合計。
     pub(crate) holds: u32,
     /// この実体を見せているマッピングの数。
@@ -452,7 +454,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `len` が 0 なら `Refused(EmptyBacking)`。合計が上限を超えれば `Exhausted(BackingBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。保持の割り当て・表・`Effect` の席が取れなければ `Exhausted(..)` @test(map_refuses_bad_placements_without_changing_state) @test(limits_are_refusals)
+    /// - 拒む: `len` が 0 なら `Refused(EmptyBacking)`。合計が上限を超えれば `Exhausted(BackingBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` が作った回収されていない実体の長さの合計が割り当てを超えれば `Exhausted(BackingBytes)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。保持の割り当て・表・`Effect` の席が取れなければ `Exhausted(..)` @test(map_refuses_bad_placements_without_changing_state) @test(limits_are_refusals)
     /// - 後: `process` が一つ保持する長さ `len` の実体を返す @test(a_mapped_backing_outlives_its_last_hold)
     /// - 変える: self.backings, self.backing_bytes, self.processes, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
@@ -468,11 +470,15 @@ impl Kernel {
             .filter(|total| *total <= self.limits.backing_bytes())
             .ok_or(Error::Exhausted(Resource::BackingBytes))?;
         let limit = self.holdings_limit(process);
+        let quota = self.alive(process)?.quota.backing_bytes();
+        if self.backing_bytes_of(process).checked_add(len).is_none_or(|charged| charged > quota) {
+            return Err(Error::Exhausted(Resource::BackingBytes));
+        }
         let owner = self.alive_mut(process)?;
         owner.backings.room_for_new(limit)?;
         self.backings.reserve()?;
         self.effects.promise(1)?;
-        let backing = self.backings.insert_reserved(Backing { len, holds: 1, maps: 0, limbo: 0, transit: 0 })?;
+        let backing = self.backings.insert_reserved(Backing { len, owner: process, holds: 1, maps: 0, limbo: 0, transit: 0 })?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.backings.add_new(backing)?;
         self.backing_bytes = total;
@@ -874,6 +880,30 @@ impl Kernel {
         Ok(Ok(Span { backing, offset, len }))
     }
 
+    /// 速い経路が一つの頁を埋めるための、一度の引き当て。アドレス空間の世代と、`addr` を含むマッピングを
+    /// 返す。マッピングは [`Kernel::translate`] と同じ判定 (無い、予約だけ、権限が無い) を通ったもの
+    /// である。プロセスを一度だけ引き、マッピングを一度だけ探す (埋めるたびに通る道なので)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が無ければ `Stale`/`Foreign`
+    /// - 後: 今の世代と、`translate` が `addr` から 1 バイトを引くときと同じ失敗か、`addr` を含む実体つきのマッピング @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
+    /// - 順序: なし
+    pub(crate) fn fast_lookup(&self, process: ProcessId, addr: GuestAddr, access: Access) -> Result<(MapGen, Result<MappingInfo, MemFault>), Error> {
+        let space = &self.processes.find(process, &self.lineage)?.space;
+        let generation = MapGen(space.generation);
+        let fault = |kind| Ok((generation, Err(MemFault { addr, kind })));
+        let Some(mapping) = space.at(addr.get()) else { return fault(MemFaultKind::Unmapped) };
+        if let MapSource::Reserved = mapping.source {
+            return fault(MemFaultKind::Reserved);
+        }
+        if !mapping.prot.allows(access) {
+            return fault(MemFaultKind::Denied);
+        }
+        let range = GuestRange::spanning(GuestAddr::new(mapping.start), GuestAddr::new(mapping.last)).ok_or(Error::Broken(Invariant::MemLayout))?;
+        Ok((generation, Ok(MappingInfo { range, prot: mapping.prot, source: mapping.source })))
+    }
+
     /// `addr` を含むマッピング。
     ///
     /// # 契約
@@ -1089,6 +1119,16 @@ impl Kernel {
             one_map_less(&mut self.backings, backing)?;
             self.reclaim_backing_if_unused(backing)?;
         }
+    }
+
+    /// `process` が作り、まだ回収されていない実体の長さの合計 (割り当て [`crate::Quota::backing_bytes`] に
+    /// 数える量)。数え直すので、手数は実体の数に比例する (作るときだけ通る)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `process` が作った生きている実体の長さの合計 (溢れれば `u64::MAX`) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
+    pub(crate) fn backing_bytes_of(&self, process: ProcessId) -> u64 {
+        self.backings.iter().filter(|(_, backing)| backing.owner == process).fold(0u64, |total, (_, backing)| total.saturating_add(backing.len))
     }
 
     /// 保持を一つ外す。プロセス側の記録は呼び出し側が既に減らしている。

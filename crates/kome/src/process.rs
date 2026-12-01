@@ -340,6 +340,13 @@ quota! {
     mappings / with_mappings: u32;
     /// 実体つきで対応づけているバイト数。超えると `Exhausted(MappedBytes)`。
     mapped_bytes / with_mapped_bytes: u64;
+    /// タイマの数。超えると `Exhausted(Timers)`。
+    timers / with_timers: u32;
+    /// このプロセスが作った実体の長さの合計 (実体が回収されるまで数える。保持を手放しても、他へ渡しても
+    /// 作ったプロセスに数える)。超えると `Exhausted(BackingBytes)`。
+    backing_bytes / with_backing_bytes: u64;
+    /// このプロセスが作った通信路の容量の合計 (通信路が回収されるまで数える)。超えると `Exhausted(ChannelBytes)`。
+    channel_bytes / with_channel_bytes: u64;
 }
 
 /// 数の上限。中の数は読めず、比べられるのは操作の前後の数 ([`Ceiling::refuses`]) だけである。

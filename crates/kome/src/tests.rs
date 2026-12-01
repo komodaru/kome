@@ -4536,6 +4536,69 @@ fn a_run_number_names_one_run_of_one_thread() {
     }
 }
 
+/// 割り当ては、プロセスが作るタイマの数、作った実体の長さ、作った通信路の容量も縛る。どれも状態全体の
+/// 上限より先に効き、他のプロセスには効かない。実体と通信路は、回収されるまで作ったプロセスに数える
+/// (保持を手放しても、他のプロセスへ渡しても、マッピングが残る間も数える)。
+#[test]
+fn a_quota_bounds_the_timers_and_bytes_a_process_creates() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (q, _) = process(&mut k);
+    let quota = Quota::UNLIMITED.with_timers(2).with_backing_bytes(3 * PAGE).with_channel_bytes(8);
+    ok!(k, k.set_quota(p, quota));
+    // タイマ。外せば、また作れる。
+    let target = event(&mut k, p);
+    let first = ok!(k, k.create_timer(p, target));
+    let _second = ok!(k, k.create_timer(p, target));
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.create_timer(p, target), Err(Error::Exhausted(Resource::Timers)));
+    assert_eq!(k, before);
+    ok!(k, k.drop_timer(first));
+    let _third = ok!(k, k.create_timer(p, target));
+    let elsewhere = event(&mut k, q);
+    for _ in 0..3 {
+        let _ = ok!(k, k.create_timer(q, elsewhere));
+    }
+    // 作った実体の長さ。
+    let big = ok!(k, k.create_backing(p, 2 * PAGE));
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.create_backing(p, 2 * PAGE), Err(Error::Exhausted(Resource::BackingBytes)));
+    assert_eq!(k, before);
+    let small = ok!(k, k.create_backing(p, PAGE));
+    assert_eq!(k.create_backing(p, 1), Err(Error::Exhausted(Resource::BackingBytes)));
+    // 保持を他へ渡して手放しても、マッピングが残っていても、回収されるまでは作ったプロセスに数える。
+    ok!(k, k.retain_backing(q, small));
+    ok!(k, k.release_backing(p, small));
+    ok!(k, k.map(p, range(0x10000, 2 * PAGE), backed(big, 0), Prot::READ));
+    ok!(k, k.release_backing(p, big));
+    assert_eq!(k.create_backing(p, 1), Err(Error::Exhausted(Resource::BackingBytes)));
+    ok!(k, k.unmap(p, range(0x10000, 2 * PAGE)));
+    assert!(drain(&mut k).contains(&Effect::BackingReclaimed { backing: big }));
+    let again = ok!(k, k.create_backing(p, 2 * PAGE));
+    ok!(k, k.release_backing(q, small));
+    let _last = ok!(k, k.create_backing(p, PAGE - 1));
+    assert_eq!(k.create_backing(p, 2), Err(Error::Exhausted(Resource::BackingBytes)));
+    // 他のプロセスには効かない。
+    let _wide = ok!(k, k.create_backing(q, 8 * PAGE));
+    // 作った通信路の容量。両端を閉じて回収されれば、また作れる。
+    let pipe = ok!(k, k.create_channel(p, ChannelSpec::stream(8)));
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.create_channel(p, ChannelSpec::stream(1)).map(|_| ()), Err(Error::Exhausted(Resource::ChannelBytes)));
+    assert_eq!(k, before);
+    let _theirs = ok!(k, k.create_channel(q, ChannelSpec::stream(64)));
+    ok!(k, k.release_channel(p, pipe.channel(), End::Send));
+    ok!(k, k.release_channel(p, pipe.channel(), End::Receive));
+    let _next = ok!(k, k.create_channel(p, ChannelSpec::stream(8)));
+    // 割り当てを使用量より下げても取り上げず、増やす操作だけを拒む。
+    ok!(k, k.set_quota(p, quota.with_backing_bytes(PAGE)));
+    assert_eq!(k.create_backing(p, 1), Err(Error::Exhausted(Resource::BackingBytes)));
+    ok!(k, k.release_backing(p, again));
+    // 残りは PAGE - 1 バイト。割り当てまで 1 バイトだけ空く。
+    assert_eq!(k.create_backing(p, 2), Err(Error::Exhausted(Resource::BackingBytes)));
+    let _fits = ok!(k, k.create_backing(p, 1));
+    k.audit().unwrap();
+}
+
 #[test]
 fn a_quota_bounds_one_process_and_leaves_the_others_alone() {
     let mut k = kernel();

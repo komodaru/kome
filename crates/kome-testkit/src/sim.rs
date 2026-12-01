@@ -26,6 +26,11 @@ pub const PAGE: u64 = 0x1000;
 const PAGES: u64 = 24;
 const WORKERS: u32 = 3;
 
+/// 数を割り当てと比べる幅へ移す。
+fn wide(count: usize) -> Result<u64, String> {
+    u64::try_from(count).map_err(|error| error.to_string())
+}
+
 /// 上限に当たりやすい小さな構成。
 #[must_use]
 pub fn limits() -> Limits {
@@ -180,10 +185,13 @@ struct Share {
     ios: u32,
     mapped: u64,
     mappings: u32,
+    timers: u32,
+    backing_bytes: u64,
+    channel_bytes: u64,
 }
 
 impl Share {
-    const UNLIMITED: Share = Share { threads: u32::MAX, ios: u32::MAX, mapped: u64::MAX, mappings: u32::MAX };
+    const UNLIMITED: Share = Share { threads: u32::MAX, ios: u32::MAX, mapped: u64::MAX, mappings: u32::MAX, timers: u32::MAX, backing_bytes: u64::MAX, channel_bytes: u64::MAX };
 }
 
 struct Sim {
@@ -214,6 +222,12 @@ struct Sim {
     steps: usize,
     /// 自分で設定した、プロセスへの割り当て (スレッドの数、I/O 要求の数、実体つきのバイト数)。
     quotas: BTreeMap<ProcessId, Share>,
+    /// 生きているタイマと、それを作ったプロセス (割り当て `timers` のモデル)。
+    timer_owner: BTreeMap<TimerId, ProcessId>,
+    /// 回収されていない実体と、作ったプロセスと長さ (割り当て `backing_bytes` のモデル)。
+    backing_owner: BTreeMap<BackingId, (ProcessId, u64)>,
+    /// 回収されていない通信路と、作ったプロセスと容量 (割り当て `channel_bytes` のモデル)。
+    channel_owner: BTreeMap<ChannelId, (ProcessId, u64)>,
     /// I/O 要求を作ったプロセス。
     io_owner: BTreeMap<IoId, ProcessId>,
     /// 登録中の待機。
@@ -320,6 +334,9 @@ impl Sim {
             since: BTreeMap::new(),
             steps: 0,
             quotas: BTreeMap::new(),
+            timer_owner: BTreeMap::new(),
+            backing_owner: BTreeMap::new(),
+            channel_owner: BTreeMap::new(),
             io_owner: BTreeMap::new(),
             blocked: BTreeMap::new(),
             counted: BTreeMap::new(),
@@ -509,6 +526,8 @@ impl Sim {
             Effect::ProcessExited { process, .. } => {
                 // 通信路の端は、observe が先に外している。
                 self.spaces.remove(&process);
+                // 終わったプロセスのタイマは全て破棄されている。
+                self.timer_owner.retain(|_, owner| *owner != process);
                 kome::SpaceObserver::cleared(&mut Both::new(&mut self.shadow, &mut self.fast), process);
                 let phase = self.k.process_phase(process);
                 if !matches!(phase, Ok(ProcessPhase::Draining) | Err(Error::Stale(Tag::Process))) {
@@ -542,6 +561,7 @@ impl Sim {
             }
             Effect::BackingReclaimed { backing } => {
                 retire(&mut self.gone_backings, backing)?;
+                self.backing_owner.remove(&backing).ok_or(format!("作っていない実体の回収を通知した: {backing:?}"))?;
                 self.fast.backing_reclaimed(backing)?;
                 if self.pipes.values().any(|(pipe, ..)| pipe.parcels().any(|parcel| parcel == Parcel::Backing(backing))) {
                     return Err(format!("IPC-1: 通信路が運んでいる実体を解放した: {backing:?}"));
@@ -720,6 +740,23 @@ impl Sim {
         }
     }
 
+    /// 状態全体の上限と同じ種類で拒む割り当て (タイマ、実体のバイト数、通信路のバイト数) の結果が、
+    /// 割り当てに合っているか。プロセスの作った後の量 `after` が割り当て `quota` に収まり、状態全体の
+    /// 作った後の量 `total` も上限 `limit` に収まるのに `over` で拒んだら誤り。
+    fn within_shared(&mut self, result: Result<(), Error>, over: Resource, (after, quota): (u64, u64), (total, limit): (u64, u64), tag: &'static str) -> Result<(), String> {
+        match result {
+            Ok(()) if after > quota => Err(format!("割り当て {quota} を超える {after} を受理した ({over:?})")),
+            Err(Error::Exhausted(resource)) if resource == over && after <= quota && total <= limit => {
+                Err(format!("割り当て {quota} に収まる {after} (全体 {total} / {limit}) を {over:?} で拒否した"))
+            }
+            Err(Error::Exhausted(resource)) if resource == over && after > quota && total <= limit => {
+                self.reached.insert(tag);
+                Ok(())
+            }
+            Ok(()) | Err(_) => Ok(()),
+        }
+    }
+
     fn rank(&self, thread: ThreadId) -> u8 {
         self.ranks.get(&thread).copied().unwrap_or(Priority::DEFAULT.get())
     }
@@ -841,6 +878,7 @@ impl Sim {
         }
         for (channel, ends) in reclaimed {
             self.pipes.remove(&channel);
+            self.channel_owner.remove(&channel).ok_or(format!("作っていない通信路を回収した: {channel:?}"))?;
             // 破棄の通知が既に来ていれば、もう追わない。
             self.outlived.extend(ends.into_iter().filter(|end| !self.gone_objects.contains(end)));
         }
@@ -1296,8 +1334,14 @@ impl Sim {
             }
             20 => {
                 let Some((process, object)) = self.holder_and(r, &self.objects, self.exists()) else { return Ok(Outcome::Skipped) };
-                match self.loud("create_timer", |k| k.create_timer(process, object)) {
+                let mine = self.timer_owner.values().filter(|owner| **owner == process).count();
+                let after = (wide(mine)?.saturating_add(1), u64::from(self.share(process).timers));
+                let total = (wide(self.timer_owner.len())?.saturating_add(1), u64::from(limits().timers()));
+                let made = self.loud("create_timer", |k| k.create_timer(process, object));
+                self.within_shared(made.map(|_| ()), Resource::Timers, after, total, "quota:timers")?;
+                match made {
                     Ok(timer) => {
+                        self.timer_owner.insert(timer, process);
                         self.timers.push(timer);
                         self.counted.remove(&object);
                         Outcome::Accepted
@@ -1322,7 +1366,11 @@ impl Sim {
             }
             23 => {
                 let Some(timer) = r.pick(&self.timers) else { return Ok(Outcome::Skipped) };
-                done(self.quiet("drop_timer", |k| k.drop_timer(timer)))
+                let dropped = self.quiet("drop_timer", |k| k.drop_timer(timer));
+                if dropped.is_ok() {
+                    self.timer_owner.remove(&timer);
+                }
+                done(dropped)
             }
             24..=26 => {
                 let now = self.k.now().nanos();
@@ -1458,9 +1506,15 @@ impl Sim {
             38 => {
                 let Some(process) = r.prefer(&self.processes, self.alive()) else { return Ok(Outcome::Skipped) };
                 let len = r.below(4).saturating_add(1).saturating_mul(PAGE);
-                match self.loud("create_backing", |k| k.create_backing(process, len)) {
+                let mine = self.backing_owner.values().filter(|(owner, _)| *owner == process).fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+                let all = self.backing_owner.values().fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+                let made = self.loud("create_backing", |k| k.create_backing(process, len));
+                let after = (mine.saturating_add(len), self.share(process).backing_bytes);
+                self.within_shared(made.map(|_| ()), Resource::BackingBytes, after, (all.saturating_add(len), limits().backing_bytes()), "quota:backing-bytes")?;
+                match made {
                     Ok(backing) => {
                         fresh(&self.gone_backings, backing)?;
+                        self.backing_owner.insert(backing, (process, len));
                         let placed = self.fast.backing_created(backing, len)?;
                         self.reached.insert(if placed { "fast:placed" } else { "fast:not-placed" });
                         self.backings.push(backing);
@@ -1668,8 +1722,19 @@ impl Sim {
                     let shape = Shape::Messages(size(count)?, size(max_len)?);
                     (ChannelSpec::messages(narrow(count)?).each_up_to(narrow(max_len)?), (count != 0).then_some(shape))
                 };
-                match (self.loud("create_channel", |k| k.create_channel(process, spec)), shape) {
+                let capacity = match shape {
+                    Some(Shape::Stream(bytes)) => wide(bytes)?,
+                    Some(Shape::Messages(count, max_len)) => wide(count)?.saturating_mul(wide(max_len)?),
+                    None => 0,
+                };
+                let mine = self.channel_owner.values().filter(|(owner, _)| *owner == process).fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+                let all = self.channel_owner.values().fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+                let made = self.loud("create_channel", |k| k.create_channel(process, spec));
+                let after = (mine.saturating_add(capacity), self.share(process).channel_bytes);
+                self.within_shared(made.map(|_| ()), Resource::ChannelBytes, after, (all.saturating_add(capacity), limits().channel_bytes()), "quota:channel-bytes")?;
+                match (made, shape) {
                     (Ok(created), Some(shape)) => {
+                        self.channel_owner.insert(created.channel(), (process, capacity));
                         fresh(&self.gone_objects, created.readable())?;
                         fresh(&self.gone_objects, created.writable())?;
                         self.channels.push(created.channel());
@@ -1856,14 +1921,40 @@ impl Sim {
                     3 => used.saturating_add(1),
                     _ => u32::MAX,
                 };
-                let quota = Quota::UNLIMITED.with_threads(threads).with_ios(ios).with_mapped_bytes(mapped).with_mappings(mappings);
+                let timers = few(r.below(3));
+                let backing_bytes = match r.below(3) {
+                    0 => 2 * PAGE,
+                    1 => 4 * PAGE,
+                    _ => u64::MAX,
+                };
+                let channel_bytes = match r.below(3) {
+                    0 => 4,
+                    1 => 8,
+                    _ => u64::MAX,
+                };
+                let quota = Quota::UNLIMITED
+                    .with_threads(threads)
+                    .with_ios(ios)
+                    .with_mapped_bytes(mapped)
+                    .with_mappings(mappings)
+                    .with_timers(timers)
+                    .with_backing_bytes(backing_bytes)
+                    .with_channel_bytes(channel_bytes);
                 match self.quiet("set_quota", |k| k.set_quota(process, quota)) {
                     Ok(previous) => {
-                        let had = Share { threads: previous.threads(), ios: previous.ios(), mapped: previous.mapped_bytes(), mappings: previous.mappings() };
+                        let had = Share {
+                            threads: previous.threads(),
+                            ios: previous.ios(),
+                            mapped: previous.mapped_bytes(),
+                            mappings: previous.mappings(),
+                            timers: previous.timers(),
+                            backing_bytes: previous.backing_bytes(),
+                            channel_bytes: previous.channel_bytes(),
+                        };
                         if had != self.share(process) {
                             return Err(format!("変える前の割り当てが {previous:?}、自分で設定した値は {:?}", self.share(process)));
                         }
-                        self.quotas.insert(process, Share { threads, ios, mapped, mappings });
+                        self.quotas.insert(process, Share { threads, ios, mapped, mappings, timers, backing_bytes, channel_bytes });
                         // 下げた割り当ての下で、あるマッピング全体の権限を変える。数を増やさない (結合で減りうる)
                         // ので、割り当てを理由に拒んではならない (レビュー cfdfa0a §1.3)。
                         if let Some((first, count)) = self.whole_backed_mapping(process, r.below(PAGES)) {

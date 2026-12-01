@@ -213,6 +213,23 @@ impl<T> List<T> {
         if at < self.items.len() { Some(self.items.remove(at)) } else { None }
     }
 
+    /// `from` 番目から `to` 番目の手前までを外し、後ろを前へ詰める。手数は外した数と後ろの数の和で、
+    /// 一つずつ外すときの二乗にならない。範囲が逆か列の外なら何も変えず偽。確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `from > to` か `to` が長さを超えれば偽で、何も変えない @test(removing_a_range_keeps_the_order_of_the_rest)
+    /// - 後: `from..to` の要素が無くなり、残りの順序は変わらず、確保も変わらない @test(removing_a_range_keeps_the_order_of_the_rest)
+    /// - 変える: self.items
+    #[must_use = "外せなかったこと (偽) を呼び出し側が扱う"]
+    pub(crate) fn remove_range(&mut self, from: usize, to: usize) -> bool {
+        if from > to || to > self.items.len() {
+            return false;
+        }
+        self.items.drain(from..to);
+        true
+    }
+
     /// 二つの位置の要素を入れ替える。どちらかが範囲の外なら何もせず `None`。
     ///
     /// # 契約
@@ -550,6 +567,29 @@ mod tests {
         }
         assert_eq!(list.insert_within(0, 7, Invariant::ObjectRefs), Err(Error::Broken(Invariant::ObjectRefs)));
         assert_eq!((list.len(), list.capacity()), (capacity, capacity));
+    }
+
+    #[test]
+    fn removing_a_range_keeps_the_order_of_the_rest() {
+        // 長さ 0..6 の全ての列で、全ての範囲 (逆の範囲と外へ出る範囲を含む) を外してみる。
+        for len in 0usize..6 {
+            for from in 0..=len.saturating_add(1) {
+                for to in 0..=len.saturating_add(1) {
+                    let values: Vec<usize> = (0..len).collect();
+                    let mut list: List<usize> = List::new();
+                    list.reserve(len).unwrap();
+                    for value in &values {
+                        list.push(*value).unwrap();
+                    }
+                    let capacity = list.capacity();
+                    let removed = list.remove_range(from, to);
+                    let expected: Vec<usize> = if from <= to && to <= len { values.iter().copied().filter(|v| *v < from || *v >= to).collect() } else { values.clone() };
+                    assert_eq!(removed, from <= to && to <= len);
+                    assert_eq!(list.iter().copied().collect::<Vec<usize>>(), expected);
+                    assert_eq!(list.capacity(), capacity, "外しても確保は変わらない");
+                }
+            }
+        }
     }
 
     #[test]

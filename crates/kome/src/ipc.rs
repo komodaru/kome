@@ -231,9 +231,10 @@ impl TryClone for Channel {
     /// - 拒む: 中身を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 等しい写し @test(a_restored_state_carries_the_channel_content)
     fn try_clone(&self) -> Result<Channel, Error> {
-        let Channel { spec, capacity, bytes, frames, senders, receivers, readable, writable } = self;
+        let Channel { spec, owner, capacity, bytes, frames, senders, receivers, readable, writable } = self;
         Ok(Channel {
             spec: *spec,
+            owner: *owner,
             capacity: *capacity,
             bytes: bytes.try_clone()?,
             frames: frames.try_clone()?,
@@ -248,6 +249,8 @@ impl TryClone for Channel {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Channel {
     spec: ChannelSpec,
+    /// 作ったプロセス。容量は、回収されるまでこのプロセスの割り当て ([`crate::Quota::channel_bytes`]) に数える。
+    pub(crate) owner: ProcessId,
     /// 持てるバイト数。
     pub(crate) capacity: u64,
     pub(crate) bytes: Queue<u8>,
@@ -349,7 +352,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 形の数か容量が 0 なら `Refused(BadChannelSpec)`。容量の合計が上限を超えれば `Exhausted(ChannelBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
+    /// - 拒む: 形の数か容量が 0 なら `Refused(BadChannelSpec)`。容量の合計が上限を超えれば `Exhausted(ChannelBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` が作った回収されていない通信路の容量の合計が割り当てを超えれば `Exhausted(ChannelBytes)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
     /// - 後: 空の通信路と、読めない・書ける状態の通知の資源を返す。`process` が両端を一つずつ保持する。容量はここで全て確保する @test(messages_keep_their_boundaries_and_order) @test(readers_and_writers_wait_on_the_channel)
     /// - 変える: self.channels, self.channel_bytes, self.objects, self.processes, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
@@ -363,6 +366,10 @@ impl Kernel {
             .filter(|total| *total <= self.limits.channel_bytes())
             .ok_or(Error::Exhausted(Resource::ChannelBytes))?;
         let limit = self.holdings_limit(process);
+        let quota = self.alive(process)?.quota.channel_bytes();
+        if self.channel_bytes_of(process).checked_add(capacity).is_none_or(|charged| charged > quota) {
+            return Err(Error::Exhausted(Resource::ChannelBytes));
+        }
         let owner = self.alive_mut(process)?;
         owner.senders.room_for_new(limit)?;
         owner.receivers.room_for_new(limit)?;
@@ -378,6 +385,7 @@ impl Kernel {
         let writable = self.objects.insert_reserved(Object::driven(true))?;
         let channel = self.channels.insert_reserved(Channel {
             spec,
+            owner: process,
             capacity,
             bytes,
             frames,
@@ -391,6 +399,16 @@ impl Kernel {
         owner.receivers.add_new(channel)?;
         self.channel_bytes = total;
         Ok(ChannelCreated { channel, readable, writable })
+    }
+
+    /// `process` が作り、まだ回収されていない通信路の容量の合計 (割り当て [`crate::Quota::channel_bytes`] に
+    /// 数える量)。数え直すので、手数は通信路の数に比例する (作るときだけ通る)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `process` が作った生きている通信路の容量の合計 (溢れれば `u64::MAX`) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
+    pub(crate) fn channel_bytes_of(&self, process: ProcessId) -> u64 {
+        self.channels.iter().filter(|(_, channel)| channel.owner == process).fold(0u64, |total, (_, channel)| total.saturating_add(channel.capacity))
     }
 
     /// `process` の、`end` の保持を一つ増やす。保持が無くなった端は増やせない。

@@ -13,7 +13,7 @@
 //! ([`Advanced`])。呼び出し側は、残っている間、同じ時刻でもう一度呼ぶ。通知をまとめたり
 //! 間引いたりはしない。待機の起床の順序と、消費する資源の数が変わってしまうからである。
 
-use crate::error::{Error, Invariant, Refusal};
+use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ProcessId, TimerId};
 use crate::kernel::{Due, DueEntry, Kernel};
 use crate::store::plain_try_clone;
@@ -82,15 +82,18 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`object` が生きていないか kome が数を決める資源なら拒み、固定の数が溢れれば `Exhausted(Pins)`。表が尽きれば `Exhausted(..)` @test(limits_are_refusals)
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` のタイマの数が割り当てに達していれば `Exhausted(Timers)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。`object` が生きていないか kome が数を決める資源なら拒み、固定の数が溢れれば `Exhausted(Pins)`。表が尽きれば `Exhausted(..)` @test(limits_are_refusals)
     /// - 後: `object` を固定した、止まったタイマを返す @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 変える: self.timers, self.objects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: なし
     /// - 不変: タイマの通知先は破棄されない @inv(OBJ-1)
     pub fn create_timer(&mut self, process: ProcessId, object: ObjectId) -> Result<TimerId, Error> {
-        self.alive(process)?;
+        let quota = self.alive(process)?.quota.timers();
         self.can_notify(object, 1)?;
+        if self.timers.iter().filter(|(_, timer)| timer.process == process).count() >= usize::try_from(quota).unwrap_or(usize::MAX) {
+            return Err(Error::Exhausted(Resource::Timers));
+        }
         self.timers.reserve()?;
         let timer = self.timers.insert_reserved(Timer { process, object, armed: None })?;
         self.pin(object)?;
@@ -271,9 +274,12 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 終了したプロセスはタイマを持たない @inv(PROC-1) @inv(TIME-1) @inv(OBJ-1)
     pub(crate) fn drop_timers_of(&mut self, process: ProcessId) -> Result<(), Error> {
+        // 前に見つけたスロットの次から探す。毎回先頭から探すと、タイマの数の二乗の手数になる。
+        let mut slot = 0u32;
         loop {
-            let found = self.timers.iter().find(|(_, timer)| timer.process == process).map(|(id, _)| id);
+            let found = self.timers.iter_from(slot).find(|(_, timer)| timer.process == process).map(|(id, _)| id);
             let Some(timer) = found else { return Ok(()) };
+            slot = timer.slot().saturating_add(1);
             self.drop_timer(timer).map_err(|_| Error::Broken(Invariant::TimeOrder))?;
             if self.timers.contains(timer) {
                 return Err(Error::Broken(Invariant::TimeOrder));

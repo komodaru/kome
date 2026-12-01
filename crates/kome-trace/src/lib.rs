@@ -12,7 +12,7 @@
 //! 入れ替える、書き換えると、照合値が合わなくなる。
 //!
 //! ```text
-//! kome-trace 1 #…            形式の版
+//! kome-trace 2 #…            形式の版 (2: 割り当てにタイマの数・作った実体と通信路のバイト数が加わった)
 //! instance 7 #…              実行インスタンスの識別
 //! limits threads=256 … #…    上限 (全て)
 //! > CreateProcess Bits64 4096 #…          入力
@@ -41,7 +41,7 @@ use kome::{
 };
 
 /// 形式の版を表す最初の行。
-const MAGIC: &str = "kome-trace 1";
+const MAGIC: &str = "kome-trace 2";
 
 /// 行の内容を、前の行までの照合値へ繋げる (FNV-1a)。
 ///
