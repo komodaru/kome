@@ -71,6 +71,7 @@
 | 項目は、埋めた頁にだけ、許した側でだけ当たる。位置は回り込まない | `TlbEntry`、`SoftTlb::probe` | Kani の証明 `a_tlb_entry_of_u32_hits_exactly_its_page`、`a_tlb_entry_of_u64_hits_exactly_its_page` (頁の大きさ、アドレス、位置、許可の全ての値) |
 | 埋める判定は基準の経路と同じである。許されないアクセスは、基準の経路と同じ失敗を返す | `SoftTlb::fill` (中で `Kernel::translate` を呼ぶ) | 決定的シミュレーションが、成功した読み書きと同じバイトを速い経路でもたどり、結果を頁ごとのモデルと比べる |
 | アドレス空間が変わったら、その範囲の項目を消す | `SoftTlb` は `SpaceObserver` である。`map_observed`、`unmap_observed`、`protect_observed` へ渡す | 決定的シミュレーションが、操作のたびに、全てのプロセスの全ての頁について、表に当たるアドレスをモデルと比べる。試験 `a_table_that_missed_a_change_is_caught` |
+| 通知を取りこぼした表 (観測の無い変更、飛んだ世代、写しから復元した状態、無くなったプロセス) は、使う前に空になる | `SoftTlb::sync` (表は最後に合わせた実行インスタンスと世代を覚える)。`SoftTlb::fill` は中で呼ぶ | 試験 `a_table_that_missed_a_change_empties_itself_before_it_is_used`。lint `fast-path` (`fill` が合わせること、実行インスタンスと世代の両方を比べること、飛んだ世代で空にすること) |
 | 項目の列は、作る時に一度だけ確保し、その後は動かさない (変換したコードが番地を埋め込む) | `SoftTlb::entries` | lint `fast-path` (列の数を変える呼び出しが無い) |
 | 変換したコードの頁へは、速い経路で書かせない。どの別名から書いても遅い経路へ落ちる | `SoftTlb::protect_code`、`SoftTlb::bar_writes`、`CodePages` | 決定的シミュレーション (同じ実体を別の範囲や別のプロセスが見せている場合を含む)。試験 `a_write_to_translated_code_through_the_table_is_caught` |
 | 速い経路で書けるようにした頁は、「書かれた頁」として取り出せる (頁ごとの変更の追跡) | `SoftTlb::take_dirty` | 決定的シミュレーションが、取り出した頁を、書けるようにした頁・実際に書いた頁と比べる |
@@ -79,7 +80,8 @@
 Host が守ること:
 
 - アドレス空間を変える操作は、通知つきの口で呼び、その受け取り手に全ての表を入れる。
-  写しから復元した後と、線形領域の中で実体を動かした後は `SoftTlb::flush` を呼ぶ。
+  実行を始めるたびに、変換したコードが表を読む前に `SoftTlb::sync` を呼ぶ (写しから復元した後と、
+  通知を取りこぼした後の表は、ここで空になる)。線形領域の中で実体を動かした後は `SoftTlb::flush` を呼ぶ。
   プロセスが終了したら (`Effect::ProcessExited`) `SpaceObserver::cleared` を呼ぶ。
 - コードを変換する前に `SoftTlb::protect_code` を呼ぶ。同じ実体を見せている他のプロセスの表が
   あれば、返ってきた頁で `SoftTlb::bar_writes` を呼ぶ。

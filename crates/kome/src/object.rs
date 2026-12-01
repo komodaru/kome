@@ -125,21 +125,28 @@ pub(crate) struct Object {
     pub(crate) max: u64,
     pub(crate) handles: u32,
     pub(crate) pins: u32,
-    /// 数を kome が決める資源 (通信路の通知)。外からの [`Kernel::signal`] を受け付けない。
+    /// 数を kome が決める資源 (終了の通知、通信路の通知)。外からの [`Kernel::signal`] も、タイマと I/O の通知も受け付けない。
     pub(crate) driven: bool,
     /// この資源を対象に持つ待機中のスレッド。登録順。
     pub(crate) waiters: List<ThreadId>,
 }
 
 impl Object {
+    /// 作ったプロセスが一つ保持する、数を Personality が決める資源 ([`Kernel::create_object`] だけが作る)。
+    ///
+    /// 保持と固定の数を引数で受け取らない。kome が数を決める資源 (終了の通知、通信路の通知) を、
+    /// 外から数を変えられる形で作る入口を無くすためである (レビュー 38ccff8 §E1)。
+    ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 数が `spec` の最初の数で、保持が `handles`、固定が `pins`、待機者の無い資源
-    pub(crate) const fn new(spec: SignalSpec, handles: u32, pins: u32) -> Object {
-        Object { mode: spec.mode, count: spec.initial, max: spec.max, handles, pins, driven: false, waiters: List::new() }
+    /// - 後: 数が `spec` の最初の数で、保持 1、固定 0、待機者の無い、外から数を変えられる資源
+    pub(crate) const fn guest(spec: SignalSpec) -> Object {
+        Object { mode: spec.mode, count: spec.initial, max: spec.max, handles: 1, pins: 0, driven: false, waiters: List::new() }
     }
 
-    /// 通信路の通知。数は 0 か 1 で、待機が成立しても変わらない。通信路が一つ固定する。
+    /// kome が数を決める資源: スレッドとプロセスの終了の通知、通信路の読める・書けるの通知。数は 0 か 1 で、
+    /// 待機が成立しても変わらない。作った者 (スレッド、プロセス、通信路) が一つ固定する。`signal` でも、
+    /// タイマや I/O の通知先としても数を変えられない ([`Refusal::DrivenObject`])。
     ///
     /// # 契約
     /// - 前: なし
@@ -169,7 +176,7 @@ impl Kernel {
         owner.objects.room_for_new(limit)?;
         self.objects.reserve()?;
         self.effects.promise(1)?;
-        let object = self.objects.insert(Object::new(spec, 1, 0))?;
+        let object = self.objects.insert(Object::guest(spec))?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.objects.add(object, limit)?;
         Ok(object)
@@ -275,7 +282,7 @@ impl Kernel {
     }
 
     /// kome が数を増やす通知先 (タイマ、I/O) として、`extra` 個の固定を追加できるか。
-    /// 数を kome が中身から決める資源 (通信路の通知) は、通知先にできない。
+    /// 数を kome が決める資源 (終了の通知、通信路の通知) は、通知先にできない。
     ///
     /// # 契約
     /// - 前: なし

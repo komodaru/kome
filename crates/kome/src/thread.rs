@@ -13,7 +13,7 @@ use crate::effect::Effect;
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ProcessId, ThreadId};
 use crate::kernel::Kernel;
-use crate::object::{Object, SignalMode, SignalSpec};
+use crate::object::Object;
 use crate::process::{ExitCode, Life};
 use crate::sched::{Priority, WorkerId};
 use crate::store::{List, TryClone};
@@ -100,7 +100,7 @@ pub enum ThreadPhase {
     Blocked,
 }
 
-/// スレッドが作られたときに返すもの: スレッドと、終了時に数が 1 になる資源。
+/// スレッドが作られたときに返すもの: スレッドと、終了時に数が 1 になる資源 (数は kome が決める)。
 pub type ThreadCreated = (ThreadId, ObjectId);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,12 +124,14 @@ pub(crate) struct Thread {
 }
 
 impl Kernel {
-    /// スレッドと、その終了時に数が 1 になる資源を作る。
+    /// スレッドと、その終了時に数が 1 になる資源を作る。資源の数は kome が決める: `signal` でも、タイマや
+    /// I/O の通知先としても変えられない (`Refused(DrivenObject)`。終わっていないスレッドを終わったと見せる、
+    /// 終わったスレッドの通知を下ろす、のどちらもできない)。
     ///
     /// # 契約
     /// - 前: なし
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。プロセスのスレッドが割り当てに達していれば `Exhausted(ProcessThreads)`。表・実行待ちの列・`Effect` の席が取れなければ `Exhausted(..)` @test(limits_are_refusals) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
-    /// - 後: `process` に属する新しいスレッドと、終了時に数が 1 になる資源を返す。`Start::Ready` なら実行待ちの列に入り、`Start::Suspended` なら停止要求を一つ持つ @test(process_is_created_run_exited_and_reclaimed) @test(suspension_combines_with_every_run_state)
+    /// - 後: `process` に属する新しいスレッドと、終了時に数が 1 になる、kome が数を決める資源を返す @test(an_exit_signal_moves_only_with_the_exit)。`Start::Ready` なら実行待ちの列に入り、`Start::Suspended` なら停止要求を一つ持つ @test(process_is_created_run_exited_and_reclaimed) @test(suspension_combines_with_every_run_state)
     /// - 変える: self.processes, self.threads, self.objects, self.ready, self.seq, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 終了の通知 `ThreadExited` と資源の破棄の席を、作るときに予約する @test(a_full_effect_queue_refuses_before_accepting)
@@ -147,7 +149,7 @@ impl Kernel {
         // 終了通知の資源の破棄と、スレッドの終了と、実行中のスレッドへの中断の要求 (スレッドが生きて
         // いる間ずっと持つ。貸すときに取ると、資源で席が尽きたときに貸せなくなる。レビュー e1a4c2c §2.5)。
         self.effects.promise(3)?;
-        let exit_signal = self.objects.insert(Object::new(SignalSpec::new(SignalMode::Keep, 1), 0, 1))?;
+        let exit_signal = self.objects.insert(Object::driven(false))?;
         let suspend = match start {
             Start::Ready => 0,
             Start::Suspended => 1,

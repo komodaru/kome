@@ -562,8 +562,15 @@ impl Kernel {
     /// 実行の文脈は戻らない。[`crate::Contexts`] に取り出したままの記録が残るので、そのスレッドを
     /// 続けるには Personality が文脈を作り直すか、スレッドを終えて記録を取り除く。
     ///
+    /// kome は実行器が本当に止まったかを確かめられない。取り戻すと、その実行が古い世代の最後の実行なら
+    /// 保留していた実体を手放し、`BackingReclaimed` を出しうる (台帳 MEM-1、MEM-3)。だから呼んでよいのは、
+    /// 実行器がその実行のゲストの命令とメモリへのアクセスを止め、二度と再開しないと分かったときだけである
+    /// (panic を `catch_unwind` で捕まえた、実行器のスレッドが終わった)。まだ動いている実行器を止めるには
+    /// [`Kernel::preempt_thread`] で中断を求め、実行権が返るのを待つ (レビュー 38ccff8 §A1。TLA+ の
+    /// RunPermits でも、取り戻し (`Abandon`) は実行権を失った (`Lose`) 後にだけ起きる)。
+    ///
     /// # 契約
-    /// - 前: なし
+    /// - 前: `worker` の実行器は実行 `run` のゲストの命令とメモリへのアクセスを止めていて、再開しない @caller
     /// - 拒む: `worker` に貸している実行が無ければ `Refused(NotRunning)`、貸している実行が `run` でなければ `Refused(StalePermit)`。どちらも何も変えない @test(an_abandoned_run_frees_its_thread_and_its_worker) @test(abandoning_a_run_the_worker_does_not_hold_changes_nothing)
     /// - 後: `Stop::Trap` で返されたのと同じく、スレッドをサービス中にする (終了の要求があれば終了させる)。worker は空き、取り出されていない中断の要求は外れ、古い世代の最後の実行なら保留を手放す。元の実行権は以後 `Refused(StalePermit)` @test(an_abandoned_run_frees_its_thread_and_its_worker) @test(an_abandoned_run_lets_the_process_exit_and_the_state_be_restored)
     /// - 変える: self.threads, self.running, self.ready, self.seq, self.processes, self.objects, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers

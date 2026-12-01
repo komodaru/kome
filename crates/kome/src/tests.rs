@@ -185,6 +185,39 @@ fn exit_signal_outlives_the_thread_while_someone_holds_it() {
     assert_eq!(drain(&mut k), vec![Effect::ObjectReclaimed { object: worker_exit }]);
 }
 
+/// 終了の通知は kome が数を決める (レビュー 38ccff8 §E1)。外から立てる・下ろす・タイマや I/O の通知先に
+/// する、のどれも何も変えずに拒み、待つ者は本当の終了でだけ起きる。
+#[test]
+fn an_exit_signal_moves_only_with_the_exit() {
+    let mut k = kernel();
+    let (p, process_exit) = process(&mut k);
+    let (watcher, _) = thread(&mut k, p);
+    let (target, target_exit) = thread(&mut k, p);
+    ok!(k, k.retain_object(p, target_exit));
+    ok!(k, k.retain_object(p, process_exit));
+    assert_eq!(trap(&mut k, W0), watcher);
+    assert_eq!(wait_any(&mut k, watcher, &[target_exit]), WaitStart::Blocked);
+    let driven = Error::Refused(Refusal::DrivenObject);
+    for exit in [target_exit, process_exit] {
+        let before = k.snapshot().unwrap();
+        assert_eq!(k.signal(exit, SignalOp::Set(1)), Err(driven), "終わっていないものの終了を外から立てた");
+        assert_eq!(k.signal(exit, SignalOp::Add(1)), Err(driven));
+        assert_eq!(k.create_timer(p, exit), Err(driven), "終了の通知をタイマで立てられる");
+        assert_eq!(k.prepare_io(p, IoLinks::NONE.with_notify(exit)), Err(driven), "終了の通知を I/O の完了で立てられる");
+        assert_eq!(k, before);
+    }
+    assert_eq!(k.thread_phase(watcher), Ok(ThreadPhase::Blocked));
+    ok!(k, k.terminate_thread(target, ExitCode::new(3)));
+    assert_eq!(k.thread_phase(watcher), Ok(ThreadPhase::Servicing));
+    // 終わったスレッドの通知は下ろせない。後から待つ者もすぐに成立する。
+    assert_eq!(k.signal(target_exit, SignalOp::Set(0)), Err(driven), "終わったスレッドの終了の通知を下ろせた");
+    assert_eq!(k.signal_count(target_exit), Ok(1));
+    assert_eq!(wait_any(&mut k, watcher, &[target_exit]), WaitStart::Done(WaitOutcome::Signaled { index: 0 }));
+    // 終了の通知は待機の対象と I/O の対象 (固定するだけ) には使える。
+    let io = ok!(k, k.prepare_io(p, IoLinks::NONE.with_target(process_exit)));
+    ok!(k, k.release_io(io));
+}
+
 #[test]
 fn exit_process_waits_for_running_threads_to_stop() {
     let (mut k, p, running, idle, permit) = first_of_two_lent();
@@ -1497,6 +1530,28 @@ fn peeking_shows_the_queue_without_taking_from_it() {
     assert_eq!(drain(&mut k), seen);
 }
 
+/// 見た後に実行が終わると、その実行への中断の要求は列から消え、後ろの `Effect` の位置が一つ前へ詰まる。
+/// 他の `Effect` は消えず、順序も変わらない。
+#[test]
+fn a_peeked_interrupt_is_withdrawn_when_its_run_ends() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (a, _) = thread(&mut k, p);
+    let (q, _) = process(&mut k);
+    let permit = ok!(k, k.grant_thread(W0, a));
+    ok!(k, k.preempt_thread(a));
+    ok!(k, k.exit_process(q, CODE));
+    let seen: Vec<Effect> = (0..k.pending_effects()).map(|at| k.peek_effect(at).unwrap()).collect();
+    let interrupt = Effect::Interrupt { worker: W0, thread: a, run: permit.run() };
+    assert_eq!(seen.first(), Some(&interrupt));
+    assert!(seen.len() >= 2);
+    assert_eq!(ok!(k, k.relinquish(permit, Stop::Yielded, Budget::new(0))), ThreadFate::Ready);
+    let rest: Vec<Effect> = seen.iter().copied().filter(|effect| *effect != interrupt).collect();
+    assert_eq!(k.pending_effects(), rest.len());
+    assert_eq!(k.peek_effect(0), rest.first().copied());
+    assert_eq!(drain(&mut k), rest);
+}
+
 #[test]
 fn a_snapshot_differs_from_a_state_that_moved_on() {
     let mut k = kernel();
@@ -1933,6 +1988,20 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             ("プロセスの参照の記録が整列していない", bent(|w| process_mut(&mut w.k, w.p).objects.corrupt_first_count(0))),
+            (
+                "終了の通知の資源の数を外から変えられる",
+                bent(|w| {
+                    let exit = thread_mut(&mut w.k, w.ready).exit_signal;
+                    w.k.objects.get_mut(exit).unwrap().driven = false;
+                }),
+            ),
+            (
+                "終了の通知の資源の数を外から変えられる",
+                bent(|w| {
+                    let exit = process_mut(&mut w.k, w.p).exit_signal;
+                    w.k.objects.get_mut(exit).unwrap().driven = false;
+                }),
+            ),
             ("プロセスの参照の記録が整列していない", bent(|w| process_mut(&mut w.k, w.p).backings.corrupt_first_count(0))),
             ("プロセスの I/O 数が一致しない", bent(|w| process_mut(&mut w.k, w.p).ios = 0)),
             ("古い世代の実行の数が一致しない", bent(|w| process_mut(&mut w.k, w.p).stale_runners = 1)),

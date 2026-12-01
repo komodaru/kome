@@ -149,6 +149,8 @@ Lose(t) ==
 
 \* ---- 貸した側 (ホスト) ----
 \* 失った実行権の実行を取り戻す (Kernel::abandon_run)。Trap で返したのと同じく、サービス中になる。
+\* 実装は lost を見られない (実行器が止まったかを kome は確かめられない)。lost[t] の条件は abandon_run の
+\* 契約の「前」(@caller) であり、ホストが守る (レビュー 38ccff8 §A1)。
 Abandon(t) ==
     /\ ~NoAbandon /\ lost[t]
     /\ run' = [run EXCEPT ![t] = "Servicing"]

@@ -44,7 +44,10 @@
 //! # 守ること
 //!
 //! - 表は、アドレス空間の変更の通知 ([`SpaceObserver`]) で消す。[`crate::map_observed`] などへ
-//!   [`SoftTlb`] を受け取り手として渡す。写しから復元した後は [`SoftTlb::flush`] を呼ぶ。
+//!   [`SoftTlb`] を受け取り手として渡す。
+//! - 実行を始めるたびに、変換したコードが表を読む前に [`SoftTlb::sync`] を呼ぶ。表は最後に合わせた
+//!   実行インスタンスと世代を覚えていて、通知を取りこぼした (観測の無い変更、飛んだ世代)、写しから
+//!   復元した、プロセスが無いときは全てを空にする。[`SoftTlb::fill`] は自分で合わせてから埋める。
 //! - 項目の列は、[`SoftTlb`] を作った時に一度だけ確保し、その後は動かさない。[`SoftTlb`] の値を
 //!   移しても、列の番地は変わらない。
 //! - 速い経路の結果は、基準の経路と同じでなければならない。決定的な試験が、当たった項目の位置と許可を
@@ -55,7 +58,7 @@ use crate::backend::{Contents, MapChange, SpaceObserver};
 use crate::error::{Error, Invariant, Refusal};
 use crate::id::{BackingId, ProcessId};
 use crate::io::HostError;
-use crate::kernel::Kernel;
+use crate::kernel::{InstanceId, Kernel};
 use crate::mem::{MapGen, MapSource, MemFault};
 use crate::store::List;
 
@@ -716,6 +719,9 @@ pub struct SoftTlb<W: TlbWord> {
     origins: List<Option<Origin>>,
     /// 前に [`SoftTlb::take_dirty`] を呼んでから、速い経路で書けるようにした頁 (昇順)。
     dirty: List<BackingPage>,
+    /// 項目が合っているアドレス空間: 実行インスタンスと世代。分からなければ `None` (項目は空)。
+    /// 通知の世代が続いていなければ、通知を取りこぼしたので全てを空にする (レビュー 38ccff8 §B)。
+    seen: Option<(InstanceId, MapGen)>,
 }
 
 impl<W: TlbWord> SoftTlb<W> {
@@ -731,7 +737,7 @@ impl<W: TlbWord> SoftTlb<W> {
         if !slots.is_power_of_two() || page.bytes() < 2 {
             return Err(Error::Refused(Refusal::Misaligned));
         }
-        Ok(SoftTlb { process, page, entries: List::filled(TlbEntry::EMPTY, slots)?, origins: List::filled(None, slots)?, dirty: List::new() })
+        Ok(SoftTlb { process, page, entries: List::filled(TlbEntry::EMPTY, slots)?, origins: List::filled(None, slots)?, dirty: List::new(), seen: None })
     }
 
     /// このプロセスの表である。
@@ -819,9 +825,11 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 前: なし
     /// - 拒む: 基準の経路が拒むなら同じ `Kernel` か `Fault`。表に載せられない頁や、コードの頁への書き込みは `Slow` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(what_the_table_cannot_hold_goes_to_the_slow_path)
     /// - 後: `addr` の頁の項目が、基準の経路と同じ実体の位置へ写り、許された側だけが当たる。コードの頁と、まだ書かれていない頁は書き込みの側が当たらない。書き込みで埋めた頁は書かれた頁に入る @inv(MEM-4) @test(a_filled_page_is_hit_with_the_position_of_the_reference_path) @test(a_page_holding_translated_code_is_never_written_through_the_table)
-    /// - 変える: self.entries, self.origins, self.dirty
-    /// - 失敗: 何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does)
+    /// - 変える: self.entries, self.origins, self.dirty, self.seen
+    /// - 失敗: 変えうる self.entries, self.origins, self.seen — 項目が今のアドレス空間と合っていなかった (通知を取りこぼした、別の実行インスタンス) なら、拒む前に全てを空にしている。合っていたなら何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
+    /// - 順序: 埋める前に [`SoftTlb::sync`] で今のアドレス空間と合わせる @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
     pub fn fill(&mut self, kernel: &Kernel, layout: &LinearLayout, code: &CodePages, addr: GuestAddr, access: Access) -> Result<TlbEntry<W>, NotFast> {
+        self.sync(kernel);
         let (origin, position) = self.resolve(kernel, layout, addr, access)?;
         let slot = self.slot(addr.get()).ok_or(BROKEN)?;
         if self.page != code.granule || page_base(code.granule, origin.page.at) != origin.page.at {
@@ -924,18 +932,40 @@ impl<W: TlbWord> SoftTlb<W> {
         }
     }
 
+    /// 項目を `kernel` の今のアドレス空間に合わせる。最後に合わせた (通知を受けた) 実行インスタンスと世代が
+    /// 今と違えば、通知を取りこぼしている (観測の無い `map`・`unmap`・`protect`、写しからの復元、
+    /// プロセスの終了) ので、全ての項目を空にする。空にしたかを返す。
+    ///
+    /// 当たった項目は照合なしで使われるので、実行器は実行を始めるたびに、変換したコードが表を読む前に
+    /// これを呼ぶ (実行の間はアドレス空間が変わらない。変えるのは単一 writer で、その間は実行していない)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 項目は `kernel` の今のアドレス空間と合っている。合っていなかった (世代か実行インスタンスが違う、プロセスが無い) なら全ての項目を空にして真、合っていれば何も変えずに偽 @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
+    /// - 変える: self.entries, self.origins, self.seen
+    pub fn sync(&mut self, kernel: &Kernel) -> bool {
+        let now = kernel.map_generation(self.process).ok().map(|generation| (kernel.instance(), generation));
+        let stale = now.is_none() || now != self.seen;
+        if stale {
+            self.flush();
+        }
+        self.seen = now;
+        stale
+    }
+
     /// 全ての項目を空にする。写しから復元した後と、線形領域の中で実体を動かした後に呼ぶ。
     /// 書かれた頁の覚えは残す。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 全ての項目が空になり、書かれた頁の覚えは残る @test(a_change_of_the_address_space_empties_exactly_the_pages_it_covers)
-    /// - 変える: self.entries, self.origins
+    /// - 後: 全ての項目が空になり、書かれた頁の覚えは残る。次の [`SoftTlb::sync`] までは、どのアドレス空間に合わせたかを忘れる @test(a_change_of_the_address_space_empties_exactly_the_pages_it_covers)
+    /// - 変える: self.entries, self.origins, self.seen
     pub fn flush(&mut self) {
         for (entry, origin) in self.entries.iter_mut().zip(self.origins.iter_mut()) {
             *entry = TlbEntry::EMPTY;
             *origin = None;
         }
+        self.seen = None;
     }
 
     /// `range` に重なる頁の項目を空にする。
@@ -956,10 +986,17 @@ impl<W: TlbWord> SoftTlb<W> {
 }
 
 impl<W: TlbWord> SpaceObserver for SoftTlb<W> {
-    fn changed(&mut self, process: ProcessId, _generation: MapGen, change: MapChange) {
+    fn changed(&mut self, process: ProcessId, generation: MapGen, change: MapChange) {
         if process != self.process {
             return;
         }
+        // 変更は世代を一つずつ進める。直前に合わせた世代の次でなければ、間の変更の通知を取りこぼしている。
+        let follows = self.seen.and_then(|(instance, seen)| seen.get().checked_add(1).filter(|next| *next == generation.get()).map(|_| instance));
+        let Some(instance) = follows else {
+            self.flush();
+            return;
+        };
+        self.seen = Some((instance, generation));
         match change {
             // 空いていた範囲に、埋めた項目は無い。
             MapChange::Mapped { .. } => {}
@@ -1097,6 +1134,57 @@ mod tests {
         assert_eq!(seen, vec![(backing, BackingOffset::new(2 * PAGE))]);
         assert_eq!((tlb.probe(addr, Access::Read), tlb.probe(addr, Access::Write)), (Some(position), None));
         tlb.take_dirty(|_| panic!("取り出した後に、書かれた頁が残っている"));
+    }
+
+    /// 観測を通さない変更、飛んだ世代、別の実行インスタンスのどれでも、古い項目は使われる前に消える。
+    #[test]
+    fn a_table_that_missed_a_change_empties_itself_before_it_is_used() {
+        let (mut kernel, process, backing, layout) = world();
+        let code = CodePages::new(page());
+        let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 4).unwrap();
+        map_observed(&mut kernel, &mut tlb, process, range(0x7000, 3 * PAGE), backed(backing, PAGE), Prot::READ_WRITE).unwrap();
+        let addr = GuestAddr::new(0x8123);
+        let position = Some(LinearOffset::new(2 * PAGE + 2 * PAGE + 0x123));
+        tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
+        // 埋めた時に合わせてあるので、何も変えない。
+        assert!(!tlb.sync(&kernel));
+        assert_eq!(tlb.probe(addr, Access::Read), position);
+        // 観測を通さずに外すと、項目はまだ当たる (照合なしで使われる)。合わせると消える。
+        kernel.unmap(process, range(0x8000, PAGE)).unwrap();
+        assert_eq!(tlb.probe(addr, Access::Read), position);
+        assert!(tlb.sync(&kernel));
+        assert_eq!(tlb.probe(addr, Access::Read), None);
+        assert!(!tlb.sync(&kernel));
+        // 埋める操作は、自分で合わせてから基準の経路で引く。外した頁は基準の経路と同じ失敗になる。
+        map_observed(&mut kernel, &mut tlb, process, range(0x8000, PAGE), backed(backing, 2 * PAGE), Prot::READ_WRITE).unwrap();
+        tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
+        kernel.unmap(process, range(0x8000, PAGE)).unwrap();
+        assert!(matches!(tlb.fill(&kernel, &layout, &code, addr, Access::Read), Err(NotFast::Fault(_))));
+        assert_eq!(tlb.probe(addr, Access::Read), None);
+        // 世代が一つ飛んだ通知を受けると、通知の範囲と関係なく全てを空にする。
+        map_observed(&mut kernel, &mut tlb, process, range(0x8000, PAGE), backed(backing, 2 * PAGE), Prot::READ_WRITE).unwrap();
+        tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
+        kernel.protect(process, range(0x7000, PAGE), Prot::READ).unwrap();
+        protect_observed(&mut kernel, &mut tlb, process, range(0x9000, PAGE), Prot::READ).unwrap();
+        assert_eq!(tlb.probe(addr, Access::Read), None);
+        // 空にした後は世代を覚えていないので、次の通知もまた空にし、合わせ直せば続きを追える。
+        assert!(tlb.sync(&kernel));
+        tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
+        protect_observed(&mut kernel, &mut tlb, process, range(0x9000, PAGE), Prot::READ_WRITE).unwrap();
+        assert_eq!(tlb.probe(addr, Access::Read), position);
+        // 写しから復元した状態は、世代が同じでも別の実行インスタンスなので、合わせると空になる。
+        let restored = kernel.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
+        assert_eq!(restored.map_generation(process), kernel.map_generation(process));
+        assert!(tlb.sync(&restored));
+        assert_eq!(tlb.probe(addr, Access::Read), None);
+        assert!(!tlb.sync(&restored));
+        // 復元した状態に合わせた表を元の状態で使う前に合わせると、また空になる。
+        tlb.fill(&restored, &layout, &code, addr, Access::Read).unwrap();
+        assert!(tlb.sync(&kernel));
+        // 外から flush した表は、どの状態とも合っていないと扱う。
+        tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
+        tlb.flush();
+        assert!(tlb.sync(&kernel));
     }
 
     #[test]

@@ -573,10 +573,35 @@ impl Sim {
     }
 
     /// 操作の前に `seen` 個あったキューの、それより後ろを監視へ渡す。キューは取り出さない。
-    fn observe(&mut self, seen: usize) -> Result<(), String> {
+    /// 取り出されていない `Effect` の列 (操作の前に覚え、操作の後の列と突き合わせる)。
+    fn pending(&self) -> Vec<Effect> {
+        (0..self.k.pending_effects()).map_while(|at| self.k.peek_effect(at)).collect()
+    }
+
+    /// 操作の前の列 `seen` と今の列を突き合わせ、操作が足した `Effect` の始まりの位置を返す。
+    ///
+    /// 列の途中から外れるのは、実行が終わって要らなくなった中断の要求だけである (Kernel::peek_effect の
+    /// 契約)。前の列の長さから読み始めると、外れた数だけ新しい `Effect` を読み飛ばす (レビュー 38ccff8 §F)。
+    fn fresh_from(&self, seen: &[Effect]) -> Result<usize, String> {
+        let mut at = 0usize;
+        for old in seen {
+            if self.k.peek_effect(at) == Some(*old) {
+                at = at.saturating_add(1);
+            } else if !matches!(old, Effect::Interrupt { .. }) {
+                return Err(format!("FX-1: 取り出していない Effect が列から消えた: {old:?}"));
+            }
+        }
+        Ok(at)
+    }
+
+    fn observe(&mut self, seen: &[Effect]) -> Result<(), String> {
         // 終了したプロセスの端は、終了の通知より先に外れている。捨てた中身が運んでいた資源の破棄も、
         // 通知より先に届く。モデルの端を先に外してから、順に見る。
-        let mut at = seen;
+        let first = self.fresh_from(seen)?;
+        if first < seen.len() {
+            self.reached.insert("fx:interrupt-withdrawn");
+        }
+        let mut at = first;
         while let Some(effect) = self.k.peek_effect(at) {
             if let Effect::ProcessExited { process, .. } = effect {
                 for (pipe, ..) in self.pipes.values_mut() {
@@ -585,7 +610,7 @@ impl Sim {
             }
             at = at.saturating_add(1);
         }
-        let mut at = seen;
+        let mut at = first;
         while let Some(effect) = self.k.peek_effect(at) {
             self.on_effect(effect)?;
             self.effects.push(effect);
@@ -941,6 +966,17 @@ impl Sim {
                 let expected = self.spaces.get(&process).map_or(Expect::Unmapped, |model| model.expect(start / PAGE, start % PAGE, Touch::Execute));
                 let translated = self.fast.translate_code(&self.k, process, start, expected)?;
                 self.reached.insert(if translated { "fast:code-translated" } else { "fast:code-fault" });
+                if translated {
+                    // 変換した直後のコードの頁へ書き込みを試す。書ける頁でも速い経路に載ってはならない。
+                    let write = self.spaces.get(&process).map_or(Expect::Unmapped, |model| model.expect(start / PAGE, start % PAGE, Touch::Write));
+                    match self.fast.access(&self.k, process, start, true, write)? {
+                        Reached::At(..) => return Err(format!("MEM-4: 変換したコードの頁 {start:#x} への書き込みが速い経路に載った")),
+                        Reached::Barred => {
+                            self.reached.insert("fast:code-not-written");
+                        }
+                        Reached::Slow | Reached::Wide | Reached::Fault => {}
+                    }
+                }
             }
             1 => {
                 let taken = self.fast.take_dirty(process)?;
@@ -1898,7 +1934,7 @@ impl Sim {
     fn step(&mut self, r: &mut Reader<'_>) -> Result<(), String> {
         let code = r.byte();
         let before = self.k.snapshot().map_err(|error| format!("写しを取れない: {error:?}"))?;
-        let seen = self.k.pending_effects();
+        let seen = self.pending();
         match self.op(code & 0x3f, r)? {
             Outcome::Accepted => self.accepted = self.accepted.saturating_add(1),
             Outcome::Skipped => {}
@@ -1913,7 +1949,7 @@ impl Sim {
             }
         }
         self.k.audit().map_err(|violation| format!("{}: {}", violation.invariant().code(), violation.detail()))?;
-        self.observe(seen)?;
+        self.observe(&seen)?;
         self.check_interrupts()?;
         self.check_pipes()?;
         self.check_waits()?;

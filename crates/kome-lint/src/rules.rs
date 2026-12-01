@@ -373,6 +373,20 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "driven-exits",
+        about: "終了の通知は kome が数を決める資源として作る。外から数を変えられる資源 (driven: false) を作るのは Object::guest だけで、それを呼ぶのは create_object だけ",
+        check: driven_exits,
+        keeps: &[
+            Keep { path: "crates/kome/src/audit.rs", needle: "ensure(!exit || object.driven, Invariant::ObjectRefs, \"終了の通知の資源の数を外から変えられる\")?;", why: "監査が、終了の通知が kome の決める資源であることを確かめていない", broken: "" },
+        ],
+        breaks: &[
+            |repo| repo.edit("crates/kome/src/thread.rs", |text| text.replace("self.objects.insert(Object::driven(false))?", "self.objects.insert(Object::guest(SignalSpec::new(SignalMode::Keep, 1)))?")),
+            |repo| repo.edit("crates/kome/src/process.rs", |text| text.replace("Object::driven(false)", "Object::guest(SignalSpec::new(SignalMode::Keep, 1))")),
+            |repo| repo.append(OBJECT_RS, "impl Object {\n    pub(crate) const fn exit() -> Object {\n        Object { mode: SignalMode::Keep, count: 0, max: 1, handles: 0, pins: 1, driven: false, waiters: List::new() }\n    }\n}"),
+            |repo| repo.append(OBJECT_RS, "fn quiet() -> Object {\n    Object { driven: false, ..Object::driven(false) }\n}"),
+        ],
+    },
+    Rule {
         id: "channel-model",
         about: "通信路のモデルは kome を使わず、決定的シミュレーションが結果・中身・通知をモデルと比べる。通知の数を変えられるのは通信路だけ",
         check: channel_model,
@@ -531,6 +545,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: LOOM_RS, needle: PANICKING_EXECUTOR_TEST, why: "Loom: panic した実行器の実行を取り戻し、別の worker が残りを実行する", broken: "fn a_panicking_executor()" },
             Keep { path: HOST_TESTS_RS, needle: PANICKING_EXECUTOR_TEST, why: "実スレッド: panic した実行器の実行を取り戻し、Failed に確定する", broken: "fn a_panicking_executor()" },
             Keep { path: TESTS_RS, needle: "fn an_abandoned_run_frees_its_thread_and_its_worker() {", why: "取り戻した実行のスレッドと worker が空く試験", broken: "fn an_abandoned_run() {" },
+            Keep { path: SCHED_RS, needle: "    /// - 前: `worker` の実行器は実行 `run` のゲストの命令とメモリへのアクセスを止めていて、再開しない @caller\n", why: "取り戻してよいのは実行器が二度と動かないときだけ (動いている実行の保留を外すと使用中の実体を回収する。レビュー 38ccff8 §A1)", broken: "    /// - 前: なし\n" },
             Keep { path: SIM_RS, needle: "        self.reached.insert(\"run:abandoned\");\n", why: "決定的シミュレーション: 実行を取り戻す道を通る", broken: "" },
             Keep { path: SIM_TESTS_RS, needle: "        \"run:abandoned\",\n", why: "決定的シミュレーション: 実行を取り戻す道に到達したことを確かめる", broken: "" },
             Keep { path: "tla/RunPermits.tla", needle: "LostReclaimable == \\A t \\in Threads : lost[t] => ENABLED Abandon(t)\n", why: "モデル: 失った実行権の実行は、貸した側がいつでも取り戻せる", broken: "LostReclaimable == TRUE\n" },
@@ -540,6 +555,7 @@ pub const RULES: &[Rule] = &[
         breaks: &[
             |repo| repo.edit(HOST_RS, |text| text.replace("match catch_unwind(AssertUnwindSafe(|| executor.run(permit, context))) {", "match Ok::<Stopped, ()>(executor.run(permit, context)) {")),
             |repo| repo.append(HOST_RS, "fn again<E: Executor>(executor: &mut E, permit: &RunPermit, context: &mut E::Context) -> Stopped { executor.run(permit, context) }"),
+            |repo| repo.append(HOST_RS, "fn give_back<C, P>(state: &mut State<C, P>, worker: WorkerId, lent: RunGen) -> Result<ThreadFate, Error> { state.kernel.abandon_run(worker, lent) }"),
         ],
     },
     Rule {
@@ -553,6 +569,9 @@ pub const RULES: &[Rule] = &[
             Keep { path: SCHED_RS, needle: "        if interrupted {\n            // 終わった実行への、まだ取り出されていない中断の要求は、もう止める相手がいない。外せば\n            // 席はスレッドの予約へ戻る (取り出し済みなら、取り出したときに戻っている)。\n            self.effects.cancel_interrupt(run);\n        }\n", why: "実行の終わりに、取り出されていない中断の要求を外す (キューの中の要求は、いつも実行中の実行を指す)", broken: "" },
             Keep { path: "crates/kome/src/audit.rs", needle: "fn audit_queued_interrupts(", why: "Kernel::audit が、キューの中の中断の要求が実行中の実行を指すことと数を確かめる", broken: "fn audit_queued_interrupts_unused(" },
             Keep { path: TESTS_RS, needle: "fn creating_objects_until_the_seats_run_out_never_stops_a_grant() {", why: "資源で席が尽きても grant が失敗しない試験", broken: "fn creating_objects() {" },
+            Keep { path: SIM_RS, needle: "            } else if !matches!(old, Effect::Interrupt { .. }) {\n                return Err(format!(\"FX-1: 取り出していない Effect が列から消えた: {old:?}\"));\n            }", why: "決定的シミュレーションは、前に見た列と今の列を並べて照合する。列から消えてよいのは終わった実行への中断の要求だけ (レビュー 38ccff8 §F: 位置だけで新しい Effect を数えると、要求が外れた分だけ見落とす)", broken: "            }" },
+            Keep { path: SIM_RS, needle: "        let first = self.fresh_from(seen)?;\n", why: "新しく出た Effect を、照合した位置から数える", broken: "        let first = seen.len();\n" },
+            Keep { path: TESTS_RS, needle: "fn a_peeked_interrupt_is_withdrawn_when_its_run_ends() {", why: "見た中断の要求が実行の終わりに外れる試験 (peek_effect の契約)", broken: "fn withdrawn() {" },
         ],
         breaks: &[
             |repo| repo.edit(SCHED_RS, |text| text.replacen("        let run_gen = self.seq;\n", "        self.effects.promise(1)?;\n        let run_gen = self.seq;\n", 1)),
@@ -855,6 +874,12 @@ pub const RULES: &[Rule] = &[
             Keep { path: FAST_MODEL_RS, needle: "        let wide = self.tlbs.len() % 4 == 3;", why: "決定的シミュレーションが、頁の大きさが粒度と違う表を作ること", broken: "        let wide = false;" },
             Keep { path: FAST_MODEL_RS, needle: "        if self.wide.contains(&process) {\n            return Err(format!(\"MEM-4: 粒度の違う", why: "粒度の違う表に当たる項目が無いことを確かめる", broken: "        if false {\n            return Err(format!(\"MEM-4: 粒度の違う" },
             Keep { path: SIM_TESTS_RS, needle: "        \"fast:wide-table\",\n", why: "決定的シミュレーションが、粒度の違う表へのアクセスに到達することを確かめる", broken: "" },
+            Keep { path: FAST_RS, needle: "access: Access) -> Result<TlbEntry<W>, NotFast> {\n        self.sync(kernel);\n", why: "埋める前に、表を今のアドレス空間 (実行インスタンスと世代) に合わせる (レビュー 38ccff8 §B)", broken: "access: Access) -> Result<TlbEntry<W>, NotFast> {\n" },
+            Keep { path: FAST_RS, needle: "        let stale = now.is_none() || now != self.seen;\n", why: "合わせるときは、実行インスタンスと世代の両方を比べる (レビュー 38ccff8 §B)", broken: "        let stale = now.map(|now| now.1) != self.seen.map(|seen| seen.1);\n" },
+            Keep { path: FAST_RS, needle: "        let Some(instance) = follows else {\n            self.flush();\n            return;\n        };", why: "直前の世代の次でない通知は、取りこぼしがあるので全てを空にする (レビュー 38ccff8 §B)", broken: "        let instance = follows.unwrap_or(InstanceId::new(0));" },
+            Keep { path: FAST_RS, needle: "        self.seen = None;\n    }\n", why: "空にした表は、どのアドレス空間に合わせたかを忘れる", broken: "    }\n" },
+            Keep { path: FAST_RS, needle: "    fn a_table_that_missed_a_change_empties_itself_before_it_is_used() {", why: "取りこぼした変更で表が空になる試験 (レビュー 38ccff8 §B)", broken: "    fn missed() {" },
+            Keep { path: SIM_RS, needle: "                        Reached::At(..) => return Err(format!(\"MEM-4: 変換したコードの頁 {start:#x} への書き込みが速い経路に載った\")),", why: "決定的シミュレーションが、変換した直後のコードの頁への書き込みを試す", broken: "                        Reached::At(..) => {}" },
         ],
         breaks: &[
             |repo| repo.append(FAST_RS, "impl<W: TlbWord> SoftTlb<W> {\n    fn grow(&mut self) {\n        self.entries.reserve(1).ok();\n    }\n}"),
@@ -2443,6 +2468,11 @@ fn lost_runs(repo: &Repo, report: &mut Report) {
     if host.matches("executor.run(").count() != 1 || !host.contains(caught) {
         report.add_at(repo, HOST_RS, "executor.run(", format!("実行器は一か所で、panic を捕まえて呼ぶ (`{caught}`)"));
     }
+    // 実行を取り戻すのは、panic を捕まえて実行器が二度と動かないと分かった一か所だけ。動いている実行器の
+    // 実行を取り戻すと、古い世代の保留が外れて使用中の実体を回収しうる (レビュー 38ccff8 §A1)。
+    if host.matches("abandon_run(").count() != 1 {
+        report.add_at(repo, HOST_RS, "abandon_run(", "実行の取り戻し (abandon_run) は、panic を捕まえた後の一か所だけで呼ぶ");
+    }
 }
 
 fn interrupt_seats(repo: &Repo, report: &mut Report) {
@@ -3013,6 +3043,76 @@ fn dup_free(repo: &Repo, report: &mut Report) {
     for entry in &known {
         if !found.iter().any(|group| dup::listed(group, entry)) {
             report.add(dup::KNOWN, entry.line, "一覧にあるが、もう写しではない。行を消す");
+        }
+    }
+}
+
+/// 外から数を変えられる資源 (`driven: false`) の作り方を一か所に閉じる (レビュー 38ccff8 §E1)。
+fn driven_exits(repo: &Repo, report: &mut Report) {
+    use syn::visit::Visit;
+    /// 関数ごとに、`Object::guest` の呼び出しと、`driven` に `false` を書く `Object { .. }` の行を集める。
+    struct Finder {
+        within: Vec<String>,
+        guest_calls: Vec<(String, usize)>,
+        quiet_literals: Vec<(String, usize)>,
+    }
+    impl Finder {
+        fn here(&self) -> String {
+            self.within.last().cloned().unwrap_or_default()
+        }
+    }
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            self.within.push(item.sig.ident.to_string());
+            syn::visit::visit_item_fn(self, item);
+            self.within.pop();
+        }
+        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+            self.within.push(item.sig.ident.to_string());
+            syn::visit::visit_impl_item_fn(self, item);
+            self.within.pop();
+        }
+        fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+            let names: Vec<String> = expr.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+            if names.ends_with(&["Object".to_owned(), "guest".to_owned()]) {
+                let line = expr.path.segments.first().map_or(1, |segment| segment.ident.span().start().line);
+                self.guest_calls.push((self.here(), line));
+            }
+            syn::visit::visit_expr_path(self, expr);
+        }
+        fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
+            if expr.path.is_ident("Object") {
+                for field in &expr.fields {
+                    let named = matches!(&field.member, syn::Member::Named(name) if name == "driven");
+                    let quiet = matches!(&field.expr, syn::Expr::Lit(lit) if matches!(&lit.lit, syn::Lit::Bool(value) if !value.value));
+                    // `driven` を値で決める書き方 (`driven: on`) も、`false` と同じく外から変えられる資源を作りうる。
+                    // 写しが元の値を写す (`driven: *driven`) のは入口を増やさない。
+                    let copied = matches!(&field.expr, syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) && matches!(&*unary.expr, syn::Expr::Path(path) if path.path.is_ident("driven")));
+                    let unknown = !matches!(&field.expr, syn::Expr::Lit(_)) && !copied;
+                    if named && (quiet || unknown) {
+                        self.quiet_literals.push((self.here(), expr.path.segments.first().map_or(1, |segment| segment.ident.span().start().line)));
+                    }
+                }
+            }
+            syn::visit::visit_expr_struct(self, expr);
+        }
+    }
+    for (path, text) in kernel_files(repo) {
+        let Ok(file) = syn::parse_file(text) else {
+            report.add(path, 1, "構文を読めない");
+            continue;
+        };
+        let mut finder = Finder { within: Vec::new(), guest_calls: Vec::new(), quiet_literals: Vec::new() };
+        finder.visit_file(&file);
+        for (function, line) in finder.guest_calls {
+            if !(path == OBJECT_RS && function == "create_object") {
+                report.add(path, line, "外から数を変えられる資源 (Object::guest) を create_object の外で作っている。kome が数を決める資源 (終了の通知など) は Object::driven で作る");
+            }
+        }
+        for (function, line) in finder.quiet_literals {
+            if !(path == OBJECT_RS && function == "guest") {
+                report.add(path, line, "driven: false の Object を Object::guest の外で組み立てている (外から数を変えられる資源の入口を増やさない)");
+            }
         }
     }
 }

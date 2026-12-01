@@ -384,6 +384,7 @@ impl Kernel {
     /// - 前: なし
     /// - 拒む: `at` 番目が無ければ `None`
     /// - 後: 取り出していない `Effect` の `at` 番目 (0 が次に取り出すもの)。状態は変えない @test(peeking_shows_the_queue_without_taking_from_it)
+    /// - 不変: 見た `Effect` の位置は、取り出すか、実行が終わるまでしか保たれない。実行が終わると (返す、取り戻す、手放す) その実行への `Effect::Interrupt` は列から外れ、後ろの `Effect` が前へ詰まる。他の `Effect` は外れない @inv(FX-1) @test(a_peeked_interrupt_is_withdrawn_when_its_run_ends)
     /// - 順序: なし
     #[must_use]
     pub fn peek_effect(&self, at: usize) -> Option<Effect> {

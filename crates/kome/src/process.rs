@@ -14,7 +14,7 @@ use crate::id::{Id, Kind, ObjectId, ProcessId, ThreadId, kind};
 use crate::ipc::End;
 use crate::kernel::Kernel;
 use crate::mem::Space;
-use crate::object::{Object, SignalMode, SignalSpec};
+use crate::object::Object;
 use crate::store::{List, TryClone};
 use crate::thread::Run;
 
@@ -64,7 +64,7 @@ pub enum ProcessPhase {
     Draining,
 }
 
-/// プロセスが作られたときに返すもの: プロセスと、終了時に数が 1 になる資源。
+/// プロセスが作られたときに返すもの: プロセスと、終了時に数が 1 になる資源 (数は kome が決める)。
 pub type ProcessCreated = (ProcessId, ObjectId);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,7 +432,7 @@ impl Kernel {
         Ceiling(self.limits.mappings().min(quota))
     }
 
-    /// プロセスと、その終了時に数が 1 になる資源を作る。
+    /// プロセスと、その終了時に数が 1 になる資源を作る。資源の数は kome が決める (スレッドの終了の通知と同じ)。
     ///
     /// 終了通知の資源は誰にも保持されていない。待つ側のプロセスが
     /// [`Kernel::retain_object`] で保持する。
@@ -440,7 +440,7 @@ impl Kernel {
     /// # 契約
     /// - 前: なし
     /// - 拒む: 表か `Effect` の席が取れなければ `Exhausted(..)` @test(limits_are_refusals)
-    /// - 後: スレッドも保持も無い生きたプロセスと、誰も保持していない終了の資源を返す @test(process_is_created_run_exited_and_reclaimed)
+    /// - 後: スレッドも保持も無い生きたプロセスと、誰も保持していない、kome が数を決める終了の資源を返す @test(process_is_created_run_exited_and_reclaimed) @test(an_exit_signal_moves_only_with_the_exit)
     /// - 変える: self.processes, self.objects, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 終了の資源の破棄・`ProcessExited`・`ProcessReclaimed` の席を作るときに予約する @test(a_full_effect_queue_refuses_before_accepting)
@@ -450,7 +450,7 @@ impl Kernel {
         self.objects.reserve()?;
         // 終了通知の資源の破棄、プロセスの終了、プロセスの回収。
         self.effects.promise(3)?;
-        let exit_signal = self.objects.insert(Object::new(SignalSpec::new(SignalMode::Keep, 1), 0, 1))?;
+        let exit_signal = self.objects.insert(Object::driven(false))?;
         let process = self.processes.insert(Process {
             life: Life::Alive,
             quota: Quota::UNLIMITED,

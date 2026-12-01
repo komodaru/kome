@@ -349,6 +349,11 @@ impl Kernel {
             ensure(u64::from(object.pins) == self.pins_of(id), Invariant::ObjectRefs, "資源の固定数が一致しない")?;
             ensure(handles > 0 || object.pins > 0, Invariant::ObjectRefs, "参照の無い資源が残っている")?;
             ensure(object.count <= object.max, Invariant::ObjectRefs, "資源の数が上限を超えている")?;
+            // 終了の通知は kome が数を決める。外から立てられると終わっていないスレッドを終わったと見せ、
+            // 下ろせると終わったスレッドを待つ者が起きなくなる (レビュー 38ccff8 §E1)。
+            let exit = self.threads.iter().any(|(_, thread)| thread.exit_signal == id)
+                || self.processes.iter().any(|(_, process)| process.exit_signal == id);
+            ensure(!exit || object.driven, Invariant::ObjectRefs, "終了の通知の資源の数を外から変えられる")?;
         }
         Ok(())
     }
