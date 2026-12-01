@@ -160,9 +160,9 @@ impl Kernel {
         if let Some(armed) = entry.armed {
             self.due_remove(armed.at, armed.seq, Due::Timer(timer))?;
         }
-        if let Some(maker) = self.processes.get_mut(entry.process) {
-            maker.charged.timers = maker.charged.timers.checked_sub(1).ok_or(Error::Broken(Invariant::TimeOrder))?;
-        }
+        // タイマはプロセスが表から消える前に全て消える (drop_timers_of)。作ったプロセスは必ずある。
+        let maker = self.processes.get_mut(entry.process).ok_or(Error::Broken(Invariant::ProcessTree))?;
+        maker.charged.timers = maker.charged.timers.checked_sub(1).ok_or(Error::Broken(Invariant::TimeOrder))?;
         self.unpin(entry.object)
     }
 

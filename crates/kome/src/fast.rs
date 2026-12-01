@@ -655,14 +655,8 @@ impl CodePages {
     /// - 後: `backing` の頁が一つも残らず、他の頁は残る @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 変える: self.pages
     pub fn forget(&mut self, backing: BackingId) {
-        // 頁は (実体, 位置) の順に並ぶので、一つの実体の頁は続いている。まとめて外す。
-        let pages = self.pages.as_slice();
-        let (from, to) = (pages.partition_point(|page| page.backing < backing), pages.partition_point(|page| page.backing <= backing));
-        // partition_point の二つの位置は `from <= to <= 長さ` を満たすので、外せないことは無い。満たさない
-        // 列 (順序が崩れた) でも、実体の頁を一つずつ探して外す道で、約束 (一つも残らない) は守る。
-        if !self.pages.remove_range(from, to) {
-            while self.pages.remove_first(|page| page.backing == backing).is_some() {}
-        }
+        // 一度の走査で、`backing` の頁だけを外して残りを詰める (頁の数に比例。頁ごとに探し直さない)。
+        self.pages.retain(|page| page.backing != backing);
     }
 
     /// `page` のバイトを一つでも含む頁が入っているか。粒度の違う頁を渡しても、含むバイトで答える

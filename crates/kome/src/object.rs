@@ -360,7 +360,7 @@ impl Kernel {
     /// - 不変: 固定の数と固定している者の数が一致する @inv(OBJ-1)
     pub(crate) fn unpin(&mut self, object: ObjectId) -> Result<(), Error> {
         if self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?.drop_pin()? {
-            self.reclaim_object_if_unused(object)?;
+            self.reclaim_object(object)?;
         }
         Ok(())
     }
@@ -379,7 +379,7 @@ impl Kernel {
         let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
         entry.waiters.remove_first(|waiter| *waiter == thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
         if entry.drop_pin()? {
-            self.reclaim_object_if_unused(object)?;
+            self.reclaim_object(object)?;
         }
         Ok(())
     }
@@ -396,23 +396,26 @@ impl Kernel {
     pub(crate) fn drop_handle(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         entry.handles = entry.handles.checked_sub(1).ok_or(Error::Broken(Invariant::ObjectRefs))?;
-        if entry.handles != 0 || entry.pins != 0 {
-            return Ok(());
+        if entry.handles == 0 && entry.pins == 0 {
+            self.reclaim_object(object)?;
         }
-        self.reclaim_object_if_unused(object)
+        Ok(())
     }
 
+    /// 保持も固定も無くなった資源を破棄する。呼ぶ側は、保持か固定を外した同じ引き当てで、どちらも
+    /// 無くなったことを見てから呼ぶ (もう一度の引き当てで判定し直さない)。
+    ///
     /// # 契約
-    /// - 前: なし
-    /// - 拒む: `object` が無ければ `Broken(ObjectRefs)`。保持も固定も無いのに待機者が残っていれば `Broken(WaitOnce)`。`Effect` の席が予約されていなければ `Broken(EffectsKept)`
-    /// - 後: 保持も固定も無ければ資源を破棄して `ObjectReclaimed` を出す。あれば何もしない
+    /// - 前: `object` の保持も固定も 0 である @caller
+    /// - 拒む: `object` が無ければ `Broken(ObjectRefs)`。保持か固定が残っていれば `Broken(ObjectRefs)` (前の条件が破れた)。待機者が残っていれば `Broken(WaitOnce)`。`Effect` の席が予約されていなければ `Broken(EffectsKept)`
+    /// - 後: 資源を破棄して `ObjectReclaimed` を出す
     /// - 変える: self.objects, self.effects
     /// - 失敗: 何も変えない
     /// - 不変: 使用中の資源を破棄しない @inv(OBJ-1) @inv(FX-1)
-    fn reclaim_object_if_unused(&mut self, object: ObjectId) -> Result<(), Error> {
+    fn reclaim_object(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         if entry.handles != 0 || entry.pins != 0 {
-            return Ok(());
+            return Err(Error::Broken(Invariant::ObjectRefs));
         }
         if !entry.waiters.is_empty() {
             return Err(Error::Broken(Invariant::WaitOnce));

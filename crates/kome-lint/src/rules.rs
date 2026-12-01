@@ -475,6 +475,16 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "flux-shapes",
+        about: "Flux が確かめる crate (kome、kome-host-std、kome-trace) で、Flux の推論が内部エラーで止まる書き方 (`fold` の閉包で組を分解する) をしない (2026-12-01 の CI の flux)",
+        check: flux_shapes,
+        keeps: &[],
+        breaks: &[
+            |repo| repo.append("crates/kome/src/audit.rs", "fn flux_folded(items: &[(u32, u64)]) -> u64 {\n    items.iter().fold(0u64, |total, (_, item)| total.saturating_add(*item))\n}"),
+            |repo| repo.append(HOST_RS, "fn flux_folded(items: &[(u32, u64)]) -> u64 {\n    items.iter().fold(0u64, |total, &(_, item): &(u32, u64)| total.saturating_add(item))\n}"),
+        ],
+    },
+    Rule {
         id: "hot-paths",
         about: "よく通る道の手数を、大きさに比例させない・要素ごとに回さない: 待機列は両端キューで先頭から外し、起こした待機の残りは一箇所だけ見る。通信路の中身は切れ目ごとに一括で写す。割り当ての確認はプロセスの記録で行う (レビュー 38ccff8 §P3-§P6)",
         check: hot_paths,
@@ -488,7 +498,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: BENCH_RS, needle: "\"待機者 1024 本を通知一回で起こす\"", why: "多くの待機者を一度に起こす手数を測り、二乗に戻る退行を判定で捕まえる", broken: "\"待機者を起こす\"" },
         ],
         breaks: &[
-            |repo| repo.edit("crates/kome/src/store.rs", |text| text.replacen("        let moved = out.len().min(self.items.len());\n", "        let moved = out.len().min(self.items.len());\n        for (slot, value) in out.iter_mut().zip(self.items.iter()) {\n            *slot = *value;\n        }\n", 1)),
+            |repo| repo.edit("crates/kome/src/store.rs", |text| text.replacen("        let moved = out.len().min(self.items.len());\n", "        let moved = out.len().min(self.items.len());\n        out.iter_mut().zip(self.items.iter()).for_each(|(to, from)| *to = *from);\n", 1)),
             |repo| repo.edit("crates/kome/src/wait.rs", |text| text.replacen("                Some(outcome) => {\n", "                Some(outcome) => {\n                    let _seen = self.objects.get(object).is_some_and(|o| o.waiters.iter().any(|w| *w == thread));\n", 1)),
         ],
     },
@@ -2950,7 +2960,7 @@ fn hot_paths(repo: &Repo, report: &mut Report) {
     // 待機を確定する道 (settle) と通信路の取り出し (drain_into) は、列の全体や要素ごとの反復をしない。
     for (path, function, banned, why) in [
         ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", ".waiters.iter()", "待機を確定する道が待機列の全体を見ている (一度に起きる待機者の数の二乗になる)"),
-        ("crates/kome/src/store.rs", "    pub(crate) fn drain_into(", "for (slot, value)", "通信路の中身を要素ごとに写している"),
+        ("crates/kome/src/store.rs", "    pub(crate) fn drain_into(", "self.items.iter()", "通信路の中身を、両端キューを一つずつたどって写している (要素ごとの分岐になる)"),
     ] {
         let text = repo.text(path);
         let Some(start) = text.find(function) else {
@@ -2961,6 +2971,15 @@ fn hot_paths(repo: &Repo, report: &mut Report) {
         if body.contains(banned) {
             report.add_at(repo, path, function, why);
         }
+    }
+}
+
+fn flux_shapes(repo: &Repo, report: &mut Report) {
+    // Flux が確かめるのは各 crate の src/**/*.rs (`[package.metadata.flux]` の include) である。
+    let files: Vec<(&str, &str)> =
+        ["crates/kome/src/", "crates/kome-host-std/src/", "crates/kome-trace/src/"].into_iter().flat_map(|src| repo.under(src, ".rs")).collect();
+    for (path, line, message) in crate::flux_shapes::check(&files) {
+        report.add(&path, line, message);
     }
 }
 

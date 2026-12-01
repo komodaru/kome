@@ -10,6 +10,7 @@
 pub use kome_contract as contract;
 pub mod cover;
 pub mod dup;
+mod flux_shapes;
 mod frames;
 mod holders;
 mod host_shape;

@@ -228,11 +228,23 @@ impl Kernel {
     fn audit_charged(&self) -> Result<(), Violation> {
         for (id, process) in self.processes.iter() {
             // 作った資源の量は、作るときと回収するときに数える。表から数え直した値と一致する。
-            let recount = Charged {
-                timers: u32::try_from(count(self.timers.iter().filter(|(_, timer)| timer.process == id))).unwrap_or(u32::MAX),
-                backing_bytes: self.backings.iter().filter(|(_, backing)| backing.owner == id).fold(0u64, |total, (_, backing)| total.saturating_add(backing.len)),
-                channel_bytes: self.channels.iter().filter(|(_, channel)| channel.owner == id).fold(0u64, |total, (_, channel)| total.saturating_add(channel.capacity)),
-            };
+            // 一つずつ足す素直な繰り返しで数える (要素の組を分ける閉包を fold に渡す形は、Flux の推論が扱えない)。
+            let mut recount = Charged::NONE;
+            for (_, timer) in self.timers.iter() {
+                if timer.process == id {
+                    recount.timers = recount.timers.saturating_add(1);
+                }
+            }
+            for (_, backing) in self.backings.iter() {
+                if backing.owner == id {
+                    recount.backing_bytes = recount.backing_bytes.saturating_add(backing.len);
+                }
+            }
+            for (_, channel) in self.channels.iter() {
+                if channel.owner == id {
+                    recount.channel_bytes = recount.channel_bytes.saturating_add(channel.capacity);
+                }
+            }
             ensure(process.charged == recount, Invariant::ProcessTree, "プロセスが作った資源の量の記録が、表から数え直した値と合わない")?;
         }
         Ok(())
