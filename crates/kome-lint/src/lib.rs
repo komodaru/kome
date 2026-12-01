@@ -11,6 +11,7 @@ pub use kome_contract as contract;
 pub mod cover;
 pub mod dup;
 mod frames;
+mod host_shape;
 mod ran;
 mod rules;
 mod scan;

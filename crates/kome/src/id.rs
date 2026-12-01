@@ -375,7 +375,7 @@ impl<K: Kind, T> Arena<K, T> {
     /// - 前: なし
     /// - 拒む: 上限に達していれば `Exhausted(K::RESOURCE)`、スロット番号が尽きていれば `Exhausted(Identifiers)`、確保に失敗すれば `Exhausted(HostMemory)`
     /// - 後: 次の `insert` が成功する @flux
-    /// - 変える: self.slots, self.free
+    /// - 変える: self.slots, self.free @capacity
     /// - 失敗: 変えうる self.slots — 確保済みの容量だけが増え、要素も比較される状態も変わらない
     #[cfg_attr(flux, flux::spec(fn(self: &mut Arena<K, T>[@arena]) -> Result<(), Error>{ok: ok => arena.live < arena.limit}))]
     pub(crate) fn reserve(&mut self) -> Result<(), Error> {
@@ -398,7 +398,7 @@ impl<K: Kind, T> Arena<K, T> {
     /// - 前: なし
     /// - 拒む: 生きている数と `count` の和が上限を超えれば `Exhausted(K::RESOURCE)`、スロット番号が足りなければ `Exhausted(Identifiers)`、確保に失敗すれば `Exhausted(HostMemory)`
     /// - 後: 続く `count` 回の `insert` が成功する @flux
-    /// - 変える: self.slots, self.free
+    /// - 変える: self.slots, self.free @capacity
     /// - 失敗: 変えうる self.slots — 確保済みの容量だけが増え、要素も比較される状態も変わらない
     #[cfg_attr(flux, flux::spec(fn(self: &mut Arena<K, T>[@arena], count: u32) -> Result<(), Error>{ok: ok => arena.live + count <= arena.limit}))]
     pub(crate) fn reserve_many(&mut self, count: u32) -> Result<(), Error> {
@@ -442,6 +442,35 @@ impl<K: Kind, T> Arena<K, T> {
         };
         self.live = self.live.saturating_add(1);
         Ok(id)
+    }
+
+    /// 確保なしで、上限の中で、次の [`Arena::insert`] が成功するか ([`Arena::reserve`] が何も足さずに成功する状態か)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 生きている数が上限より小さく、空きのスロットがあるか、確保なしで新しいスロットとその空きの列の場所を足せるときちょうど真 @test(an_insert_into_a_reserved_place_never_fails_but_an_unreserved_one_is_broken)
+    fn has_room(&self) -> bool {
+        let fresh = self.slots.len() < self.slots.capacity()
+            && u32::try_from(self.slots.len()).is_ok()
+            && self.free.capacity() > self.slots.len();
+        self.live < self.limit && (!self.free.is_empty() || fresh)
+    }
+
+    /// 前もって [`Arena::reserve`] か [`Arena::reserve_many`] で取った場所へ入れる。取った場所があれば失敗しない
+    /// (確保もしない) ので、作る操作は、予約の後の挿入で失敗しない (レビュー e1a4c2c §2.7)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 場所を取っていなければ、何も変えずに `Broken(IdFresh)`。空きスロットの列が実在しないスロットを指していれば `Broken(IdFresh)` @test(an_insert_into_a_reserved_place_never_fails_but_an_unreserved_one_is_broken)
+    /// - 後: [`Arena::insert`] と同じ。確保しない @test(an_insert_into_a_reserved_place_never_fails_but_an_unreserved_one_is_broken)
+    /// - 変える: self.slots, self.free, self.live
+    /// - 失敗: 変えうる self.free — 空きスロットの列が壊れているとき (`Broken`) だけ、取り出した空きを失う
+    /// - 不変: 古い ID が新しい資源を指さない @inv(ID-1)
+    pub(crate) fn insert_reserved(&mut self, value: T) -> Result<Id<K>, Error> {
+        if !self.has_room() {
+            return Err(Error::Broken(crate::error::Invariant::IdFresh));
+        }
+        self.insert(value).map_err(|_| Error::Broken(crate::error::Invariant::IdFresh))
     }
 
     /// Flux が誤りを見つけることを確かめるための、わざと誤った定義。`scripts/ci/flux.sh` だけが有効にする。
@@ -533,7 +562,7 @@ impl<K: Kind, T> Arena<K, T> {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `id` が生きている資源を指さなければ `None` で、何も変えない @test(a_retired_slot_stays_retired_in_a_copy)
+    /// - 拒む: `id` が生きている資源を指さなければ `None` で、何も変えない @test(a_retired_slot_stays_retired_in_a_copy) @rollback(a_refused_remove_puts_back_what_it_took_out)
     /// - 後: 資源を返し、生きている数が一つ減る。スロットの世代を進め (使い切ったら退役させ)、`id` は二度と資源を指さない。確保しない @flux @kani(a_removed_id_never_resolves_again) @kani(an_exhausted_slot_is_retired)
     /// - 変える: self.slots, self.free, self.live
     /// - 不変: 解放済みの ID は資源を指さない @inv(ID-1)
@@ -654,6 +683,53 @@ mod tests {
         let new = copy.insert(20).unwrap();
         assert_ne!(new.slot(), old.slot());
         assert_eq!(copy.get(new), Some(&20));
+    }
+
+    /// 生きていない資源を指す ID での取り除きは、取り出した区画を戻し、表を元のとおりに残す。退役した
+    /// スロット (世代を使い切った) は ID の世代と一致するので、区画を取り出してから戻す経路を通る。
+    #[test]
+    fn a_refused_remove_puts_back_what_it_took_out() {
+        let mut arena: Things = Arena::starting_at(InstanceId::new(1), 2, NonZeroU32::MAX);
+        let retired = arena.insert(10).unwrap();
+        let live = arena.insert(11).unwrap();
+        assert_eq!(arena.remove(retired), Some(10));
+        let before = arena.try_clone().unwrap();
+        assert_eq!(arena.remove(retired), None);
+        assert!(arena == before);
+        assert_eq!(arena.get(live), Some(&11));
+        assert_eq!(arena.len(), 1);
+        // 空きのスロットの世代と一致する ID (表の外では作れない) でも、空きのまま残す。
+        let mut arena = Things::new(InstanceId::new(1), 2);
+        let freed = arena.insert(20).unwrap();
+        assert_eq!(arena.remove(freed), Some(20));
+        let next = freed.generation.checked_add(1).unwrap();
+        let on_free = Id { slot: freed.slot, generation: next, issuer: freed.issuer, kind: PhantomData };
+        let before = arena.try_clone().unwrap();
+        assert_eq!(arena.remove(on_free), None);
+        assert!(arena == before);
+        assert_eq!(arena.insert(21).map(|id| id.slot), Ok(freed.slot));
+    }
+
+    /// 予約した場所への挿入は失敗せず確保もしない。予約していない挿入と、上限に達した表への挿入は、
+    /// 何も変えずに内部の誤りとして拒む (レビュー e1a4c2c §2.7)。
+    #[test]
+    fn an_insert_into_a_reserved_place_never_fails_but_an_unreserved_one_is_broken() {
+        let mut arena = Things::new(InstanceId::new(1), 2);
+        assert_eq!(arena.insert_reserved(1), Err(Error::Broken(crate::error::Invariant::IdFresh)));
+        assert_eq!(arena.len(), 0);
+        arena.reserve_many(2).unwrap();
+        let capacity = (arena.slots.capacity(), arena.free.capacity());
+        let first = arena.insert_reserved(1).unwrap();
+        arena.insert_reserved(2).unwrap();
+        // 予約した場所への挿入は確保しない。
+        assert_eq!((arena.slots.capacity(), arena.free.capacity()), capacity);
+        // 上限に達していれば、空きの容量があっても拒む。
+        assert_eq!(arena.insert_reserved(3), Err(Error::Broken(crate::error::Invariant::IdFresh)));
+        assert_eq!(arena.len(), 2);
+        // 取り除いた資源の空きは、予約なしで使える場所である。
+        assert_eq!(arena.remove(first), Some(1));
+        let again = arena.insert_reserved(4).unwrap();
+        assert_eq!((again.slot(), arena.get(again)), (first.slot(), Some(&4)));
     }
 
     #[test]

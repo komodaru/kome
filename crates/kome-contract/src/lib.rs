@@ -20,7 +20,9 @@
 //! 条項には、それを確かめているものを `@種類(名前)` の形で添える。種類は `test` (試験の関数)、
 //! `kani` (証明)、`verus` (Verus の一覧の関数)、`lean` (定理)、`tla` (`モジュール:性質`)、
 //! `inv` (台帳の識別子)、`flux` (この関数の篩型の仕様)、`frame` (操作ごとの変える範囲の検査)、
-//! `type` (型が守る。「前」だけ)、`caller` (確かめずに呼ぶ側に任せる。「前」だけ)。名前は実在を確かめる。
+//! `type` (型が守る。「前」だけ)、`caller` (確かめずに呼ぶ側に任せる。「前」だけ)、`rollback` (書き込んだ後で
+//! 失敗するときに書き込みを戻すことを確かめる試験。「失敗」と「拒む」だけ)、`capacity` (この関数は確保済みの
+//! 容量だけを増やす。「変える」だけで、名前を取らない)。名前は実在を確かめる。
 //!
 //! 本体と照らすもの:
 //!
@@ -28,7 +30,8 @@
 //!   呼んだ関数の「変える」) が全て挙がっていて、挙げた場所は全て書き込みうる。
 //! - 失敗: 「何も変えない」なら、どの経路でも、失敗で抜ける位置 (`?`、`return Err`、末尾の
 //!   失敗) より前に書き込みが無い。呼んだ関数が「何も変えない」なら、その失敗は書き込みの前に数える。
-//!   書き込んだ後で戻す作りなら、戻すことを確かめる試験を `@test(..)` で添える。内部の不変条件の
+//!   書き込んだ後で戻す作りなら、戻すことを確かめる試験を `@rollback(..)` で添える (`@test`、`@kani`、`@frame` は
+//!   この順序の検査を外さない。レビュー e1a4c2c §2.7)。容量だけを増やす呼び出しは書き込みの前に数える。内部の不変条件の
 //!   違反 (`Error::Broken`) だけで抜ける位置は数えない (`Broken` は内部の誤りを表し、状態の保証は無い)。
 //! - 拒む: 失敗で抜ける位置が無い関数は「なし」、ある関数は「なし」にしない。
 
@@ -478,6 +481,9 @@ pub struct Funcs {
     /// 欄の型の全体の書き方 (型の位置付きの名前と欄の名前から)。入れ物の要素の型 (`BTreeMap<K, V>` の `V`) と、
     /// 開いたファイル (`File`) を持つか (その中身への書き込みはホストのファイルを変える) を読むのに使う。
     pub full_fields: BTreeMap<(String, String), String>,
+    /// `macro_rules!` の中で宣言した型のうち、そのマクロが `&mut self` のメソッドを作らないもの。
+    /// その型のメソッドは本体を読めないが、どれも受け手を変えない。
+    pub shared_only: BTreeSet<String>,
 }
 
 /// 標準ライブラリの、受け手を変えるメソッド。
@@ -513,8 +519,9 @@ pub(crate) const STD_TYPES: [&str; 41] = [
 ];
 
 /// `&self` のままで中身を変えるメソッド (内側の可変性)。
-const INTERIOR: [&str; 14] = [
+const INTERIOR: [&str; 15] = [
     "set", "replace", "take", "borrow_mut", "try_borrow_mut", "swap", "fetch_add", "fetch_sub", "fetch_max", "fetch_min", "fetch_or", "fetch_and", "store", "compare_exchange",
+    "compare_exchange_weak",
 ];
 
 /// `Broken` の他の失敗を表す語 (`Lineage::missing` は `Stale` か `Foreign` を作る)。
@@ -523,11 +530,17 @@ const OTHER_FAILURES: [&str; 6] = ["Exhausted", "Refused", "Stale", "Foreign", "
 /// 失敗を変えずに次へ渡すだけのメソッド。`a.map_err(..)?` の失敗は `a` の失敗である。
 const PASS_THROUGH: [&str; 7] = ["map_err", "map", "ok_or", "ok_or_else", "inspect_err", "inspect", "or"];
 
+/// 標準ライブラリの、確保済みの容量だけを増やすメソッド。要素も比較される状態も変えないので、その後で
+/// 失敗しても、失敗の経路に観測できる変化を残さない (レビュー e1a4c2c §2.7)。
+pub(crate) const STD_CAPACITY: [&str; 4] = ["try_reserve", "try_reserve_exact", "reserve", "reserve_exact"];
+
 /// 標準ライブラリの、失敗したときは受け手を変えないと文書が約束するメソッド。
 /// 取り出すメソッド (`pop` など) は、`None` を返すとき何も取り出していない。
 /// `pop_if` などの述語は要素を `&mut` で受け取り、取り出さずに (`None` で) 要素を書き換えられるので、ここに入れない。
-const STD_STRONG: [&str; 8] = [
-    "try_reserve", "try_reserve_exact", "try_insert", "pop", "pop_front", "pop_back", "pop_first", "pop_last",
+/// 原子的な比較と交換 (`compare_exchange`) は、今の値が期待と違えば書かずに `Err(今の値)` を返す。
+const STD_STRONG: [&str; 10] = [
+    "try_reserve", "try_reserve_exact", "try_insert", "pop", "pop_front", "pop_back", "pop_first", "pop_last", "compare_exchange",
+    "compare_exchange_weak",
 ];
 
 /// 本体の書き込みと、失敗の経路を調べる。
@@ -553,6 +566,10 @@ struct Flow<'a> {
     file_locals: BTreeMap<String, FileLocal>,
     /// いま数えている書き込みが、貸す呼び出しによるものか。
     lending_now: bool,
+    /// いま数えている書き込みが、容量だけを増やす呼び出し (`try_reserve`、「変える」に `@capacity` の関数) によるものか。
+    capacity_now: bool,
+    /// 容量だけを増やす呼び出しの他の書き込みがあったか (`@capacity` の関数は、容量の他を変えない)。
+    beyond_capacity: bool,
     /// 貸す呼び出しの他の書き込みがあったか (貸す関数は、それ自身では書き込まない)。
     plain: bool,
 }

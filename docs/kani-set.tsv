@@ -1,0 +1,37 @@
+# Kani が確かめる関数 (契約のどれかの条項に @kani を持つ関数)。kome-lint の kani-set が契約と照合する。
+# 行を消すと規則が止める。集合を減らすには kome-lint の KANI_SET_FLOOR を下げる変更が要る。
+# 列: 関数、ファイル、契約が挙げる証明 (コンマ区切り)
+Arena::insert	crates/kome/src/id.rs	a_removed_id_never_resolves_again
+Arena::remove	crates/kome/src/id.rs	a_removed_id_never_resolves_again,an_exhausted_slot_is_retired
+BackingPage::overlaps	crates/kome/src/fast.rs	pages_of_any_granules_overlap_exactly_when_they_share_a_byte
+Ceiling::refuses	crates/kome/src/process.rs	a_ceiling_refuses_only_growth_past_it
+ChannelSpec::admit	crates/kome/src/ipc.rs	an_admitted_send_fits_the_channel
+CodePages::page_of	crates/kome/src/fast.rs	a_code_page_is_the_one_granule_that_holds_the_byte
+Effects::cancel_interrupt	crates/kome/src/effect.rs	cancelling_an_interrupt_drops_only_that_request,a_queue_removes_only_the_first_match
+Effects::emit	crates/kome/src/effect.rs	effects_emit_exactly_what_was_promised
+Effects::emit_interrupt	crates/kome/src/effect.rs	interrupts_stay_within_the_promised_seats
+Effects::forgo	crates/kome/src/effect.rs	effects_emit_exactly_what_was_promised
+Effects::poll	crates/kome/src/effect.rs	polling_an_interrupt_keeps_its_seat
+Effects::promise	crates/kome/src/effect.rs	effects_emit_exactly_what_was_promised
+GuestRange::byte_len	crates/kome/src/addr.rs	range_len_is_none_only_for_everything
+GuestRange::new	crates/kome/src/addr.rs	range_new_never_wraps
+GuestRange::overlaps	crates/kome/src/addr.rs	range_overlap_is_a_shared_byte
+Instant::checked_add	crates/kome/src/time.rs	instant_add_never_wraps
+Kernel::advance	crates/kome/src/timer.rs	a_period_moves_the_deadline_forward
+PageSize::divides	crates/kome/src/addr.rs	page_size_divides_is_remainder_zero
+Queue::remove_first	crates/kome/src/store.rs	a_queue_removes_only_the_first_match
+Seats::forgo	crates/kome/src/effect.rs	seats_return_only_what_was_promised
+Seats::promise	crates/kome/src/effect.rs	seats_never_promise_beyond_the_limit
+Seats::room_for	crates/kome/src/effect.rs	seats_never_promise_beyond_the_limit
+SoftTlb::base	crates/kome/src/fast.rs	a_code_page_is_the_one_granule_that_holds_the_byte
+TlbEntry::addend	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
+TlbEntry::filled	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
+TlbPage::new	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
+TlbWord::narrow	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
+TlbWord::widen	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
+TlbWord::wrapping_add	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
+TlbWord::wrapping_sub	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
+landing	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
+lent_before	crates/kome/src/runq.rs	the_lending_order_is_a_strict_total_order
+page_base	crates/kome/src/fast.rs	a_code_page_is_the_one_granule_that_holds_the_byte
+stop_allowed	crates/kome/src/sched.rs	a_stop_reason_is_accepted_only_when_it_fits

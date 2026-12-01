@@ -346,9 +346,12 @@ proofs = [
     "seats_return_only_what_was_promised",
     "effects_emit_exactly_what_was_promised",
     "interrupts_stay_within_the_promised_seats",
+    "cancelling_an_interrupt_drops_only_that_request",
+    "polling_an_interrupt_keeps_its_seat",
+    "a_queue_removes_only_the_first_match",
 ]
 models = []
-proved = "席の勘定 (Seats) は整数だけなので、上限・キューの数・予約の数の全ての値について示す。I/O の遷移が出す Effect が予約に収まることは、全ての状態と出来事について示す。勘定とキューの中身が食い違わないこと (effects_emit_exactly_what_was_promised) は小さな上限での証明。前提: 上限 2、記憶域の確保が成功した場合、予約 2 以下。それより大きい上限では示していない (試験が見る)。"
+proved = "席の勘定 (Seats) は整数だけなので、上限・キューの数・予約の数の全ての値について示す。I/O の遷移が出す Effect が予約に収まることは、全ての状態と出来事について示す。勘定とキューの中身が食い違わないこと (effects_emit_exactly_what_was_promised、interrupts_stay_within_the_promised_seats、cancelling_an_interrupt_drops_only_that_request、polling_an_interrupt_keeps_its_seat) は小さな上限での証明。前提: 上限 2、記憶域の確保が成功した場合、予約 2 以下。終わった実行への中断の要求を外す操作は、キューの二つの位置のどちらにも中断の要求か普通の Effect を任意に置き、外す実行の番号は u64 の全ての値について、数と席の勘定を示す。どの要素を外し残りの順序を保つかは、キューの操作 (Queue::remove_first) そのものを、u8 の要素で長さ 3 以下の全ての値と全ての条件について示す (要素の型に触れない汎用のコード。Effect の要素で外した後のキューを読み直す式は CBMC の記憶域に収まらない)。それより大きい上限では示していない (試験が見る)。"
 scope = "操作は、将来出しうる Effect の席を受理の時点で予約する。席が無ければ受理の前に不足を返す。"
 
 [[invariant]]

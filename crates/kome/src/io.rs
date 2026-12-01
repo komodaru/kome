@@ -302,7 +302,7 @@ impl Kernel {
         self.ios.reserve()?;
         // 開始と取消の席。
         self.effects.promise(2)?;
-        let io = self.ios.insert(Io { process, target, notify, state: IoState::Prepared })?;
+        let io = self.ios.insert_reserved(Io { process, target, notify, state: IoState::Prepared })?;
         for object in [target, notify].into_iter().flatten() {
             self.pin(object)?;
         }

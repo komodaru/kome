@@ -6,3 +6,4 @@ crates/kome/src/sched.rs	3
 crates/kome/src/time.rs	2
 crates/kome/src/exec.rs	4
 crates/kome/src/object.rs	1
+crates/kome-host-std/src/lib.rs	2

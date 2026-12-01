@@ -15,13 +15,14 @@ use crate::effect::{Effect, Effects, Seats};
 use crate::sched::RunGen;
 use crate::error::{Error, Refusal};
 use crate::fast::{CodePages, TlbEntry, TlbPage, TlbWord, landing, page_base};
-use crate::id::{Arena, IoId, kind};
+use crate::id::{Arena, IoId, ThreadId, kind};
 use crate::ipc::ChannelSpec;
 use crate::io::{HostError, IoEmit, IoEvent, IoOutcome, IoState, io_step};
 use crate::mem::{MemFault, MemFaultKind};
 use crate::process::{Ceiling, ExitCode};
 use crate::runq::lent_before;
-use crate::sched::{Budget, Next, Priority, Stop, after_stop, stop_allowed};
+use crate::sched::{Budget, Next, Priority, Stop, WorkerId, after_stop, stop_allowed};
+use crate::store::Queue;
 use crate::time::{Duration, Instant, Period};
 
 fn any_range() -> GuestRange {
@@ -250,14 +251,20 @@ fn effects_emit_exactly_what_was_promised() {
     }
     assert!(effects.emit(Effect::IoSubmit { io }).is_err());
     assert!(effects.promised() == 0);
+    // 予約の無いところへ返すことはできない。
+    assert!(effects.forgo(1).is_err() && effects.promised() == 0);
     // 出した Effect は取り出されるまで席を使い続ける。
     assert!(effects.promise(1).is_ok() == (count < 2));
+    // 使わなかった予約は返せて、返した席はまた予約できる。
+    if count < 2 {
+        assert!(effects.forgo(1).is_ok() && effects.promised() == 0 && effects.within_limit());
+        assert!(effects.promise(1).is_ok());
+    }
 }
 
 /// 中断の要求は、スレッドが予約した席の数までキューに入り、予約を減らさない (台帳 FX-1、レビュー e1a4c2c
-/// §2.5)。`emit` は中断の要求を受け付けない。終わった実行への要求を外すこと (`cancel_interrupt`) は、
-/// キューの途中の要素を外す VecDeque の操作が CBMC には大きすぎるので、試験 (effect.rs、Kernel::audit、
-/// 決定的シミュレーション) が見る。
+/// §2.5)。`emit` は中断の要求を受け付けない。終わった実行への要求を外すことは
+/// `cancelling_an_interrupt_drops_only_that_request` と `a_queue_removes_only_the_first_match` が示す。
 #[kani::proof]
 #[kani::unwind(4)]
 fn interrupts_stay_within_the_promised_seats() {
@@ -268,10 +275,7 @@ fn interrupts_stay_within_the_promised_seats() {
     let count: u32 = kani::any();
     kani::assume(count <= 2);
     assert!(effects.promise(count).is_ok());
-    let mut threads: Arena<kind::Thread, ()> = Arena::new(crate::InstanceId::new(1), 1);
-    let thread = threads.insert(());
-    kani::assume(thread.is_ok());
-    let thread = thread.unwrap();
+    let thread = some_thread();
     let worker = crate::sched::WorkerId::new(kani::any());
     assert!(effects.emit(Effect::Interrupt { worker, thread, run: RunGen::new(0) }).is_err());
     let mut sent = 0u32;
@@ -282,6 +286,104 @@ fn interrupts_stay_within_the_promised_seats() {
     }
     assert!(effects.emit_interrupt(worker, thread, RunGen::new(9)).is_err());
     assert!(effects.interrupts() == count && effects.promised() == count);
+}
+
+fn some_thread() -> ThreadId {
+    let mut threads: Arena<kind::Thread, ()> = Arena::new(crate::InstanceId::new(1), 1);
+    let thread = threads.insert(());
+    kani::assume(thread.is_ok());
+    thread.unwrap()
+}
+
+/// 二つの席を予約し、中断の要求 (実行 0 と 1) か普通の `Effect` かを任意に選んで出した `Effects`。
+/// 返す二つの真偽は、それぞれの位置に中断の要求を出したか。
+fn any_two_effects(worker: WorkerId) -> Option<(Effects, bool, bool)> {
+    let mut effects = Effects::new(2).ok()?;
+    assert!(effects.promise(2).is_ok());
+    let thread = some_thread();
+    let io = some_io();
+    let first: bool = kani::any();
+    let second: bool = kani::any();
+    if first {
+        assert!(effects.emit_interrupt(worker, thread, RunGen::new(0)).is_ok());
+    } else {
+        assert!(effects.emit(Effect::IoSubmit { io }).is_ok());
+    }
+    if second {
+        assert!(effects.emit_interrupt(worker, thread, RunGen::new(1)).is_ok());
+    } else {
+        assert!(effects.emit(Effect::IoCancel { io }).is_ok());
+    }
+    // 普通の Effect は予約を一つ使い、中断の要求はスレッドの予約の席のまま数える。
+    assert!(effects.interrupts() == u32::from(first) + u32::from(second));
+    assert!(effects.promised() == u32::from(first) + u32::from(second));
+    Some((effects, first, second))
+}
+
+/// 終わった実行への中断の要求を外すと、その実行への要求があったときだけ、キューが一つ短くなり、
+/// キューの中の中断の要求の数が一つ減る。予約は変わらず、席の勘定は上限の中に残る。外した後に同じ実行を
+/// もう一度外しても何も変わらない (その実行への要求はもうキューに無い) (台帳 FX-1、レビュー e1a4c2c §2.5)。
+/// どの要素を外し、残りの順序を保つかは、キューの操作そのものを `a_queue_removes_only_the_first_match` が示す。
+#[kani::proof]
+#[kani::unwind(4)]
+fn cancelling_an_interrupt_drops_only_that_request() {
+    let Some((mut effects, first, second)) = any_two_effects(WorkerId::new(kani::any())) else { return };
+    let target: u64 = kani::any();
+    effects.cancel_interrupt(RunGen::new(target));
+    let hit = (target == 0 && first) || (target == 1 && second);
+    let left = if hit { 1 } else { 2 };
+    assert!(effects.queued() == left);
+    assert!(effects.interrupts() == u32::from(first) + u32::from(second) - u32::from(hit));
+    assert!(effects.promised() == u32::from(first) + u32::from(second) && effects.within_limit());
+}
+
+/// 取り出した中断の要求は、キューの中の中断の要求の数だけを一つ減らし、席はスレッドの予約に残す。
+/// 普通の `Effect` を取り出しても、中断の要求の数は変わらない (台帳 FX-1)。
+#[kani::proof]
+#[kani::unwind(4)]
+fn polling_an_interrupt_keeps_its_seat() {
+    let Some((mut effects, first, second)) = any_two_effects(WorkerId::new(kani::any())) else { return };
+    let polled = effects.poll();
+    assert!(polled.is_some());
+    let promised = u32::from(first) + u32::from(second);
+    assert!(effects.interrupts() == u32::from(second) && effects.promised() == promised && effects.within_limit());
+    assert!(matches!(polled, Some(Effect::Interrupt { .. })) == first);
+    let polled = effects.poll();
+    assert!(matches!(polled, Some(Effect::Interrupt { .. })) == second);
+    assert!(effects.poll().is_none());
+    assert!(effects.interrupts() == 0 && effects.queued() == 0 && effects.promised() == promised && effects.within_limit());
+}
+
+/// キューから最初に条件を満たす要素だけを外し、残りの要素とその順序を変えず、確保しない。満たす要素が
+/// 無ければ何も変えない (`Effects::cancel_interrupt` が使う操作)。
+#[kani::proof]
+#[kani::unwind(5)]
+fn a_queue_removes_only_the_first_match() {
+    let mut queue: Queue<u8> = Queue::new();
+    if queue.reserve_total(3).is_err() {
+        return;
+    }
+    let values: [u8; 3] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 3);
+    let mut at = 0usize;
+    while at < len {
+        assert!(queue.push_back_within(values[at]).is_ok());
+        at += 1;
+    }
+    let capacity = queue.capacity();
+    let target: u8 = kani::any();
+    let found = values[..len].iter().position(|value| *value == target);
+    assert!(queue.remove_first(|value| *value == target) == found.map(|_| target));
+    assert!(queue.capacity() == capacity);
+    let mut at = 0usize;
+    while at < len {
+        if Some(at) != found {
+            assert!(queue.pop_front() == Some(values[at]));
+        }
+        at += 1;
+    }
+    assert!(queue.pop_front().is_none());
 }
 
 /// 世代 `first` から始まる Arena で、資源を作って取り除き、もう一つ作る。古い ID と新しい ID を返す。

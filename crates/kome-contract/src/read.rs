@@ -241,6 +241,8 @@ pub(super) struct Collect<'a> {
     full_fields: BTreeMap<(String, String), String>,
     /// このファイルの、書き換えられる参照を中に持つ型の別名。
     guards: BTreeSet<String>,
+    /// `macro_rules!` の中で宣言した型のうち、そのマクロが `&mut self` のメソッドを作らないもの。
+    shared_only: BTreeSet<String>,
 }
 
 impl Collect<'_> {
@@ -351,6 +353,16 @@ impl<'ast> Visit<'ast> for Collect<'_> {
         self.fields.insert(ty, fields);
     }
 
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if node.mac.path.is_ident("macro_rules") {
+            let (declared, unique) = macro_types(node.mac.tokens.clone());
+            if !unique {
+                self.shared_only.extend(declared);
+            }
+        }
+        visit::visit_item_macro(self, node);
+    }
+
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         self.push(&node.sig, &node.attrs, &node.vis, Some(&node.block));
         self.owner.push(Owner::Free);
@@ -390,6 +402,34 @@ impl<'ast> Visit<'ast> for Collect<'_> {
         }
         self.owner.pop();
     }
+}
+
+/// `macro_rules!` の本体の字句から、宣言する構造体の名前 (`struct Name`) と、`&mut self` を
+/// どこかに書くか (書くなら、そのマクロが作るメソッドのどれかが受け手を変えうる) を読む。
+/// メソッドの名前はマクロの引数 (`$name`) で決まり読めないので、型ごとにまとめて決める。
+pub(crate) fn macro_types(tokens: proc_macro2::TokenStream) -> (Vec<String>, bool) {
+    fn walk(tokens: proc_macro2::TokenStream, flat: &mut Vec<proc_macro2::TokenTree>) {
+        for tree in tokens {
+            match tree {
+                proc_macro2::TokenTree::Group(group) => walk(group.stream(), flat),
+                other @ (proc_macro2::TokenTree::Ident(_) | proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_)) => flat.push(other),
+            }
+        }
+    }
+    let mut flat = Vec::new();
+    walk(tokens, &mut flat);
+    let word = |tree: Option<&proc_macro2::TokenTree>, expected: &str| matches!(tree, Some(proc_macro2::TokenTree::Ident(ident)) if ident == expected);
+    let mut declared = Vec::new();
+    let mut unique = false;
+    for (at, tree) in flat.iter().enumerate() {
+        if word(Some(tree), "struct") && let Some(proc_macro2::TokenTree::Ident(name)) = flat.get(at.saturating_add(1)) {
+            declared.push(name.to_string());
+        }
+        if matches!(tree, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '&') && word(flat.get(at.saturating_add(1)), "mut") && word(flat.get(at.saturating_add(2)), "self") {
+            unique = true;
+        }
+    }
+    (declared, unique)
 }
 
 /// `use` の木 `tree` の葉 (使える名前) を、最初の段の名前 `root` と組にして `found` に渡す。`self` の葉は
@@ -440,12 +480,13 @@ impl Funcs {
             if file.attrs.iter().any(|attr| excluded(std::slice::from_ref(attr))) {
                 continue;
             }
-            let mut collect = Collect { path, owner: Vec::new(), funcs: Vec::new(), fields: Fields::new(), traits: BTreeSet::new(), full_fields: BTreeMap::new(), guards: lending_aliases(&file) };
+            let mut collect = Collect { path, owner: Vec::new(), funcs: Vec::new(), fields: Fields::new(), traits: BTreeSet::new(), full_fields: BTreeMap::new(), guards: lending_aliases(&file), shared_only: BTreeSet::new() };
             collect.visit_file(&file);
             all.funcs.extend(collect.funcs);
             all.fields.extend(collect.fields);
             all.traits.extend(collect.traits);
             all.full_fields.extend(collect.full_fields);
+            all.shared_only.extend(collect.shared_only);
             for item in &file.items {
                 if let syn::Item::Use(item) = item {
                     use_leaves(&item.tree, None, &mut |root, name| uses.push((path.to_owned(), root, name)));

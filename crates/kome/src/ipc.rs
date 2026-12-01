@@ -374,9 +374,9 @@ impl Kernel {
         frames.reserve_total(usize::try_from(count).map_err(|_| Error::Exhausted(Resource::HostMemory))?)?;
         // 通知の資源二つの破棄。
         self.effects.promise(2)?;
-        let readable = self.objects.insert(Object::driven(false))?;
-        let writable = self.objects.insert(Object::driven(true))?;
-        let channel = self.channels.insert(Channel {
+        let readable = self.objects.insert_reserved(Object::driven(false))?;
+        let writable = self.objects.insert_reserved(Object::driven(true))?;
+        let channel = self.channels.insert_reserved(Channel {
             spec,
             capacity,
             bytes,
@@ -387,8 +387,8 @@ impl Kernel {
             writable,
         })?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ChannelKept))?;
-        owner.senders.add(channel, limit)?;
-        owner.receivers.add(channel, limit)?;
+        owner.senders.add_new(channel)?;
+        owner.receivers.add_new(channel)?;
         self.channel_bytes = total;
         Ok(ChannelCreated { channel, readable, writable })
     }

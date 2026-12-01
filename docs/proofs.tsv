@@ -14,7 +14,10 @@ a_ceiling_refuses_only_growth_past_it	-	上限 (u32)、前後の数 (usize) は�
 seats_never_promise_beyond_the_limit	-	上限、キューの数 (u64)、予約の数、足す数は全ての値。前提は無い (勘定は整数だけで、確保しない)
 seats_return_only_what_was_promised	-	上限、キューの数 (u64)、予約の数、返す数は全ての値。前提は無い
 effects_emit_exactly_what_was_promised	4	小さな上限での証明。前提: 上限は 2、キューの確保が成功した場合。予約は 2 以下の全ての数。予約した数ちょうどの発行と、その次の 1 回
-interrupts_stay_within_the_promised_seats	4	小さな上限での証明。前提: 上限は 2、キューの確保が成功した場合。予約は 2 以下の全ての数、worker の番号は全ての値。予約した数ちょうどの中断の要求と、その次の 1 回。終わった実行への要求を外すことは試験が見る
+interrupts_stay_within_the_promised_seats	4	小さな上限での証明。前提: 上限は 2、キューの確保が成功した場合。予約は 2 以下の全ての数、worker の番号は全ての値。予約した数ちょうどの中断の要求と、その次の 1 回。終わった実行への要求を外すことは cancelling_an_interrupt_drops_only_that_request と a_queue_removes_only_the_first_match が示す
+cancelling_an_interrupt_drops_only_that_request	4	小さな上限での証明。前提: 上限は 2、キューの確保が成功した場合、二つの席を予約する。キューの二つの位置のそれぞれに中断の要求 (実行 0 と 1) か普通の Effect を任意に置き、worker の番号と外す実行の番号は全ての値。キューの長さ、キューの中の中断の要求の数、予約、席の勘定を示す。外した要素とその他の順序は a_queue_removes_only_the_first_match が示す
+polling_an_interrupt_keeps_its_seat	4	小さな上限での証明。前提: 上限は 2、キューの確保が成功した場合、二つの席を予約する。キューの二つの位置のそれぞれに中断の要求か普通の Effect を任意に置き、worker の番号は全ての値。全てを取り出すまでの各回の中断の要求の数と予約
+a_queue_removes_only_the_first_match	5	小さな上限での証明。前提: 容量 3 の確保が成功した場合、要素は u8。長さ 3 以下、要素と探す値は全ての値。返す要素、残りの要素とその順序、容量 (確保しない)。要素の型に触れない汎用のコードなので、Effect の要素も同じ手順で外す
 a_removed_id_never_resolves_again	3	小さな上限での証明。前提: 表の上限は 1、確保が成功した場合。最初の世代は最大値を除く全ての値。作成・削除・再作成が 1 回ずつ
 an_exhausted_slot_is_retired	3	小さな上限での証明。前提: 表の上限は 1、確保が成功した場合。最初の世代は最大値。作成・削除・再作成が 1 回ずつ
 an_id_from_another_issuer_never_resolves	3	小さな上限での証明。前提: 表の上限は 1、確保が成功した場合。二つの実行インスタンスの識別は、互いに異なる u64 の全ての値。作成が 1 回ずつ

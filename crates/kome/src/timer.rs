@@ -92,7 +92,7 @@ impl Kernel {
         self.alive(process)?;
         self.can_notify(object, 1)?;
         self.timers.reserve()?;
-        let timer = self.timers.insert(Timer { process, object, armed: None })?;
+        let timer = self.timers.insert_reserved(Timer { process, object, armed: None })?;
         self.pin(object)?;
         Ok(timer)
     }

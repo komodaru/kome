@@ -325,16 +325,15 @@ impl<C> Contexts<C> {
         let number = self.issued.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
         let ticket = LoadTicket { run: permit.run(), number };
         let slot = self.slot(thread)?;
-        match core::mem::replace(&mut slot.seat, Seat::Loaded(ticket)) {
-            Seat::Parked(context) => {
-                self.issued = number;
-                Ok(Loaded { thread, ticket, context })
-            }
-            Seat::Loaded(earlier) => {
-                slot.seat = Seat::Loaded(earlier);
-                Err(Error::Refused(Refusal::ContextBusy))
-            }
+        // 取り出し中かを先に確かめ、置いてある文脈だけを取り出す (取り出してから戻す作りにしない)。
+        if matches!(slot.seat, Seat::Loaded(_)) {
+            return Err(Error::Refused(Refusal::ContextBusy));
         }
+        let Seat::Parked(context) = core::mem::replace(&mut slot.seat, Seat::Loaded(ticket)) else {
+            return Err(Error::Broken(Invariant::RunOnePermit));
+        };
+        self.issued = number;
+        Ok(Loaded { thread, ticket, context })
     }
 
     /// 取り出しの番号を使い切る寸前にする。上限での拒否を確かめる試験のための入口。
@@ -376,8 +375,8 @@ impl<C> Contexts<C> {
     /// - 変える: self.slots, self.held
     /// - 失敗: 何も変えない @test(a_context_is_found_by_its_slot_and_never_by_an_earlier_thread)
     pub fn remove(&mut self, thread: ThreadId) -> Result<Option<C>, Error> {
-        self.slot(thread)?;
-        let slot = self.seat(thread).and_then(Option::take).ok_or(Error::Refused(Refusal::NoContext))?;
+        let seat = self.seat(thread).filter(|seat| seat.as_ref().is_some_and(|slot| slot.thread == thread)).ok_or(Error::Refused(Refusal::NoContext))?;
+        let slot = seat.take().ok_or(Error::Broken(Invariant::RunOnePermit))?;
         self.held = self.held.saturating_sub(1);
         Ok(match slot.seat {
             Seat::Parked(context) => Some(context),

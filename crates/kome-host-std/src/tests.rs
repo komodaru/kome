@@ -130,8 +130,7 @@ fn until_idle(host: &Host<u32, FailOnce>, idle: u32) -> Result<(), String> {
 /// 残りの仕事を Personality に渡さず、出た順に `unhandled` に残す。時計も進めない。
 #[test]
 fn a_failed_personality_is_never_called_again() {
-    let (clock, hand) = Clock::manual(Instant::from_nanos(0));
-    let (host, made) = failing_host(3, FailOnce { fail_effect: 1, ..FailOnce::default() }, clock).unwrap();
+    let (host, made) = failing_host(3, FailOnce { fail_effect: 1, ..FailOnce::default() }, Clock::manual(Instant::from_nanos(0))).unwrap();
     host.with(|state| {
         for thread in &made {
             state.kernel.suspend_thread(*thread).unwrap();
@@ -154,8 +153,8 @@ fn a_failed_personality_is_never_called_again() {
         // 眠っていた worker は起きて、残りの仕事を Personality に渡さずに戻る。
         assert_eq!(worker.join().unwrap(), Ok(()));
     });
-    // 時計を進めても、`with` は時刻を進めず、Personality を呼ばない。監査は通る。
-    hand.advance_to(Instant::from_nanos(1_000));
+    // 時計を進めても、kome の時刻は進めず、Personality を呼ばない。監査は通る。
+    host.advance_clock(Instant::from_nanos(1_000)).unwrap();
     host.with(|state| {
         state.kernel.audit().unwrap();
         assert_eq!(state.phase(), Phase::Failed(HostFault::Kernel(REFUSED)));

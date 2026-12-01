@@ -66,6 +66,10 @@ impl Evidence {
             "flux" => Err("篩型の仕様 (flux::spec) が無いのに @flux としている".to_owned()),
             "frame" if frames.methods.contains(&func.name) && func.type_name() == Some(frames.owner) => Ok(()),
             "frame" => Err("操作ごとの変える範囲の検査 (Operation::frame) に無いのに @frame としている".to_owned()),
+            "rollback" if matches!(key, Key::Fail | Key::Refuse) => self.test(arg),
+            "rollback" => Err("@rollback は「失敗」か「拒む」(書き込みを戻すことを確かめる試験) にだけ使う".to_owned()),
+            "capacity" if key == Key::Frame && arg.is_empty() => Ok(()),
+            "capacity" => Err("@capacity は「変える」にだけ、名前を付けずに使う".to_owned()),
             "type" | "caller" if key == Key::Pre => Ok(()),
             "type" => Err("@type は「前」(型が守る呼ぶ側の責任) にだけ使う".to_owned()),
             "caller" => Err("@caller は「前」(確かめずに呼ぶ側に任せること) にだけ使う".to_owned()),
@@ -186,6 +190,9 @@ pub(super) fn check_func(funcs: &Funcs, func: &Func, evidence: &Evidence, settin
         let _ = flow.block(body, false, true);
     }
     let writes = flow.writes.clone();
+    if crate::flow::capacity_only(func) && flow.beyond_capacity {
+        report.add(&func.path, func.line, format!("{}: 「変える」が @capacity (容量だけを増やす) なのに、容量の他を変える", func.shown()));
+    }
     if func.lends && flow.plain && !func.takes_guard {
         report.add(&func.path, func.line, format!("{}: 書き換えられる参照を返す関数が、それ自身でも書き込む。貸すだけの関数と、書き込む関数に分ける", func.shown()));
     }
@@ -221,8 +228,8 @@ pub(super) fn check_func(funcs: &Funcs, func: &Func, evidence: &Evidence, settin
             }
         }
     if let (true, Some(refuse)) = (func.option && claims_unchanged(func), &refuse) {
-        let proven_by_test = refuse.evidence().iter().any(|(kind, _)| matches!(kind.as_str(), "test" | "kani" | "frame"));
-        if !flow.late_exits.is_empty() && !proven_by_test {
+        let rolled_back = refuse.evidence().iter().any(|(kind, _)| kind == "rollback");
+        if !flow.late_exits.is_empty() && !rolled_back {
             let lines: Vec<String> = flow.late_exits.iter().map(usize::to_string).collect();
             report.add(&func.path, refuse.line, format!("{}: 「拒む」が `None` のとき何も変えないと言うのに、書き込みの後に `None` で抜ける (行 {})", func.shown(), lines.join(", ")));
         }
@@ -256,13 +263,15 @@ pub(super) fn check_func(funcs: &Funcs, func: &Func, evidence: &Evidence, settin
 pub(super) fn check_fail(func: &Func, flow: &Flow<'_>, frame: Option<&Clause>, fail: &Clause, report: &mut Report) {
     let plain = fail.plain();
     if plain == UNCHANGED {
-        let proven_by_test = fail.evidence().iter().any(|(kind, _)| matches!(kind.as_str(), "test" | "kani" | "frame"));
-        if !flow.late_exits.is_empty() && !proven_by_test {
+        // 試験・証明・変える範囲の検査 (@test/@kani/@frame) は、この順序の検査を外さない。書き込みを戻す作りだけが、
+        // 戻すことを確かめる試験 (@rollback) を添えて外せる (レビュー e1a4c2c §2.7)。
+        let rolled_back = fail.evidence().iter().any(|(kind, _)| kind == "rollback");
+        if !flow.late_exits.is_empty() && !rolled_back {
             let lines: Vec<String> = flow.late_exits.iter().map(usize::to_string).collect();
             report.add(
                 &func.path,
                 fail.line,
-                format!("{}: 「失敗: 何も変えない」なのに、書き込みの後に失敗で抜ける (行 {})。先に確かめてから変えるか、戻すことを確かめる試験を添える", func.shown(), lines.join(", ")),
+                format!("{}: 「失敗: 何も変えない」なのに、書き込みの後に失敗で抜ける (行 {})。先に確かめてから変えるか、戻す作りなら戻すことを確かめる試験を @rollback(..) で添える", func.shown(), lines.join(", ")),
             );
         }
     } else if let Some(names) = plain.strip_prefix(MAY_CHANGE) {

@@ -472,9 +472,9 @@ impl Kernel {
         owner.backings.room_for_new(limit)?;
         self.backings.reserve()?;
         self.effects.promise(1)?;
-        let backing = self.backings.insert(Backing { len, holds: 1, maps: 0, limbo: 0, transit: 0 })?;
+        let backing = self.backings.insert_reserved(Backing { len, holds: 1, maps: 0, limbo: 0, transit: 0 })?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
-        owner.backings.add(backing, limit)?;
+        owner.backings.add_new(backing)?;
         self.backing_bytes = total;
         Ok(backing)
     }
@@ -682,7 +682,7 @@ impl Kernel {
                 (true, Some(right)) => {
                     let entry = maps.get_mut(at).ok_or(Error::Broken(Invariant::MemLayout))?;
                     entry.last = start.checked_sub(1).ok_or(Error::Broken(Invariant::MemLayout))?;
-                    maps.insert(at.saturating_add(1), right, Invariant::MemLayout)?;
+                    maps.insert_within(at.saturating_add(1), right, Invariant::MemLayout)?;
                     at = at.saturating_add(2);
                     more_maps = true;
                 }
@@ -798,7 +798,7 @@ impl Kernel {
         // 確定。後ろの分割を先に行い、前の位置がずれないようにする。
         if let Some(right) = right {
             maps.get_mut(end).ok_or(Error::Broken(Invariant::MemLayout))?.last = last;
-            maps.insert(end.saturating_add(1), right, Invariant::MemLayout)?;
+            maps.insert_within(end.saturating_add(1), right, Invariant::MemLayout)?;
         }
         let mut from = first;
         if let Some(mut middle) = middle {
@@ -807,7 +807,7 @@ impl Kernel {
             maps.get_mut(first).ok_or(Error::Broken(Invariant::MemLayout))?.last =
                 start.checked_sub(1).ok_or(Error::Broken(Invariant::MemLayout))?;
             from = first.saturating_add(1);
-            maps.insert(from, middle, Invariant::MemLayout)?;
+            maps.insert_within(from, middle, Invariant::MemLayout)?;
         }
         for mapping in maps.iter_mut().skip(from).take_while(|mapping| mapping.start <= last) {
             mapping.prot = prot;

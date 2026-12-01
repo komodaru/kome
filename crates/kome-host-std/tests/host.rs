@@ -195,6 +195,24 @@ impl Executor for Duo {
     }
 }
 
+/// 待機が終わったスレッドを続け、終了したスレッドを `exited` に記録する。他の頼まれた仕事は何もしない。
+fn resume_or_record(kernel: &mut Kernel, effect: Effect, exited: &mut Vec<ThreadId>) -> Result<(), Error> {
+    match effect {
+        Effect::WaitDone { thread, .. } => kernel.continue_thread(thread),
+        Effect::ThreadExited { thread, .. } => {
+            exited.push(thread);
+            Ok(())
+        }
+        Effect::Interrupt { .. }
+        | Effect::ProcessExited { .. }
+        | Effect::ProcessReclaimed { .. }
+        | Effect::ObjectReclaimed { .. }
+        | Effect::BackingReclaimed { .. }
+        | Effect::IoSubmit { .. }
+        | Effect::IoCancel { .. } => Ok(()),
+    }
+}
+
 /// 呼ばれたら、呼んだスレッドを 150 ミリ秒眠らせ (Kernel の時刻は、実行の前に進めたままである)、実行し続けるスレッドを実行待ちにする。
 #[derive(Debug)]
 struct Nap {
@@ -214,20 +232,7 @@ impl Personality<Role> for Nap {
     }
 
     fn effect(&mut self, kernel: &mut Kernel, effect: Effect) -> Result<(), Error> {
-        match effect {
-            Effect::WaitDone { thread, .. } => kernel.continue_thread(thread),
-            Effect::ThreadExited { thread, .. } => {
-                self.exited.push(thread);
-                Ok(())
-            }
-            Effect::Interrupt { .. }
-            | Effect::ProcessExited { .. }
-            | Effect::ProcessReclaimed { .. }
-            | Effect::ObjectReclaimed { .. }
-            | Effect::BackingReclaimed { .. }
-            | Effect::IoSubmit { .. }
-            | Effect::IoCancel { .. } => Ok(()),
-        }
+        resume_or_record(kernel, effect, &mut self.exited)
     }
 }
 
@@ -453,7 +458,7 @@ fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {
     let limits = Limits::DEFAULT.with_workers(1).with_advance_batch(std::num::NonZeroU32::MIN);
     let mut kernel = Kernel::new(InstanceId::new(1), limits).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
-    let host: Host<support::Guest, support::Watch> = Host::new(kernel, support::Watch::default(), Clock::manual(at).0);
+    let host: Host<support::Guest, support::Watch> = Host::new(kernel, support::Watch::default(), Clock::manual(at));
     // 一度錠を取ると、kome の時刻が時計の 10 に揃う。
     host.with(|state| assert_eq!(state.kernel.now(), Instant::ZERO)).unwrap();
     let object = host
@@ -521,7 +526,7 @@ fn arm_from_effects(exits: usize, now: usize, page: PageSize) -> Result<Left, Ho
     // 最後のスレッドが終わるとプロセスも終わり、タイマが無くなる。終わらせないスレッドを一本残す。
     kernel.create_thread(process, Start::Ready)?;
     let personality = ArmOnExit { timers, later_from: exits.saturating_sub(now) };
-    let host: Host<support::Guest, ArmOnExit> = Host::new(kernel, personality, Clock::manual(at).0);
+    let host: Host<support::Guest, ArmOnExit> = Host::new(kernel, personality, Clock::manual(at));
     host.with(|state| threads.iter().try_for_each(|thread| state.kernel.terminate_thread(*thread, kome::ExitCode::new(1))))??;
     host.with(|state| Left { next: state.kernel.next_deadline(), count: state.kernel.signal_count(object), now: state.kernel.now() })
 }
@@ -658,4 +663,78 @@ fn the_host_has_as_many_workers_as_the_kernel_allows() {
         }
         host.with(|state| assert!(state.personality().watch.process_exited && state.contexts.is_empty())).unwrap();
     }
+}
+
+/// 呼ばれたら、呼んだスレッドを仮想の 1 時間眠らせ、起きたら続ける。
+#[derive(Debug, Default)]
+struct Doze {
+    exited: Vec<ThreadId>,
+}
+
+/// 仮想の 1 時間 (ナノ秒)。
+const AN_HOUR: u64 = 3_600_000_000_000;
+
+impl Personality<Role> for Doze {
+    fn stopped(&mut self, kernel: &mut Kernel, _contexts: &mut Contexts<Role>, ran: &Ran) -> Result<(), Error> {
+        if ran.fate() == ThreadFate::Servicing {
+            let due = Instant::from_nanos(kernel.now().nanos().saturating_add(AN_HOUR));
+            kernel.wait(ran.thread(), &[], WaitMode::Any, Deadline::At(due), Interruptible::No)?;
+        }
+        Ok(())
+    }
+
+    fn effect(&mut self, kernel: &mut Kernel, effect: Effect) -> Result<(), Error> {
+        resume_or_record(kernel, effect, &mut self.exited)
+    }
+}
+
+/// 手で進める時計をホストで進めると、進めた時刻までの期限を待つスレッドはすぐ起き、眠っていた worker が
+/// それを実行する。仮想の 1 時間を実時間で待たない (レビュー e1a4c2c §2.6)。期限の手前まで進めても起きず、
+/// 実時間の時計は手で進められない (ホストは閉じない)。
+#[test]
+fn advancing_a_manual_clock_wakes_the_worker_sleeping_until_then() {
+    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).unwrap();
+    let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
+    let (napper, _) = kernel.create_thread(process, Start::Ready).unwrap();
+    let host = Host::new(kernel, Doze::default(), Clock::manual(Instant::from_nanos(0)));
+    host.with(|state| state.contexts.insert(&state.kernel, napper, Role::Napper { called: false })).unwrap().unwrap();
+    thread::scope(|scope| {
+        let running = {
+            let host = host.clone();
+            let mut duo = Duo { interrupt: host.interrupt(WorkerId::new(0)).unwrap() };
+            scope.spawn(move || host.work(WorkerId::new(0), &mut duo))
+        };
+        host.wait_until(|state| state.kernel.thread_phase(napper) == Ok(ThreadPhase::Blocked)).unwrap();
+        // worker が、貸せるスレッドの無いまま眠りに入るのを待つ。
+        thread::sleep(Duration::from_millis(50));
+        host.advance_clock(Instant::from_nanos(AN_HOUR - 1)).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let early = host.with(|state| state.kernel.thread_phase(napper)).unwrap();
+        assert_eq!(early, Ok(ThreadPhase::Blocked), "期限の手前で起きた");
+        host.advance_clock(Instant::from_nanos(AN_HOUR)).unwrap();
+        // 状態を見るだけで、時刻は進めない (見る側が時刻を進めると、起こし忘れを隠してしまう)。
+        let limit = StdInstant::now() + Duration::from_secs(2);
+        let mut exited = false;
+        while !exited && StdInstant::now() < limit {
+            thread::sleep(Duration::from_millis(1));
+            host.wait_until(|state| {
+                exited = state.personality().exited.contains(&napper);
+                true
+            })
+            .unwrap();
+        }
+        host.close().unwrap();
+        assert_eq!(running.join().unwrap(), Ok(()));
+        assert!(exited, "時計を進めても、眠っている worker が期限の来たスレッドを実行しなかった");
+    });
+    host.with(|state| {
+        assert!(state.kernel.now() >= Instant::from_nanos(AN_HOUR));
+        state.kernel.audit()
+    })
+    .unwrap()
+    .unwrap();
+    // 実時間の時計は手で進められない。ホストは閉じない。
+    let (real, _, _) = support::host(1, 0, 0, Clock::elapsed());
+    assert_eq!(real.advance_clock(Instant::from_nanos(AN_HOUR)), Err(HostFault::RealTimeClock));
+    assert_eq!(real.with(|state| state.phase()).unwrap(), Phase::Open);
 }

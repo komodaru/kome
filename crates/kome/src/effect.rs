@@ -317,8 +317,8 @@ impl Effects {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `count` が予約数より多ければ `Broken(EffectsKept)`
-    /// - 後: 予約が `count` 減る
+    /// - 拒む: `count` が予約数より多ければ `Broken(EffectsKept)` @kani(effects_emit_exactly_what_was_promised)
+    /// - 後: 予約が `count` 減る @kani(effects_emit_exactly_what_was_promised)
     /// - 変える: self.seats
     /// - 失敗: 何も変えない
     pub(crate) fn forgo(&mut self, count: u32) -> Result<(), Error> {
@@ -348,7 +348,7 @@ impl Effects {
     /// # 契約
     /// - 前: `thread` の中断の席はスレッドを作るときに予約してあり、その席の要求はキューに無い (一度の実行に一度だけ出し、実行の終わりに外す) @caller
     /// - 拒む: キューの中の中断の要求が予約の数に届いていれば `Broken(EffectsKept)`。容量が予約と食い違えば `Broken(EffectsKept)`。どちらも何も変えない @test(an_interrupt_is_emitted_only_through_its_own_entry)
-    /// - 後: 中断の要求がキューの末尾に入り、キューの中の中断の要求の数が一つ増える。予約は変えない。確保しない @test(an_interrupt_is_emitted_only_through_its_own_entry)
+    /// - 後: 中断の要求がキューの末尾に入り、キューの中の中断の要求の数が一つ増える。予約は変えない。確保しない @test(an_interrupt_is_emitted_only_through_its_own_entry) @kani(interrupts_stay_within_the_promised_seats)
     /// - 変える: self.queue, self.interrupts
     /// - 失敗: 何も変えない @test(an_interrupt_is_emitted_only_through_its_own_entry)
     /// - 不変: キューの中の中断の要求は予約の席の中にある @inv(FX-1)
@@ -366,7 +366,7 @@ impl Effects {
     ///
     /// # 契約
     /// - 前: `run` の実行は終わった (実行権が返ったか、取り戻された) @caller
-    /// - 後: `run` への中断の要求がキューに無い。あれば外して、キューの中の中断の要求の数を一つ減らす。他の `Effect` とその順序は変えない @test(an_interrupt_left_in_the_queue_is_dropped_when_its_run_ends)
+    /// - 後: `run` への中断の要求がキューに無い。あれば外して、キューの中の中断の要求の数を一つ減らす。予約は変えない。他の `Effect` とその順序は変えない @test(an_interrupt_left_in_the_queue_is_dropped_when_its_run_ends) @kani(cancelling_an_interrupt_drops_only_that_request) @kani(a_queue_removes_only_the_first_match)
     /// - 変える: self.queue, self.interrupts
     pub(crate) fn cancel_interrupt(&mut self, run: RunGen) {
         let removed = self.queue.remove_first(|effect| matches!(effect, Effect::Interrupt { run: asked, .. } if *asked == run));
@@ -386,7 +386,7 @@ impl Effects {
     /// # 契約
     /// - 前: なし
     /// - 拒む: キューが空なら `None`
-    /// - 後: 最も古い `Effect` を取り除いて返す。中断の要求なら、キューの中の中断の要求の数を一つ減らす (席はスレッドの予約に残る)
+    /// - 後: 最も古い `Effect` を取り除いて返す。中断の要求なら、キューの中の中断の要求の数を一つ減らす (席はスレッドの予約に残る) @kani(polling_an_interrupt_keeps_its_seat)
     /// - 変える: self.queue, self.interrupts
     pub(crate) fn poll(&mut self) -> Option<Effect> {
         let effect = self.queue.pop_front()?;

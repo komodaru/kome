@@ -241,6 +241,24 @@ impl<'a> Flow<'a> {
         inner
     }
 
+    /// 引数を一つ評価する。契約のある関数へ渡す `&mut place` は、借用そのものでは何も書かない: 書くのは
+    /// 呼んだ関数で、それは呼び出しの書き込み (`call_effects`) が「変える」から数える。ここで数えると、
+    /// 失敗しても何も変えない関数 (`insert_sorted(&mut self.pages, ..)`) の失敗が書き込みの後の失敗に見える。
+    fn argument(&mut self, arg: &syn::Expr, wrote: bool, contracted: bool) -> bool {
+        match arg {
+            syn::Expr::Reference(reference) if contracted && reference.mutability.is_some() => self.expr(&reference.expr, wrote, false),
+            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
+                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
+                | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_)
+                | syn::Expr::If(_) | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_)
+                | syn::Expr::Loop(_) | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::MethodCall(_) | syn::Expr::Paren(_)
+                | syn::Expr::Path(_) | syn::Expr::Range(_) | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_)
+                | syn::Expr::Return(_) | syn::Expr::Struct(_) | syn::Expr::Try(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_)
+                | syn::Expr::Unary(_) | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_)
+                | _ => self.expr(arg, wrote, false),
+        }
+    }
+
     /// 呼び出しの受け手と引数を評価する (呼び出しそのものの書き込みは数えない)。
     pub(super) fn args_of(&mut self, expr: &syn::Expr, wrote: bool) -> bool {
         match expr {
@@ -253,18 +271,20 @@ impl<'a> Flow<'a> {
                 // 受け手が貸すもの (`self.bytes.get_mut(at)`) を閉包が受け取るなら、閉包の引数はその別名
                 // (`.is_some_and(|bytes| bytes.fill(0))` は `self.bytes` を変える)。
                 let lent = self.lent_source(&call.receiver);
+                let contracted = self.callee_of(expr).is_some_and(|callee| callee.contract.is_some());
                 call.args.iter().fold(receiver, |now, arg| {
                     if let (Some(source), syn::Expr::Closure(closure)) = (&lent, arg)
                         && let Some(first) = closure.inputs.first()
                     {
                         self.alias(first, source);
                     }
-                    self.expr(arg, now, false)
+                    self.argument(arg, now, contracted)
                 })
             }
             syn::Expr::Call(call) => {
                 let func = self.expr(&call.func, wrote, false);
-                call.args.iter().fold(func, |now, arg| self.expr(arg, now, false))
+                let contracted = self.callee_of(expr).is_some_and(|callee| callee.contract.is_some());
+                call.args.iter().fold(func, |now, arg| self.argument(arg, now, contracted))
             }
             syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
                 | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_) | syn::Expr::Const(_)
@@ -279,6 +299,17 @@ impl<'a> Flow<'a> {
 
     /// 呼び出しそのものが書き込む場所を数え、書き込んだかを返す。
     pub(super) fn call_effects(&mut self, expr: &syn::Expr) -> bool {
+        let capacity = self.capacity_call(expr);
+        let inside = capacity || self.capacity_now;
+        let outer = core::mem::replace(&mut self.capacity_now, inside);
+        let wrote = self.call_effects_inner(expr);
+        self.capacity_now = outer;
+        // 容量だけを増やす呼び出しは、失敗の経路に観測できる変化を残さないので、書き込みの前に数える。
+        wrote && !capacity
+    }
+
+    /// [`Flow::call_effects`] の中身: 呼び出しそのものが書き込む場所を数え、書き込んだかを返す。
+    fn call_effects_inner(&mut self, expr: &syn::Expr) -> bool {
         let before = self.writes.len();
         match expr {
             syn::Expr::MethodCall(call) if self.passes_through(call) => {

@@ -11,7 +11,7 @@ description = "関数の契約を本体と照らす解析 (kome-lint と sake-li
 [dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "2", features = ["full", "visit", "visit-mut"] }
 
 [lints]
 workspace = true

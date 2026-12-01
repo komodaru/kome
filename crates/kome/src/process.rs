@@ -121,7 +121,7 @@ impl<K: Kind> Holdings<K> {
     /// - 前: なし
     /// - 拒む: 種類数が `limit` 以上か、一つ分の容量が取れなければ `Exhausted(..)` @test(holdings_limit_counts_kinds_not_references)
     /// - 後: 新しい種類を一つ確保なしで入れられる。中身は変えない
-    /// - 変える: self.list
+    /// - 変える: self.list @capacity
     /// - 失敗: 何も変えない
     pub(crate) fn room_for_new(&mut self, limit: u32) -> Result<(), Error> {
         if u64::try_from(self.list.len()).unwrap_or(u64::MAX) >= u64::from(limit) {
@@ -150,6 +150,20 @@ impl<K: Kind> Holdings<K> {
                 self.list.insert(at, Held { id, count: 1 }, Invariant::ObjectRefs)
             }
         }
+    }
+
+    /// 前もって [`Holdings::room_for_new`] で場所を取った一覧へ、持っていない `id` を一つ目の参照として入れる。
+    /// 場所を取った後なら失敗しない (確保もしない)。
+    ///
+    /// # 契約
+    /// - 前: `room_for_new` が、同じ上限で成功した後である @caller
+    /// - 拒む: `id` を既に持っているか、場所を取っていなければ、何も変えずに `Broken(ObjectRefs)` @test(holdings_take_a_new_kind_only_into_a_reserved_place)
+    /// - 後: `id` の数が 1 で、一覧は ID の昇順のまま。確保しない @test(holdings_take_a_new_kind_only_into_a_reserved_place)
+    /// - 変える: self.list
+    /// - 失敗: 何も変えない @test(holdings_take_a_new_kind_only_into_a_reserved_place)
+    pub(crate) fn add_new(&mut self, id: Id<K>) -> Result<(), Error> {
+        let Err(at) = self.find(id) else { return Err(Error::Broken(Invariant::ObjectRefs)) };
+        self.list.insert_within(at, Held { id, count: 1 }, Invariant::ObjectRefs)
     }
 
     /// 参照を一つ減らす。持っていなければ拒否する。
@@ -450,8 +464,8 @@ impl Kernel {
         self.objects.reserve()?;
         // 終了通知の資源の破棄、プロセスの終了、プロセスの回収。
         self.effects.promise(3)?;
-        let exit_signal = self.objects.insert(Object::driven(false))?;
-        let process = self.processes.insert(Process {
+        let exit_signal = self.objects.insert_reserved(Object::driven(false))?;
+        let process = self.processes.insert_reserved(Process {
             life: Life::Alive,
             quota: Quota::UNLIMITED,
             exit_signal,
@@ -665,5 +679,25 @@ mod tests {
         held.add(a, 1).unwrap();
         assert_eq!(held.add(b, 1), Err(Error::Exhausted(Resource::Holdings)));
         assert_eq!(held.count_of(a), 2);
+    }
+
+    #[test]
+    fn holdings_take_a_new_kind_only_into_a_reserved_place() {
+        let mut arena = Arena::<kind::Object, ()>::new(crate::InstanceId::new(1), 8);
+        let ids = [(), (), ()].map(|()| arena.insert(()).unwrap());
+        let mut held = Holdings::new();
+        // 場所を取っていなければ、確保せずに内部の誤りとして拒み、何も変えない。
+        assert_eq!(held.add_new(ids[1]), Err(Error::Broken(Invariant::ObjectRefs)));
+        assert!(held.is_empty());
+        held.room_for_new(8).unwrap();
+        held.add_new(ids[1]).unwrap();
+        // 既に持っている種類は、一つ目の参照として入れられない。
+        assert_eq!(held.add_new(ids[1]), Err(Error::Broken(Invariant::ObjectRefs)));
+        held.room_for_new(8).unwrap();
+        held.add_new(ids[0]).unwrap();
+        held.room_for_new(8).unwrap();
+        held.add_new(ids[2]).unwrap();
+        assert!(held.well_formed());
+        assert_eq!(ids.map(|id| held.count_of(id)), [1, 1, 1]);
     }
 }

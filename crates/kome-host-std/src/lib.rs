@@ -108,6 +108,9 @@ pub enum HostFault {
     /// 実行器が panic した。その実行の実行権と文脈は失われたので、実行は kome から取り戻し
     /// ([`Kernel::abandon_run`])、続けない (レビュー e1a4c2c §2.1)。
     ExecutorPanicked,
+    /// このホストの時計は実時間で進む ([`Clock::elapsed`]) ので、手では進められない
+    /// ([`Host::advance_clock`] はホストを閉じずに拒む)。
+    RealTimeClock,
 }
 
 /// 実行権は、このホストの `Kernel` から借りて同じ `Kernel` へ返す。拒否されるのは内部の誤りである。
@@ -131,7 +134,20 @@ impl From<Error> for HostFault {
 
 /// ホストの時計。単調に進む。
 ///
-/// 作ってからの実時間 ([`Clock::elapsed`]) か、手で進める時刻 ([`Clock::manual`]) のどちらかである。
+/// 作ってからの実時間 ([`Clock::elapsed`]) か、ホストが手で進める時刻 ([`Clock::manual`]) のどちらかである。
+/// 手で進める時計は [`Host::advance_clock`] だけが進める。進める操作がホストを通るので、進めた時刻までの
+/// 期限は同じ錠の中で処理され、眠っている worker は起こされる (針だけを進めて、期限を待って眠る worker を
+/// 実時間で眠らせたままにすることは無い。レビュー e1a4c2c §2.6)。
+///
+/// 手で進める時計を、ホストの外で進める針は無い:
+///
+/// ```compile_fail
+/// let (_clock, _hand) = kome_host_std::Clock::manual(kome::Instant::ZERO);
+/// ```
+///
+/// ```compile_fail
+/// fn advance(hand: &kome_host_std::Hand) {}
+/// ```
 #[derive(Clone, Debug)]
 pub struct Clock {
     source: Source,
@@ -141,7 +157,7 @@ pub struct Clock {
 enum Source {
     /// この時からの経過時間。
     Elapsed(std::time::Instant),
-    /// [`Hand`] が進める時刻 (ナノ秒)。
+    /// [`Host::advance_clock`] が進める時刻 (ナノ秒)。
     Manual(Arc<AtomicU64>),
 }
 
@@ -156,15 +172,14 @@ impl Clock {
         Clock { source: Source::Elapsed(std::time::Instant::now()) }
     }
 
-    /// `start` から、返した [`Hand`] で進めたときだけ進む時計。
+    /// `start` から、この時計を持つホストの [`Host::advance_clock`] で進めたときだけ進む時計。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 今の時刻が `start` の時計と、それを進める針 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving)
+    /// - 後: 今の時刻が `start` の、ホストが手で進める時計 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)
     #[must_use]
-    pub fn manual(start: Instant) -> (Clock, Hand) {
-        let nanos = Arc::new(AtomicU64::new(start.nanos()));
-        (Clock { source: Source::Manual(Arc::clone(&nanos)) }, Hand { nanos })
+    pub fn manual(start: Instant) -> Clock {
+        Clock { source: Source::Manual(Arc::new(AtomicU64::new(start.nanos()))) }
     }
 
     /// 今の時刻。
@@ -178,24 +193,6 @@ impl Clock {
             Source::Elapsed(origin) => Instant::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)),
             Source::Manual(nanos) => Instant::from_nanos(nanos.load(Ordering::SeqCst)),
         }
-    }
-}
-
-/// [`Clock::manual`] の時計を進める針。
-#[derive(Debug)]
-pub struct Hand {
-    nanos: Arc<AtomicU64>,
-}
-
-impl Hand {
-    /// 時計を `to` まで進める。時計が既に `to` より先なら、何もしない (戻さない)。
-    ///
-    /// # 契約
-    /// - 前: なし
-    /// - 後: 時計の時刻が、前の時刻と `to` の遅くない方になる @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
-    /// - 変える: self.nanos
-    pub fn advance_to(&self, to: Instant) {
-        self.nanos.fetch_max(to.nanos(), Ordering::SeqCst);
     }
 }
 
@@ -750,9 +747,39 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 変える: self.inner
     /// - 失敗: 何も変えない @test(a_poisoned_host_refuses_every_entry)
     pub fn close(&self) -> Result<(), HostFault> {
-        let closed = self.lock().map(|mut guard| State::close(&mut guard));
-        self.wake_everyone();
-        closed
+        match self.lock() {
+            Ok(mut guard) => {
+                State::close(&mut guard);
+                drop(guard);
+                self.wake_everyone();
+                Ok(())
+            }
+            Err(fault) => {
+                self.wake_everyone();
+                Err(fault)
+            }
+        }
+    }
+
+    /// 手で進める時計 ([`Clock::manual`]) を `to` まで進める (既に `to` より先なら進めない)。進めた時刻までの
+    /// 期限と頼まれた仕事は [`Host::with`] と同じく同じ錠の中で処理し、時刻が進んだら、眠っている worker と
+    /// 待っている者を全て起こす。段階が `Failed` なら、時計は進めるが kome の時刻は進めない
+    /// ([`Host::with`] と同じく、`Failed` のホストは期限を処理しない)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 時計が実時間で進むなら、何も変えずに `RealTimeClock` (ホストを閉じない) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)。錠が壊れていれば `Poisoned`。後の処理の失敗は [`Host::with`] と同じ
+    /// - 後: 時計の時刻が、前の時刻と `to` の遅くない方になり、段階が `Failed` でなければ kome の時刻がそこまで進んで、その時刻までの期限は残っていない。時刻が進んだら、眠っている worker と待っている者は全て起こされている @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
+    /// - 順序: 時刻を進めることと期限の処理は同じ錠の中で起こり、錠を放した後に、進めた時刻までの期限を待って眠り続ける worker はいない @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)
+    /// - 変える: self.inner
+    /// - 失敗: 変えうる self.inner — 時計は進み、途中まで処理した仕事は残り、段階は `Failed` に確定している。実時間の時計と壊れた錠では何も変えない @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)
+    pub fn advance_clock(&self, to: Instant) -> Result<(), HostFault> {
+        let Source::Manual(nanos) = &self.inner.clock.source else { return Err(HostFault::RealTimeClock) };
+        let moved = self.with(|_| nanos.fetch_max(to.nanos(), Ordering::SeqCst) < to.nanos());
+        if moved.as_ref().is_ok_and(|moved| *moved) {
+            self.wake_everyone();
+        }
+        moved.map(|_| ())
     }
 
     /// 閉じたときと失敗したときに、待っている全員を起こす。
@@ -770,12 +797,18 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// # 契約
     /// - 前: `guard` は錠の中の状態 @caller
     /// - 拒む: 錠が壊れていれば `Poisoned`
-    /// - 後: 起こされるか最も近い期限が来た後の、錠を取った状態。眠っている数は元に戻る @test(an_idle_worker_wakes_for_the_next_deadline) @test(a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one)
+    /// - 後: 起こされるか、実時間の時計なら最も近い期限が来た後の、錠を取った状態 (手で進める時計なら、起こされるまで眠る)。眠っている数は元に戻る @test(an_idle_worker_wakes_for_the_next_deadline) @test(a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)
     /// - 変える: guard
     /// - 失敗: 変えうる guard — 眠っている間に錠が壊れたら、眠っている数は戻らない (壊れた錠の中身は誰も使わない)
     fn sleep<'a>(&self, mut guard: Guard<'a, C, P>) -> Result<Guard<'a, C, P>, HostFault> {
         guard.idle = guard.idle.saturating_add(1);
-        let woken = match guard.kernel.next_deadline() {
+        // 手で進める時計の時刻は `advance_clock` だけが進め、進めたら眠っている worker を起こすので、
+        // 期限までの時間を実時間で待たない (仮想の 1 時間を実時間で 1 時間眠らない。レビュー e1a4c2c §2.6)。
+        let deadline = match self.inner.clock.source {
+            Source::Elapsed(_) => guard.kernel.next_deadline(),
+            Source::Manual(_) => None,
+        };
+        let woken = match deadline {
             Some(deadline) => {
                 let left = deadline.nanos().saturating_sub(self.inner.clock.now().nanos());
                 let waited = self.inner.work.wait_timeout(guard, Duration::from_nanos(left));

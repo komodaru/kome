@@ -4,7 +4,7 @@ use super::*;
 
 impl<'a> Flow<'a> {
     pub(super) fn new(funcs: &'a Funcs, func: &'a Func, unique_methods: &'a BTreeSet<String>) -> Flow<'a> {
-        Flow { funcs, func, unique_methods, writes: BTreeSet::new(), late_exits: Vec::new(), exits: false, aliases: BTreeMap::new(), closure: 0, inferred: None, lending_now: false, plain: false, alias_types: BTreeMap::new(), file_locals: BTreeMap::new() }
+        Flow { funcs, func, unique_methods, writes: BTreeSet::new(), late_exits: Vec::new(), exits: false, aliases: BTreeMap::new(), closure: 0, inferred: None, lending_now: false, capacity_now: false, beyond_capacity: false, plain: false, alias_types: BTreeMap::new(), file_locals: BTreeMap::new() }
     }
 
     /// 呼んだ関数の「変える」。契約が無ければ `None`。
@@ -77,6 +77,7 @@ impl<'a> Flow<'a> {
     pub(super) fn write(&mut self, place: Place) -> bool {
         if place.base == "self" || self.unique_base(&place.base) {
             self.note_plain();
+            self.note_capacity();
             self.writes.insert(place);
             return true;
         }
@@ -86,7 +87,23 @@ impl<'a> Flow<'a> {
     /// 内側の可変性による書き込み (`&self` や値で受け取った共有の入れ物の中身) を記録する。
     pub(super) fn write_interior(&mut self, place: Place) {
         self.note_plain();
+        self.note_capacity();
         self.writes.insert(place);
+    }
+
+    pub(super) fn note_capacity(&mut self) {
+        if !self.capacity_now {
+            self.beyond_capacity = true;
+        }
+    }
+
+    /// 呼び出しが、確保済みの容量だけを増やすか: 範囲の外の型 (標準の入れ物) の `try_reserve` などか、
+    /// 「変える」に `@capacity` を添えた範囲の中の関数。
+    pub(super) fn capacity_call(&self, expr: &syn::Expr) -> bool {
+        match self.callee_of(expr) {
+            Some(callee) => capacity_only(callee),
+            None => matches!(expr, syn::Expr::MethodCall(call) if STD_CAPACITY.contains(&call.method.to_string().as_str())),
+        }
     }
 
     pub(super) fn note_plain(&mut self) {
@@ -152,6 +169,9 @@ impl<'a> Flow<'a> {
         if let Some(head) = head.filter(|head| STD_TYPES.contains(head) || head.starts_with('[')) {
             let extended = self.funcs.named(method).find(|func| func.type_name() == Some(head));
             return extended.map_or(STD_UNIQUE.contains(&method), |func| func.receiver == Receiver::Unique);
+        }
+        if head.is_some_and(|head| self.funcs.shared_only.contains(head)) {
+            return false;
         }
         STD_UNIQUE.contains(&method) || self.unique_methods.contains(method) || ty.is_some_and(|ty| self.external(ty))
     }
@@ -284,6 +304,10 @@ impl<'a> Flow<'a> {
                 self.strong_call(&call.receiver) && call.args.first().is_some_and(|arg| matches!(arg, syn::Expr::Closure(closure) if self.strong_call(&closure.body)))
             }
             syn::Expr::MethodCall(call) if STD_STRONG.contains(&call.method.to_string().as_str()) && self.method_callee(call).is_none() => true,
+            // `a.and_then(Option::take)`: 取り出す席が空なら何も変えずに `None` を返す。`a` が `None` のときの
+            // 変化は `a` を評価したときの書き込みとして別に数える。
+            syn::Expr::MethodCall(call) if call.method == "and_then" && matches!(call.args.first(), Some(syn::Expr::Path(path))
+                if path.path.segments.len() == 2 && path.path.segments.first().is_some_and(|ty| ty.ident == "Option") && path.path.segments.last().is_some_and(|name| name.ident == "take")) => true,
             // 標準の入れ物の `remove` と `take` は、無ければ何も変えずに `None` を返す (`VecDeque::remove` は範囲の外なら)。
             syn::Expr::MethodCall(call) if ["remove", "take"].contains(&call.method.to_string().as_str()) => {
                 let ty = self.expr_type(&call.receiver);
@@ -318,7 +342,7 @@ impl<'a> Flow<'a> {
 
     /// 式の失敗が、内部の不変条件の違反 (`Broken`) だけか。
     pub(super) fn broken_only(&self, expr: &syn::Expr) -> bool {
-        let text = quote::ToTokens::to_token_stream(expr).to_string();
+        let text = own_failures(expr);
         let others = OTHER_FAILURES.iter().any(|word| text.contains(word));
         if (text.contains("Broken") || text.contains("BROKEN")) && !others {
             return true;
@@ -348,6 +372,55 @@ impl<'a> Flow<'a> {
         }) && !others
     }
 
+}
+
+/// 失敗で抜ける位置 `expr` が作る失敗だけを表す字句。中の `?` (`a.get_mut(..).ok_or(Broken)?.b.push(..)?` の
+/// 受け手の `?`) はそれ自身の抜ける位置として別に数えるので、外の位置の失敗に混ぜない。混ぜると、受け手の
+/// `Broken` を見て、外の `push` の `Exhausted` を見落とす。閉包の中の `?` は閉包から抜けるだけで、閉包の値が
+/// 外の失敗になるので、そのまま残す。
+pub(super) fn own_failures(expr: &syn::Expr) -> String {
+    struct Cut;
+    impl syn::visit_mut::VisitMut for Cut {
+        fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
+            match node {
+                syn::Expr::Try(_) => *node = syn::Expr::Verbatim(quote::quote!(checked)),
+                syn::Expr::Closure(_) => {}
+                syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
+                    | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Const(_)
+                    | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_) | syn::Expr::If(_)
+                    | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_) | syn::Expr::Loop(_)
+                    | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::MethodCall(_) | syn::Expr::Paren(_) | syn::Expr::Path(_)
+                    | syn::Expr::Range(_) | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_)
+                    | syn::Expr::Struct(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_) | syn::Expr::Unsafe(_)
+                    | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => syn::visit_mut::visit_expr_mut(self, node),
+            }
+        }
+    }
+    let mut own = expr.clone();
+    let mut top = &mut own;
+    loop {
+        top = match top {
+            syn::Expr::Try(node) => &mut *node.expr,
+            syn::Expr::Paren(node) => &mut *node.expr,
+            syn::Expr::Return(syn::ExprReturn { expr: Some(node), .. }) => &mut **node,
+            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
+                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
+                | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_)
+                | syn::Expr::Group(_) | syn::Expr::If(_) | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_)
+                | syn::Expr::Lit(_) | syn::Expr::Loop(_) | syn::Expr::Macro(_) | syn::Expr::Match(_)
+                | syn::Expr::MethodCall(_) | syn::Expr::Path(_) | syn::Expr::Range(_) | syn::Expr::RawAddr(_)
+                | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_) | syn::Expr::Struct(_)
+                | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_) | syn::Expr::Unsafe(_)
+                | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => break,
+        };
+    }
+    syn::visit_mut::visit_expr_mut(&mut Cut, top);
+    quote::ToTokens::to_token_stream(&own).to_string()
+}
+
+/// 「変える」に `@capacity` を添えた関数 (確保済みの容量だけを増やす)。
+pub(super) fn capacity_only(func: &Func) -> bool {
+    frame_of(func).is_some_and(|frame| frame.evidence().iter().any(|(kind, _)| kind == "capacity"))
 }
 
 /// 呼ぶ関数が道筋 (`a::b::f`) なら、その名前の並び。

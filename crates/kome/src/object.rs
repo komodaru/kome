@@ -176,9 +176,9 @@ impl Kernel {
         owner.objects.room_for_new(limit)?;
         self.objects.reserve()?;
         self.effects.promise(1)?;
-        let object = self.objects.insert(Object::guest(spec))?;
+        let object = self.objects.insert_reserved(Object::guest(spec))?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
-        owner.objects.add(object, limit)?;
+        owner.objects.add_new(object)?;
         Ok(object)
     }
 

@@ -100,6 +100,12 @@ const CONFORM_MD: &str = "docs/tla-conformance.md";
 const TLA_SH: &str = "scripts/ci/tla.sh";
 const CAPACITY: &str = "docs/capacity.tsv";
 const STORE_RS: &str = "crates/kome/src/store.rs";
+const KANI_SET: &str = "docs/kani-set.tsv";
+const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
+/// 書き換えるメソッド (`&mut self`) の全てを Kani の集合に入れる型。席の勘定と Effect のキュー (台帳 FX-1)。
+const KANI_OWNERS: [&str; 2] = ["Seats", "Effects"];
+/// Kani の集合の大きさの下限。集合から関数を外すには、この値を下げる変更が要る (黙って外せない)。
+const KANI_SET_FLOOR: usize = 34;
 const WORDS: &str = "crates/kome-lint/src/escape-words.txt";
 
 /// すべての規則。
@@ -262,6 +268,8 @@ pub const RULES: &[Rule] = &[
         breaks: &[
             |repo| repo.edit("crates/kome/src/sched.rs", |text| text.replacen("```compile_fail", "```ignore", 1)),
             |repo| repo.edit("crates/kome/src/id.rs", |text| text.replacen("```compile_fail", "```", 1)),
+            // 手で進める時計の針をホストの外へ出しても止まることの試験を外す (レビュー e1a4c2c §2.6)。
+            |repo| repo.edit(HOST_RS, |text| text.replacen("/// ```compile_fail\n/// let (_clock, _hand)", "/// ```\n/// let (_clock, _hand)", 1)),
             |repo| repo.remove(COMPILE_FAIL),
         ],
     },
@@ -380,7 +388,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: "crates/kome/src/audit.rs", needle: "ensure(!exit || object.driven, Invariant::ObjectRefs, \"終了の通知の資源の数を外から変えられる\")?;", why: "監査が、終了の通知が kome の決める資源であることを確かめていない", broken: "" },
         ],
         breaks: &[
-            |repo| repo.edit("crates/kome/src/thread.rs", |text| text.replace("self.objects.insert(Object::driven(false))?", "self.objects.insert(Object::guest(SignalSpec::new(SignalMode::Keep, 1)))?")),
+            |repo| repo.edit("crates/kome/src/thread.rs", |text| text.replace("self.objects.insert_reserved(Object::driven(false))?", "self.objects.insert_reserved(Object::guest(SignalSpec::new(SignalMode::Keep, 1)))?")),
             |repo| repo.edit("crates/kome/src/process.rs", |text| text.replace("Object::driven(false)", "Object::guest(SignalSpec::new(SignalMode::Keep, 1))")),
             |repo| repo.append(OBJECT_RS, "impl Object {\n    pub(crate) const fn exit() -> Object {\n        Object { mode: SignalMode::Keep, count: 0, max: 1, handles: 0, pins: 1, driven: false, waiters: List::new() }\n    }\n}"),
             |repo| repo.append(OBJECT_RS, "fn quiet() -> Object {\n    Object { driven: false, ..Object::driven(false) }\n}"),
@@ -645,9 +653,6 @@ pub const RULES: &[Rule] = &[
         about: "参照ホストは、kome か Personality の失敗を見つけたのと同じ錠の中で Failed に確定し、Failed の後は Personality を呼ばない (呼び口は Live だけで、Live は Failed では作れない)。Failed の後もホストの内側の後始末 (実行権の返却、文脈の回収、割り込み) は続け、残りの頼まれた仕事は unhandled に残す (レビュー d39ef85 §1.1)",
         check: host_failed_final,
         keeps: &[
-            Keep { path: STAGE_RS, needle: "    pub(crate) fn live(&mut self) -> Option<&mut P> {\n        match self.phase {\n            Phase::Failed(_) => None,\n", why: "Personality への書き換えられる参照 (Live の材料) を、Failed のホストでは渡さない", broken: "    pub(crate) fn live(&mut self) -> Option<&mut P> {\n        match self.phase {\n            Phase::Failed(_) => Some(&mut self.personality),\n" },
-            Keep { path: HOST_RS, needle: "    fn live(&mut self) -> Option<Live<'_, C, P>> {\n        let personality = self.stage.live()?;\n", why: "Personality の呼び口 (Live) は、Stage::live が渡す参照からだけ作る", broken: "    fn live(&mut self) -> Option<Live<'_, C, P>> {\n        let personality = self.stage.personality_mut();\n" },
-            Keep { path: STAGE_RS, needle: "pub(crate) struct Stage<P> {\n    phase: Phase,\n    personality: P,\n}\n", why: "段階と Personality の欄は stage.rs の外から見えない (Failed を確かめずに Personality を呼ぶ経路が型の上で無い。レビュー e1a4c2c §2.8)", broken: "pub(crate) struct Stage<P> {\n    pub(crate) phase: Phase,\n    pub(crate) personality: P,\n}\n" },
             Keep { path: STAGE_RS, needle: "            Phase::Open | Phase::Closing => self.phase = Phase::Failed(fault),\n            Phase::Failed(_) => {}\n", why: "最初の失敗を残す (後の失敗や close で上書きしない)", broken: "            Phase::Open | Phase::Closing | Phase::Failed(_) => self.phase = Phase::Failed(fault),\n" },
             Keep { path: STAGE_RS, needle: "            Phase::Open => self.phase = Phase::Closing,\n            Phase::Closing | Phase::Failed(_) => {}\n", why: "close は Failed を Closing に戻さない", broken: "            Phase::Open | Phase::Failed(_) => self.phase = Phase::Closing,\n            Phase::Closing => {}\n" },
             Keep { path: HOST_RS, needle: "        let settled = self.settle_phase(state);\n        state.checked(settled)\n", why: "settle の失敗は、返す前に同じ錠の中で Failed に確定する", broken: "        self.settle_phase(state)\n" },
@@ -668,6 +673,22 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(HOST_RS, |text| text.replacen("            let permit = guard.checked(granted)?;", "            let permit = granted?;", 1)),
             |repo| repo.edit(STAGE_RS, |text| text.replacen("    phase: Phase,\n", "    phase: Phase,\n    closed: bool,\n", 1)),
             |repo| repo.append(HOST_RS, "fn told<C, P: Personality<C>>(state: &mut State<C, P>, effect: Effect) -> Result<(), Error> { Personality::effect(&mut state.personality, &mut state.kernel, effect) }"),
+            // 型の引数の関連関数の形 (`<P as Personality<C>>::effect`) で、Live を通さずに呼ぶ。
+            |repo| repo.append(HOST_RS, "fn hand<C, P: Personality<C>>(p: &mut P, kernel: &mut Kernel, effect: Effect) -> Result<(), Error> { <P as Personality<C>>::effect(p, kernel, effect) }"),
+            // 読むだけの口 (`personality()`) から、段階を確かめずに呼ぶ。
+            |repo| repo.edit(HOST_RS, |text| text.replacen("            let finished = finish_run(", "            let _ = state.personality().finished();\n            let finished = finish_run(", 1)),
+            // `stage.live()` を呼び口を作る関数の外で使う。
+            |repo| repo.append(HOST_RS, "impl<C, P> State<C, P> {\n    fn bypass(&mut self) -> bool { self.stage.live().is_some() }\n}"),
+            // Live を State::live の外で作る。
+            |repo| repo.append(HOST_RS, "fn gate<'a, C, P>(kernel: &'a mut Kernel, contexts: &'a mut Contexts<C>, personality: &'a mut P) -> Live<'a, C, P> { Live { kernel, contexts, personality } }"),
+            // Stage の欄を外へ開ける。
+            |repo| repo.edit(STAGE_RS, |text| text.replacen("    phase: Phase,\n    personality: P,\n}", "    phase: Phase,\n    pub(crate) personality: P,\n}", 1)),
+            // Failed でも Personality を貸す。
+            |repo| repo.edit(STAGE_RS, |text| text.replacen("            Phase::Failed(_) => None,\n", "            Phase::Failed(_) => Some(&mut self.personality),\n", 1)),
+            // live の他に、Personality への書き換えられる参照を返す関数を足す。
+            |repo| repo.edit(STAGE_RS, |text| text.replacen("    /// 終わるよう求める。", "    /// 書き換える。\n    pub(crate) fn personality_mut(&mut self) -> &mut P {\n        &mut self.personality\n    }\n\n    /// 終わるよう求める。", 1)),
+            // 状態に終わりの真偽値を足す。
+            |repo| repo.edit(HOST_RS, |text| text.replacen("    idle: u32,\n", "    idle: u32,\n    done: bool,\n", 1)),
             |repo| repo.edit(HOST_RS, |text| text.replacen("            let finished = finish_run(", "            state.personality.finished();\n            let finished = finish_run(", 1)),
         ],
     },
@@ -681,7 +702,6 @@ pub const RULES: &[Rule] = &[
             Keep { path: HOST_RS, needle: "    pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {\n        let _waker = WakeOnUnwind { host: self };\n        let mut guard = self.lock()?;", why: "wait_until は錠を取る前に巻き戻しの見張りを置く (done の panic で、ほかに眠っていた者も起こす)", broken: "    pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {\n        let mut guard = self.lock()?;" },
             Keep { path: HOST_RS, needle: "        let _waker = WakeOnUnwind { host: self };\n        // 番号の誤りと同じ番号の二人目は", why: "work は巻き戻しの見張りを置く (Personality の panic で、ホストを閉じて全員を起こす)", broken: "        // 番号の誤りと同じ番号の二人目は" },
             Keep { path: HOST_RS, needle: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.close();\n        }\n        self.host.wake_everyone();", why: "巻き戻しの見張りは、ホストを閉じて (錠が壊れていなければ) 全員を起こす", broken: "        if !panicking() {\n            return;\n        }\n        if let Ok(mut guard) = self.host.inner.state.lock() {\n            guard.close();\n        }" },
-            Keep { path: HOST_RS, needle: "        let closed = self.lock().map(|mut guard| State::close(&mut guard));\n        self.wake_everyone();\n        closed", why: "close は錠を取れなくても全員を起こしてから失敗を返す (レビュー e7323e7 §3)", broken: "        let closed = self.lock().map(|mut guard| State::close(&mut guard));\n        closed" },
             Keep { path: "crates/kome-host-std/tests/host.rs", needle: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback, PanicAt::Done, PanicAt::Effect, PanicAt::Executor, PanicAt::Stopped] {", why: "眠ってから panic させる順序で、全ての panic の場所を試す", broken: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback] {" },
             Keep { path: HOST_RS, needle: "            returned = Some(before);\n", why: "実行権を返したことを、返す前の期限と一緒に覚えておく", broken: "" },
             Keep { path: HOST_RS, needle: "            let before = returned.take().unwrap_or_else(|| guard.kernel.next_deadline());\n", why: "期限が変わったかは、実行権を返す前の期限と比べる", broken: "            let before = guard.kernel.next_deadline();\n" },
@@ -790,6 +810,36 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(LOOKUP_RS, |text| text.replace("pub(crate) fn verus_broken_lookup(", "pub(crate) fn lookup_twice(")),
             |repo| repo.edit(VERUS_SH, |text| text.replace(" --cfg verus_broken ", " ")),
             |repo| repo.remove(VERUS_TSV),
+        ],
+    },
+    Rule {
+        id: "kani-set",
+        about: "Kani が確かめる関数の集合 (契約に @kani を持つ関数) は docs/kani-set.tsv とちょうど同じで、減らさず、席の勘定と Effect のキューの書き換えるメソッドは全て入る",
+        check: kani_set,
+        keeps: &[
+            Keep { path: "scripts/ci/kani.sh", needle: "mapfile -t harnesses < <(grep -A3 '^#\\[kani::proof\\]' crates/kome/src/proofs.rs", why: "kani.sh が proofs.rs の全ての証明を動かす (集合の関数が挙げる証明は全て動く)", broken: "mapfile -t harnesses < <(grep -A3 '^#\\[kani::proof\\]' /dev/null" },
+        ],
+        breaks: &[
+            // 中断の要求を外す関数を、証明を残したまま集合から外す (レビュー e1a4c2c §2.5 の後に起きたこと)。
+            unkani_cancel,
+            // 一覧からも一緒に外す。下限が止める。
+            |repo| {
+                unkani_cancel(repo);
+                repo.edit(KANI_SET, |text| text.lines().filter(|line| !line.starts_with("Effects::cancel_interrupt\t")).map(|line| format!("{line}\n")).collect());
+            },
+            // 一覧に無い関数に @kani を書く。
+            kani_queued,
+            // 挙げる証明を一覧と食い違わせる。
+            |repo| repo.edit(KANI_SET, |text| text.replace("\tcancelling_an_interrupt_drops_only_that_request,", "\tpolling_an_interrupt_keeps_its_seat,")),
+            // 席の勘定を書き換えるメソッドを、証明なしで足す。
+            |repo| repo.edit(EFFECT_RS, |text| text.replacen("impl Effects {\n", "impl Effects {\n    /// 予約を捨てる。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 予約が 0\n    /// - 変える: self.seats\n    pub(crate) fn drop_promises(&mut self) {\n        self.seats = Seats::new(self.seats.limit());\n    }\n\n", 1)),
+            // 集合を増やしたのに下限を上げない (次に外したとき止まらなくなる)。
+            |repo| {
+                kani_queued(repo);
+                repo.edit(KANI_SET, |text| format!("{text}Effects::queued\tcrates/kome/src/effect.rs\tpolling_an_interrupt_keeps_its_seat\n"));
+            },
+            // 一覧が無い。
+            |repo| repo.remove(KANI_SET),
         ],
     },
     Rule {
@@ -1151,8 +1201,29 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome/src/exec.rs", |text| text.replacen("@test(a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one)\n    /// - 変える: self.slots, self.held\n", "@test(a_context_taken_for_an_earlier_run_is_not_put_back_over_a_later_one)\n    /// - 変える: self.held\n", 1)),
             // 閉包が貸すもの (`Some(range).and_then(|range| self.bytes.get_mut(range))`) への書き込みを「変える」から落とす。
             |repo| repo.edit("crates/kome/src/fast.rs", |text| text.replacen("    /// - 変える: self.bytes\n    /// - 失敗: 何も変えない @test(linear_contents_read_and_write_inside_the_backing_only)\n", "    /// - 変える: なし\n", 1).replacen("        self.bytes.get_mut(range).ok_or(Self::OUTSIDE)?.fill(0);\n", "        let to = Some(range).and_then(|range| self.bytes.get_mut(range)).ok_or(Self::OUTSIDE)?;\n        to.fill(0);\n", 1)),
-            // `&self` のままで中身を変える `fetch_max` の書き込みを「変える」から落とす。
-            |repo| repo.edit("crates/kome-host-std/src/lib.rs", |text| text.replacen("    /// - 変える: self.nanos\n    pub fn advance_to(", "    pub fn advance_to(", 1)),
+            // `&self` のままで中身を変える `fetch_max` (`Host::advance_clock`) の書き込みを「変える」から落とす。
+            |repo| repo.edit("crates/kome-host-std/src/lib.rs", |text| text.replacen("    /// - 変える: self.inner\n    /// - 失敗: 変えうる self.inner — 時計は進み", "    /// - 変える: なし\n    /// - 失敗: 何も変えない — 時計は進み", 1)),
+            // 受け手の `?` が `Broken` で抜けても、外の呼び出し (`List::push`) の `Exhausted` は書き込みの後の失敗である
+            // (受け手と外の失敗を一つの字句として読むと見落とす)。
+            |repo| repo.edit("crates/kome/src/wait.rs", |text| text.replacen(".waiters.push_reserved(thread, Invariant::WaitOnce)?;", ".waiters.push(thread)?;", 1)),
+            // 型を書いた束縛 (`let mut list: List<ObjectId>`) の上の `push` は `List::push` (`Exhausted` で失敗する)。
+            |repo| repo.edit("crates/kome/src/wait.rs", |text| text.replacen("list.push_reserved(*target, Invariant::WaitOnce)?;", "list.push(*target)?;", 1)),
+            // 確保だけの関数 (`@capacity`) の印を外すと、その後の失敗は書き込みの後の失敗になる (`create_thread` の予約の並び)。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 後: あと `extra` 個を確保なしで追加できる。要素は変わらない\n    /// - 変える: self.items @capacity\n", "    /// - 後: あと `extra` 個を確保なしで追加できる。要素は変わらない\n    /// - 変える: self.items\n", 1)),
+            // `@capacity` の関数が容量の他 (要素) を書く。
+            |repo| repo.edit(STORE_RS, |text| text.replacen("        self.items.try_reserve(extra).map_err(|_| Error::Exhausted(Resource::HostMemory))\n", "        self.items.truncate(extra);\n        self.items.try_reserve(extra).map_err(|_| Error::Exhausted(Resource::HostMemory))\n", 1)),
+            // 取り出してから戻す作りの「拒む」に、戻すことを確かめる試験 (@rollback) が無い。
+            |repo| repo.edit("crates/kome/src/id.rs", |text| text.replacen(" @rollback(a_refused_remove_puts_back_what_it_took_out)", "", 1)),
+            // 「失敗」に @test があっても、書き込みの後の失敗は免れない (取り出してから戻す作りに戻す)。
+            |repo| repo.edit("crates/kome/src/exec.rs", |text| text.replacen("        if matches!(slot.seat, Seat::Loaded(_)) {\n            return Err(Error::Refused(Refusal::ContextBusy));\n        }\n        let Seat::Parked(context) = core::mem::replace(&mut slot.seat, Seat::Loaded(ticket)) else {\n            return Err(Error::Broken(Invariant::RunOnePermit));\n        };\n", "        let Seat::Parked(context) = core::mem::replace(&mut slot.seat, Seat::Loaded(ticket)) else {\n            return Err(Error::Refused(Refusal::ContextBusy));\n        };\n", 1)),
+            // `@rollback` は「失敗」か「拒む」にだけ添える。
+            |repo| repo.edit("crates/kome/src/id.rs", |text| text.replacen(" @rollback(a_refused_remove_puts_back_what_it_took_out)\n", "\n", 1).replacen("    /// - 変える: self.slots, self.free, self.live\n    /// - 不変: 解放済みの ID", "    /// - 変える: self.slots, self.free, self.live @rollback(a_refused_remove_puts_back_what_it_took_out)\n    /// - 不変: 解放済みの ID", 1)),
+            // マクロの中で宣言した型 (`Quota`) に `&mut self` のメソッドが加わると、そのメソッドは受け手を変えうる。
+            |repo| repo.edit("crates/kome/src/process.rs", |text| text.replacen("            /// 全ての割り当ての名前と値。\n", "            /// 使い切る。\n            pub fn spend(&mut self) {}\n\n            /// 全ての割り当ての名前と値。\n", 1)),
+            // 別名 (`let maps = &mut owner.space.maps;`) を通した書き込みの後の失敗。
+            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replacen("        let maps = &mut owner.space.maps;\n        maps.reserve(extra)?;\n", "        let maps = &mut owner.space.maps;\n        maps.clear();\n        maps.reserve(extra)?;\n", 1)),
+            // `&mut` の引数で渡した先が、失敗の前に変えうる関数なら、その後の失敗は書き込みの後である。
+            |repo| repo.edit("crates/kome/src/fast.rs", |text| text.replacen("/// - 変える: list.items\n/// - 失敗: 何も変えない\nfn insert_sorted(", "/// - 変える: list.items\n/// - 失敗: 変えうる list.items — 試験のための誤り\nfn insert_sorted(", 1)),
             // 別名 (`let owner = self.alive_mut(..)?`) の型から呼んだ関数を見つけ、その失敗の約束を使う。
             |repo| repo.edit("crates/kome/src/process.rs", |text| text.replacen("    /// - 失敗: 何も変えない @test(holdings_limit_counts_kinds_not_references)\n", "    /// - 失敗: 変えうる self.list — 試験のための誤り\n", 1)),
             // 返す値の欄へ `&mut` の引数を入れる (`LinearContents { bytes, .. }`) のは貸すこと: 「変える」から落とす。
@@ -1600,7 +1671,7 @@ fn compile_fail_kept(repo: &Repo, report: &mut Report) {
         .filter_map(|line| line.split_once('\t'))
         .filter_map(|(path, count)| Some((path, count.parse().ok()?)))
         .collect();
-    for (path, text) in repo.under(KOME_SRC, ".rs") {
+    for (path, text) in repo.under(KOME_SRC, ".rs").chain(repo.under("crates/kome-host-std/src/", ".rs")) {
         let count = text.matches("```compile_fail").count();
         let want = listed.iter().find(|(listed, _)| *listed == path).map_or(0, |(_, count)| *count);
         if count != want {
@@ -2336,43 +2407,10 @@ fn run_queue_kept(repo: &Repo, report: &mut Report) {
 }
 
 fn host_failed_final(repo: &Repo, report: &mut Report) {
-    let host = repo.text(HOST_RS);
-    // Personality の呼び口は Live の中に一つずつだけある。ほかの場所から呼べば、Failed を確かめずに呼べる。
-    for (hook, inside) in [
-        ("personality.stopped(", "self.personality.stopped(&mut *self.kernel, &mut *self.contexts, ran)"),
-        ("personality.effect(", "self.personality.effect(&mut *self.kernel, effect)"),
-        ("personality.finished(", "self.personality.finished()"),
-    ] {
-        if host.matches(hook).count() != 1 || !host.contains(inside) {
-            report.add_at(repo, HOST_RS, "struct Live<", format!("Personality の `{hook}` を Live の外から呼んでいる、または Live の中に無い (Failed の後に呼ばない約束を型で守れない)"));
-        }
-    }
-    // `Personality::effect(&mut ..)` のような書き方は Live を通らない。Stage の欄が見えないので普通は
-    // コンパイルできないが、欄を開ける変更と一緒に入らないよう、書き方そのものを拒む (レビュー e1a4c2c §2.8)。
-    for (path, text) in repo.under("crates/kome-host-std/src/", ".rs") {
-        for (at, line) in text.lines().enumerate() {
-            let code = line.trim_start();
-            if !code.starts_with("//") && code.contains("Personality::") {
-                report.add(path, at.saturating_add(1), "Personality の呼び口を Live の外から関連関数の形で呼んでいる (Failed を確かめずに呼べる)");
-            }
-        }
-    }
-    // 終わりの印は段階 (Phase) だけにする。真偽値の印を足すと、通常の終了と失敗を区別できなくなる。
-    for (path, text) in [(HOST_RS, host), (STAGE_RS, repo.text(STAGE_RS))] {
-        if text.contains("closed: bool") {
-            report.add_at(repo, path, "closed: bool", "ホストの終わりを真偽値で持っている。Phase (Open / Closing / Failed) で持つ");
-        }
-    }
-    // worker の一周の中で、錠を持ったまま得た失敗は checked で同じ錠の中で確定してから返す。
-    let body = host.split("    fn work_until_closed<").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or("");
-    if body.is_empty() {
-        report.add_at(repo, HOST_RS, "fn work(", "work_until_closed を読めない");
-    }
-    for line in body.lines().filter(|line| !line.trim_start().starts_with("//") && line.contains('?')) {
-        let allowed = ["self.lock()?", "self.sleep(guard)?", "self.settle(&mut guard)?", ".checked("];
-        if !allowed.iter().any(|ok| line.contains(ok)) {
-            report.add_at(repo, HOST_RS, line.trim(), format!("worker が錠の中の失敗を確定せずに返している (`{}`)。state.checked(..) を通す", line.trim()));
-        }
+    // 呼び出しの式と、それがどの impl のどの関数にあるかを構文で見る (文字列の数え上げではない。レビュー e1a4c2c §2.8)。
+    let files: Vec<(&str, &str)> = repo.under("crates/kome-host-std/src/", ".rs").filter(|(path, _)| !path.ends_with("/tests.rs")).collect();
+    for (path, line, message) in crate::host_shape::check((HOST_RS, repo.text(HOST_RS)), (STAGE_RS, repo.text(STAGE_RS)), &files) {
+        report.add(&path, line, message);
     }
 }
 
@@ -2425,8 +2463,8 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
         "    explore(2, 1, 1, Some(7));",
         "    explore(2, 2, 0, Some(7));",
         "        host.with(|state| state.kernel.unsuspend_thread(guest)).unwrap().unwrap();",
-        "        let host = support::finished_host(2, Clock::manual(Instant::from_nanos(0)).0);",
-        "        support::interrupt_names_one_run(Clock::manual(Instant::from_nanos(0)).0, thread::yield_now, |work| {",
+        "        let host = support::finished_host(2, Clock::manual(Instant::from_nanos(0)));",
+        "        support::interrupt_names_one_run(Clock::manual(Instant::from_nanos(0)), thread::yield_now, |work| {",
         "        host.wait_until(|state| state.personality().process_exited).unwrap();",
         "            assert_eq!(worker.join().unwrap(), Ok(()));",
         "        support::check(&host, &made, yields);\n",
@@ -3423,5 +3461,85 @@ fn ci_required(repo: &Repo, report: &mut Report) {
                 }
             }
         }
+    }
+}
+
+/// 規則 kani-set の自己試験: 中断の要求を外す関数の契約から、Kani の証明を外す。
+fn unkani_cancel(repo: &mut Repo) {
+    repo.edit(EFFECT_RS, |text| text.replace(" @kani(cancelling_an_interrupt_drops_only_that_request) @kani(a_queue_removes_only_the_first_match)", ""));
+}
+
+/// 規則 kani-set の自己試験: キューの数を返す関数の契約に、Kani の証明を足す。
+fn kani_queued(repo: &mut Repo) {
+    repo.edit(EFFECT_RS, |text| text.replacen("    /// - 後: キューの中の数\n", "    /// - 後: キューの中の数 @kani(polling_an_interrupt_keeps_its_seat)\n", 1));
+}
+
+/// Kani の集合: 契約のどれかの条項に `@kani(..)` を持つ関数 (表示名から、挙げる証明の名前の並び)。
+fn kani_set(repo: &Repo, report: &mut Report) {
+    if !repo.has(KANI_SET) {
+        report.add(KANI_SET, 1, "Kani が確かめる関数の一覧が無い");
+    }
+    let files = contract_files(repo);
+    let funcs = contract::Funcs::read(files.iter().copied(), report);
+    let mut in_code: std::collections::BTreeMap<String, (String, usize, BTreeSet<String>)> = std::collections::BTreeMap::new();
+    for func in &funcs.funcs {
+        let proofs: BTreeSet<String> = func
+            .contract
+            .iter()
+            .flat_map(|contract| contract.clauses.iter())
+            .flat_map(contract::Clause::evidence)
+            .filter(|(kind, _)| kind == "kani")
+            .map(|(_, name)| name)
+            .collect();
+        let owner = match &func.owner {
+            contract::Owner::Inherent(name) | contract::Owner::TraitImpl(_, name) | contract::Owner::TraitDecl(name) => Some(name.as_str()),
+            contract::Owner::Free => None,
+        };
+        let shown = owner.map_or_else(|| func.name.clone(), |owner| format!("{owner}::{}", func.name));
+        let scoped = owner.is_some_and(|owner| KANI_OWNERS.contains(&owner)) && func.receiver == contract::Receiver::Unique;
+        if scoped && proofs.is_empty() {
+            report.add(&func.path, func.line, format!("{shown} は席の勘定か Effect のキューを書き換えるのに、契約が Kani の証明 (@kani) を挙げていない"));
+        }
+        if !proofs.is_empty() {
+            in_code.insert(shown, (func.path.clone(), func.line, proofs));
+        }
+    }
+    let listed: Vec<(&str, &str, BTreeSet<String>)> = repo
+        .text(KANI_SET)
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .filter_map(|line| {
+            let mut cells = line.split('\t');
+            let (name, path, proofs) = (cells.next()?, cells.next()?, cells.next()?);
+            Some((name, path, proofs.split(',').map(str::trim).filter(|proof| !proof.is_empty()).map(str::to_owned).collect()))
+        })
+        .collect();
+    let harnesses: Vec<(String, Vec<String>)> = scanned(report, PROOFS_RS, repo.text(PROOFS_RS), false).map(|found| found.fns).unwrap_or_default();
+    let proven = |proof: &str| harnesses.iter().any(|(found, attrs)| found == proof && attrs.iter().any(|attr| attr == "kani::proof"));
+    for (name, path, proofs) in &listed {
+        match in_code.get(*name) {
+            None => report.add_at(repo, KANI_SET, name, format!("{name} は一覧にあるのに、{path} の契約が Kani の証明を挙げていない。集合から外さない")),
+            Some((found, _, _)) if found != path => report.add_at(repo, KANI_SET, name, format!("{name} は {found} にある (一覧では {path})")),
+            Some((_, _, cited)) if cited != proofs => {
+                report.add_at(repo, KANI_SET, name, format!("{name} の契約が挙げる証明 {cited:?} が一覧 {proofs:?} と違う"));
+            }
+            Some(_) => {}
+        }
+        for proof in proofs {
+            if !proven(proof) {
+                report.add_at(repo, KANI_SET, name, format!("{name} が挙げる証明 {proof} が {PROOFS_RS} に無い"));
+            }
+        }
+    }
+    for (name, (path, line, _)) in &in_code {
+        if !listed.iter().any(|(listed, _, _)| listed == name) {
+            report.add(path, *line, format!("{name} の契約は Kani の証明を挙げるのに、{KANI_SET} に無い"));
+        }
+    }
+    // 下限は集合の大きさと同じに保つ (増やしたら下限も上げる)。外すには下限を下げる変更が要り、黙って外せない。
+    if listed.len() < KANI_SET_FLOOR {
+        report.add(KANI_SET, 1, format!("Kani の集合が {} 個に減った (下限 {KANI_SET_FLOOR})。集合から関数を外さない", listed.len()));
+    } else if listed.len() > KANI_SET_FLOOR {
+        report.add(KANI_SET, 1, format!("Kani の集合が {} 個に増えた。kome-lint の KANI_SET_FLOOR を同じ数に上げる", listed.len()));
     }
 }

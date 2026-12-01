@@ -16,7 +16,7 @@ use kome::{
     Limits, ObjectId, PageSize, Ran, RunPermit, SignalMode, SignalOp, SignalSpec, Start, Stop, Stopped, ThreadFate,
     ThreadId, ThreadPhase, TimerId, WaitMode, WaitOutcome, WaitStart, WorkerId,
 };
-use kome_host_std::{Clock, Hand, Host, HostFault, Interrupt, Personality, Phase, State};
+use kome_host_std::{Clock, Host, HostFault, Interrupt, Personality, Phase, State};
 use shuttle::rand::{Rng, thread_rng};
 use shuttle::scheduler::RandomScheduler;
 use shuttle::sync::Arc;
@@ -273,7 +273,7 @@ fn meddle(host: &Host<Actor, Town>, threads: &[ThreadId], gate: ObjectId, plan: 
 }
 
 /// 仮想の時刻を進める。誰かが期限を待っている間だけ、その期限までのどこかへ進めて、ホストに知らせる。
-fn tick(host: &Host<Actor, Town>, hand: &Hand) {
+fn tick(host: &Host<Actor, Town>) {
     loop {
         host.wait_until(|state| state.personality().process_exited || state.kernel.next_deadline().is_some()).unwrap();
         let (exited, due, now) =
@@ -287,8 +287,7 @@ fn tick(host: &Host<Actor, Town>, hand: &Hand) {
             let gap = due.nanos().saturating_sub(now.nanos()).max(1);
             // 半分は期限ちょうどまで、半分は期限の手前のどこかまで進める。
             let step = if thread_rng().gen_bool(0.5) { gap } else { thread_rng().gen_range(1..=gap) };
-            hand.advance_to(Instant::from_nanos(now.nanos() + step));
-            host.with(|_| ()).unwrap();
+            host.advance_clock(Instant::from_nanos(now.nanos() + step)).unwrap();
         }
     }
 }
@@ -374,7 +373,7 @@ fn storm() -> Told {
         })
         .collect();
 
-    let (clock, hand) = Clock::manual(Instant::from_nanos(0));
+    let clock = Clock::manual(Instant::from_nanos(0));
     let town = Town { gate, never, bell, calls, exited: Vec::new(), process_exited: false, stops: BTreeMap::new(), trace: Vec::new(), seen: BTreeSet::new() };
     let host = Host::new(kernel, town, clock);
     host.with(|state| {
@@ -393,7 +392,7 @@ fn storm() -> Told {
         .collect();
     let ticker = {
         let host = host.clone();
-        thread::spawn(move || tick(&host, &hand))
+        thread::spawn(move || tick(&host))
     };
     let warden = {
         let (host, threads) = (host.clone(), threads.clone());
@@ -565,7 +564,7 @@ fn brittle() -> &'static str {
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let threads: Vec<ThreadId> = (0..4).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
     let fail_at = rng.gen_range(1..=16u32);
-    let host = Host::new(kernel, Brittle { fail_at, calls: 0, failed: false, after: 0, process_exited: false }, Clock::manual(Instant::from_nanos(0)).0);
+    let host = Host::new(kernel, Brittle { fail_at, calls: 0, failed: false, after: 0, process_exited: false }, Clock::manual(Instant::from_nanos(0)));
     let lefts: Vec<u64> = threads.iter().map(|_| rng.gen_range(0..=2u64)).collect();
     host.with(|state| threads.iter().zip(&lefts).for_each(|(thread, left)| { state.contexts.insert(&state.kernel, *thread, *left).unwrap(); })).unwrap();
     let plan: Vec<(bool, usize)> = (0..3).map(|_| (rng.gen_bool(0.5), rng.gen_range(0..threads.len()))).collect();

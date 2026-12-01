@@ -85,7 +85,7 @@ impl<T> List<T> {
     /// - 前: なし
     /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: あと `extra` 個を確保なしで追加できる。要素は変わらない
-    /// - 変える: self.items
+    /// - 変える: self.items @capacity
     /// - 失敗: 何も変えない
     pub(crate) fn reserve(&mut self, extra: usize) -> Result<(), Error> {
         self.items.try_reserve(extra).map_err(|_| Error::Exhausted(Resource::HostMemory))
@@ -97,7 +97,7 @@ impl<T> List<T> {
     /// - 前: なし
     /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: 容量が `total` 以上。要素は変わらない
-    /// - 変える: self.items
+    /// - 変える: self.items @capacity
     /// - 失敗: 何も変えない
     pub(crate) fn reserve_total(&mut self, total: usize) -> Result<(), Error> {
         self.reserve(total.saturating_sub(self.items.len()))
@@ -162,6 +162,35 @@ impl<T> List<T> {
         self.reserve(1)?;
         self.items.insert(at, value);
         Ok(())
+    }
+
+    /// 確保済みの容量の中でだけ、`at` の位置へ挿入する。前もって [`List::reserve`] で場所を取った後に呼ぶ。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が長さを超えるか、容量が尽きていれば、何も変えずに `Broken(owner)` @test(insert_within_never_grows)
+    /// - 後: `at` 番目が `value` で、元の `at` 番目以降が一つずつ後ろへずれる。確保しない @test(insert_within_never_grows)
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(insert_within_never_grows)
+    pub(crate) fn insert_within(&mut self, at: usize, value: T, owner: Invariant) -> Result<(), Error> {
+        if at > self.items.len() || self.items.len() >= self.items.capacity() {
+            return Err(Error::Broken(owner));
+        }
+        self.items.insert(at, value);
+        Ok(())
+    }
+
+    /// 確保済みの容量の中でだけ末尾へ追加する。前もって [`List::reserve`] で場所を取った後に呼ぶ。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 容量が尽きていれば、何も変えずに `Broken(owner)` @test(insert_within_never_grows)
+    /// - 後: `value` が末尾に一つ増える。確保しない @test(insert_within_never_grows)
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(insert_within_never_grows)
+    pub(crate) fn push_reserved(&mut self, value: T, owner: Invariant) -> Result<(), Error> {
+        let end = self.items.len();
+        self.insert_within(end, value, owner)
     }
 
     /// 全ての要素を取り除く。容量は残す。
@@ -309,7 +338,7 @@ impl<T> Queue<T> {
     /// - 前: なし
     /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: 容量が `total` 以上。要素は変わらない
-    /// - 変える: self.items
+    /// - 変える: self.items @capacity
     /// - 失敗: 何も変えない
     pub(crate) fn reserve_total(&mut self, total: usize) -> Result<(), Error> {
         let extra = total.saturating_sub(self.items.len());
@@ -394,7 +423,7 @@ impl<T> Queue<T> {
     /// # 契約
     /// - 前: なし
     /// - 拒む: 満たす要素が無ければ `None` で、何も変えない
-    /// - 後: 先頭から見て最初に `matches` を満たす要素を取り除いて返す。他の要素とその順序は変わらない。確保しない @test(remove_first_keeps_the_order_of_the_rest)
+    /// - 後: 先頭から見て最初に `matches` を満たす要素を取り除いて返す。他の要素とその順序は変わらない。確保しない @test(remove_first_keeps_the_order_of_the_rest) @kani(a_queue_removes_only_the_first_match)
     /// - 変える: self.items
     /// - 失敗: 何も変えない @test(remove_first_keeps_the_order_of_the_rest)
     pub(crate) fn remove_first(&mut self, matches: impl Fn(&T) -> bool) -> Option<T> {
@@ -498,6 +527,29 @@ mod tests {
         queue.reserve_total(2).unwrap();
         assert_eq!(queue.push_back_within(1), Ok(()));
         assert_eq!(queue.pop_front(), Some(1));
+    }
+
+    #[test]
+    fn insert_within_never_grows() {
+        let mut list: List<u32> = List::new();
+        // 場所を取っていなければ、確保せずに内部の誤りとして拒み、何も変えない。
+        assert_eq!(list.push_reserved(1, Invariant::ObjectRefs), Err(Error::Broken(Invariant::ObjectRefs)));
+        assert_eq!((list.len(), list.capacity()), (0, 0));
+        list.reserve_total(2).unwrap();
+        let capacity = list.capacity();
+        while list.len() < capacity {
+            list.push_reserved(9, Invariant::ObjectRefs).unwrap();
+        }
+        list.clear();
+        list.push_reserved(3, Invariant::ObjectRefs).unwrap();
+        list.insert_within(0, 1, Invariant::ObjectRefs).unwrap();
+        assert_eq!(list.insert_within(3, 7, Invariant::ProcessTree), Err(Error::Broken(Invariant::ProcessTree)));
+        assert_eq!(list.as_slice()[..2], [1, 3]);
+        while list.len() < capacity {
+            list.push_reserved(5, Invariant::ObjectRefs).unwrap();
+        }
+        assert_eq!(list.insert_within(0, 7, Invariant::ObjectRefs), Err(Error::Broken(Invariant::ObjectRefs)));
+        assert_eq!((list.len(), list.capacity()), (capacity, capacity));
     }
 
     #[test]

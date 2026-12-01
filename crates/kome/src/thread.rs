@@ -149,12 +149,12 @@ impl Kernel {
         // 終了通知の資源の破棄と、スレッドの終了と、実行中のスレッドへの中断の要求 (スレッドが生きて
         // いる間ずっと持つ。貸すときに取ると、資源で席が尽きたときに貸せなくなる。レビュー e1a4c2c §2.5)。
         self.effects.promise(3)?;
-        let exit_signal = self.objects.insert(Object::driven(false))?;
+        let exit_signal = self.objects.insert_reserved(Object::driven(false))?;
         let suspend = match start {
             Start::Ready => 0,
             Start::Suspended => 1,
         };
-        let thread = self.threads.insert(Thread {
+        let thread = self.threads.insert_reserved(Thread {
             process,
             exit_signal,
             run: Run::Ready,
@@ -168,7 +168,7 @@ impl Kernel {
             spare: List::new(),
         })?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
-        owner.threads.push(thread)?;
+        owner.threads.push_reserved(thread, Invariant::ProcessTree)?;
         if suspend == 0 {
             self.enqueue(thread)?;
         }

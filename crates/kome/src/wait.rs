@@ -137,11 +137,11 @@ impl Kernel {
         self.effects.promise(1)?;
         // ここから下は確定。
         let entry = self.threads.get_mut(thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
-        let mut list = core::mem::replace(&mut entry.spare, List::new());
+        let mut list: List<ObjectId> = core::mem::replace(&mut entry.spare, List::new());
         for target in targets {
-            list.push(*target)?;
+            list.push_reserved(*target, Invariant::WaitOnce)?;
             self.pin(*target)?;
-            self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.push(thread)?;
+            self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.push_reserved(thread, Invariant::WaitOnce)?;
         }
         let due = match due {
             Some(at) => {
