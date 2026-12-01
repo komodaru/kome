@@ -275,7 +275,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused(ProcessExiting)`。I/O の数が割り当てを超えれば `Exhausted(ProcessIos)`。資源が生きていないか通知先にできなければ拒み、固定の数が溢れれば `Exhausted(Pins)`。表か `Effect` の席が取れなければ `Exhausted(..)` @test(process_exit_drains_in_flight_io_before_reclaim) @test(limits_are_refusals)
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused(ProcessExiting)`。I/O の数が割り当てを超えれば `Exhausted(ProcessIos)`。資源が生きていないか通知先にできなければ拒み、`process` が対象か通知先を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)、固定の数が溢れれば `Exhausted(Pins)`。表か `Effect` の席が取れなければ `Exhausted(..)` @test(process_exit_drains_in_flight_io_before_reclaim) @test(limits_are_refusals)
     /// - 後: 準備中の要求を返し、対象と通知先を一度ずつ固定し、開始と取消の席を予約する @test(io_keeps_its_target_and_notify_alive) @test(distinct_io_links_are_pinned_once_each)
     /// - 変える: self.ios, self.objects, self.processes, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
@@ -289,13 +289,13 @@ impl Kernel {
             return Err(Error::Exhausted(crate::error::Resource::ProcessIos));
         }
         match (target, notify) {
-            (Some(target), Some(notify)) if target == notify => self.can_notify(target, 2)?,
+            (Some(target), Some(notify)) if target == notify => self.can_notify(process, target, 2)?,
             (target, notify) => {
                 if let Some(target) = target {
-                    self.can_pin(target, 1)?;
+                    self.can_pin(process, target, 1)?;
                 }
                 if let Some(notify) = notify {
-                    self.can_notify(notify, 1)?;
+                    self.can_notify(process, notify, 1)?;
                 }
             }
         }

@@ -20,6 +20,7 @@ const COMPILE_FAIL: &str = "docs/compile-fail.tsv";
 const TESTS_RS: &str = "crates/kome/src/tests.rs";
 const PAGES_RS: &str = "crates/kome-testkit/src/pages.rs";
 const PIPES_RS: &str = "crates/kome-testkit/src/pipes.rs";
+const IPC_RS: &str = "crates/kome/src/ipc.rs";
 const OBJECT_RS: &str = "crates/kome/src/object.rs";
 const BACKEND_RS: &str = "crates/kome/src/backend.rs";
 const HOST_RS: &str = "crates/kome-host-std/src/lib.rs";
@@ -47,6 +48,8 @@ const DUP_TABLE: &str = "const DUP_ONE: [u32; 24] = [3, 5, 7, 11, 13, 17, 19, 23
 const COVER_SH: &str = "scripts/ci/cover.sh";
 const COVER_RS: &str = "crates/kome-lint/src/cover.rs";
 const ISSUER_GUARD: &str = "if slot.generation != id.generation || slot.issuer != id.issuer {";
+const BACKING_UNCHARGED: &str = "maker.charged.backing_bytes = maker.charged.backing_bytes.checked_sub(len)";
+const CHARGED_AUDITED: &str = "ensure(process.charged == recount, Invariant::ProcessTree,";
 const BENCH_GATE: &str = "docs/bench-gate.tsv";
 const BENCH_LIB: &str = "crates/kome-bench/src/lib.rs";
 const BENCH_SH: &str = "scripts/ci/bench-gate.sh";
@@ -450,11 +453,54 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "holders-name",
+        about: "資源を名指す操作 (待機、数の変更、タイマと I/O の通知先・対象、マッピング、運ぶ) は、名指したプロセスの保持を確かめてから行う。固定を足す関数は can_pin か can_notify を通す (レビュー 38ccff8 §7.3)",
+        check: holders_name,
+        keeps: &[
+            Keep { path: "crates/kome/src/process.rs", needle: "        if self.count_of(id) == 0 { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }", why: "保持を確かめる関数が、保持の数が 0 のときに NotHeld で拒んでいない", broken: "        if self.count_of(id) == u32::MAX { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }" },
+            Keep { path: "crates/kome/src/mem.rs", needle: "                if owner.backings.count_of(backing) == 0 {\n                    return Err(Error::Refused(Refusal::NotHeld));\n                }", why: "map が、保持していない実体のマッピングを拒んでいない", broken: "" },
+            Keep { path: TESTS_RS, needle: "fn only_a_holder_may_name_a_resource() {", why: "保持していない資源を名指す操作の試験が無い", broken: "fn only_holders() {" },
+            Keep { path: SIM_RS, needle: "self.named(process, &[], source.map(|(backing, _)| backing), result.is_ok(), result.as_ref().err())?;", why: "決定的シミュレーションが、マッピングの結果を実体の保持と比べていない", broken: "" },
+            Keep { path: SIM_TESTS_RS, needle: "reached.contains(\"auth:not-held\")", why: "決定的シミュレーションが、保持していない資源を名指して拒まれるところへ届くことを確かめていない", broken: "reached.contains(\"auth\")" },
+            Keep { path: "tla/ObjectLife.tla", needle: "    /\\ alive[p] /\\ (holds[p] > 0 \\/ NameUnheld)", why: "TLA+ のモデルが、名指す操作に保持を求めていない", broken: "    /\\ alive[p]" },
+            Keep { path: EXPECT, needle: "ObjectLifeNameUnheld.cfg\tObjectLife\tOnlyHoldersName", why: "保持の確かめを外した変種で反例が出ることを確かめていない", broken: "" },
+        ],
+        breaks: &[
+            |repo| repo.edit(OBJECT_RS, |text| text.replacen("        self.processes.find(process, &self.lineage)?.objects.require(object)?;\n        entry.pins", "        entry.pins", 1)),
+            |repo| repo.edit(OBJECT_RS, |text| text.replacen("        self.processes.find(process, &self.lineage)?.objects.require(object)?;\n        if entry.driven {", "        self.processes.find(process, &self.lineage)?;\n        if entry.driven {", 1)),
+            |repo| repo.edit(TIMER_RS, |text| text.replacen("        self.can_notify(process, object, 1)?;\n", "", 1)),
+            |repo| repo.edit(IPC_RS, |text| text.replacen("                self.can_pin(process, object, 1)?;\n", "", 1)),
+            |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_for_host(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.pin(object)\n    }\n}"),
+            |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_quietly(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?.add_pin()\n    }\n}"),
+        ],
+    },
+    Rule {
+        id: "hot-paths",
+        about: "よく通る道の手数を、大きさに比例させない・要素ごとに回さない: 待機列は両端キューで先頭から外し、起こした待機の残りは一箇所だけ見る。通信路の中身は切れ目ごとに一括で写す。割り当ての確認はプロセスの記録で行う (レビュー 38ccff8 §P3-§P6)",
+        check: hot_paths,
+        keeps: &[
+            Keep { path: OBJECT_RS, needle: "    pub(crate) waiters: Queue<ThreadId>,", why: "待機列が両端キューでない (先頭から外すたびに列の全体を動かすと、一度に起きる待機者の数の二乗になる)", broken: "    pub(crate) waiters: List<ThreadId>," },
+            Keep { path: "crates/kome/src/store.rs", needle: "        if self.items.front().is_some_and(&matches) {\n            return self.items.pop_front();\n        }", why: "両端キューの先頭を外す安い道が無い", broken: "" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "let listed = self.objects.get(object).is_some_and(|o| o.waiters.get(at) == Some(&thread));", why: "起こした待機が残っていないかを、列の全体を見て確かめている (二乗の手数)", broken: "let listed = self.objects.get(object).is_some_and(|o| o.waiters.iter().any(|w| *w == thread));" },
+            Keep { path: "crates/kome/src/store.rs", needle: "        let (front, back) = self.items.as_slices();", why: "通信路の中身を、切れ目ごとの一括の写しで取り出していない", broken: "" },
+            Keep { path: "crates/kome/src/store.rs", needle: "        self.items.extend(values);\n", why: "通信路へ足す中身を、要素ごとの反復で写している", broken: "        self.items.extend(values.iter().copied());\n" },
+            Keep { path: "crates/kome/src/store.rs", needle: "    fn draining_copies_the_front_in_order_even_across_the_wrap() {", why: "環状の端をまたぐ取り出しの試験が無い", broken: "    fn drain_wrap() {" },
+            Keep { path: BENCH_RS, needle: "\"待機者 1024 本を通知一回で起こす\"", why: "多くの待機者を一度に起こす手数を測り、二乗に戻る退行を判定で捕まえる", broken: "\"待機者を起こす\"" },
+        ],
+        breaks: &[
+            |repo| repo.edit("crates/kome/src/store.rs", |text| text.replacen("        let moved = out.len().min(self.items.len());\n", "        let moved = out.len().min(self.items.len());\n        for (slot, value) in out.iter_mut().zip(self.items.iter()) {\n            *slot = *value;\n        }\n", 1)),
+            |repo| repo.edit("crates/kome/src/wait.rs", |text| text.replacen("                Some(outcome) => {\n", "                Some(outcome) => {\n                    let _seen = self.objects.get(object).is_some_and(|o| o.waiters.iter().any(|w| *w == thread));\n", 1)),
+        ],
+    },
+    Rule {
         id: "process-quota",
         about: "プロセスごとの上限を見る箇所は、プロセスへの割り当て (Quota) も見る",
         check: process_quota,
         keeps: &[
             Keep { path: SIM_RS, needle: "Ok(()) if after > quota => Err(", why: "決定的シミュレーションが、割り当てを超える受理を検出しない", broken: "Ok(()) if false => Err(" },
+            Keep { path: TIMER_RS, needle: "            let found = self.timers.iter_from(slot).find(|(_, timer)| timer.process == process).map(|(id, _)| id);\n            let Some(timer) = found else { return Ok(()) };\n            slot = timer.slot().saturating_add(1);\n", why: "終了するプロセスのタイマは、前に見つけたスロットの次から探す (毎回先頭から探すとタイマの数の二乗。レビュー 38ccff8 §P4)", broken: "            let found = self.timers.iter().find(|(_, timer)| timer.process == process).map(|(id, _)| id);\n            let Some(timer) = found else { return Ok(()) };\n" },
+            Keep { path: SIM_RS, needle: "            Err(Error::Exhausted(resource)) if resource == over && after <= quota && total <= limit => {\n", why: "決定的シミュレーションが、割り当てにも全体の上限にも収まるのに拒んだタイマ・実体・通信路の作成を検出する (レビュー 38ccff8 §S1)", broken: "            Err(Error::Exhausted(resource)) if false => {\n" },
+            Keep { path: SIM_TESTS_RS, needle: "        \"quota:timers\",\n        \"quota:backing-bytes\",\n        \"quota:channel-bytes\",\n", why: "決定的シミュレーションが、タイマ・実体の長さ・通信路の容量の割り当ての拒否に到達する", broken: "" },
             Keep { path: "crates/kome/src/process.rs", needle: "pub(crate) struct Ceiling(u32);", why: "上限の中の数は読めず、操作の前後の数でしか比べられない (後の数だけと比べて、下げた割り当てで増やさない操作を拒む誤りを書けない。レビュー cfdfa0a §1.3)", broken: "pub(crate) struct Ceiling(pub(crate) u32);" },
             Keep { path: SIM_RS, needle: "                        if after <= before || wide(after) <= quota {\n", why: "決定的シミュレーションが、割り当てを外せば増やさずに通る操作を Mappings で拒んだことを検出する", broken: "                        if false {\n" },
             Keep { path: SIM_RS, needle: "                            if let Outcome::Refused(Error::Exhausted(Resource::Mappings)) = self.protect_step(process, first, count, perm)? {\n", why: "決定的シミュレーションが、下げた割り当ての下でマッピング全体の権限を変える", broken: "                            if false {\n" },
@@ -468,6 +514,11 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("total <= owner.quota.mapped_bytes()", "total <= u64::MAX")),
             |repo| repo.edit("crates/kome/src/audit.rs", |text| text.replace("space.backed == space.count_mapped_bytes()", "space.backed == space.backed")),
             |repo| repo.edit("crates/kome/src/process.rs", |text| text.replace("self.limits.holdings().min(quota)", "self.limits.holdings()")),
+            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("*charged <= owner.quota.backing_bytes()", "*charged <= u64::MAX")),
+            |repo| repo.edit(IPC_RS, |text| text.replace("*charged <= owner.quota.channel_bytes()", "*charged <= u64::MAX")),
+            |repo| repo.edit(TIMER_RS, |text| text.replace("*charged <= owner.quota.timers()", "*charged <= u32::MAX")),
+            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace(BACKING_UNCHARGED, "maker.charged.backing_bytes = maker.charged.backing_bytes.checked_sub(0)")),
+            |repo| repo.edit("crates/kome/src/audit.rs", |text| text.replace(CHARGED_AUDITED, "ensure(process.charged == process.charged || recount == recount, Invariant::ProcessTree,")),
         ],
     },
     Rule {
@@ -872,7 +923,10 @@ pub const RULES: &[Rule] = &[
             Keep { path: FAST_MODEL_RS, needle: "        let wide = self.tlbs.len() % 4 == 3;", why: "決定的シミュレーションが、頁の大きさが粒度と違う表を作ること", broken: "        let wide = false;" },
             Keep { path: FAST_MODEL_RS, needle: "        if self.wide.contains(&process) {\n            return Err(format!(\"MEM-4: 粒度の違う", why: "粒度の違う表に当たる項目が無いことを確かめる", broken: "        if false {\n            return Err(format!(\"MEM-4: 粒度の違う" },
             Keep { path: SIM_TESTS_RS, needle: "        \"fast:wide-table\",\n", why: "決定的シミュレーションが、粒度の違う表へのアクセスに到達することを確かめる", broken: "" },
-            Keep { path: FAST_RS, needle: "access: Access) -> Result<TlbEntry<W>, NotFast> {\n        self.sync(kernel);\n", why: "埋める前に、表を今のアドレス空間 (実行インスタンスと世代) に合わせる (レビュー 38ccff8 §B)", broken: "access: Access) -> Result<TlbEntry<W>, NotFast> {\n" },
+            Keep { path: FAST_RS, needle: "                self.align(None);\n                return Err(NotFast::Kernel(error));\n            }\n        };\n        self.align(Some((kernel.instance(), generation)));\n", why: "埋める前に、表を今のアドレス空間 (実行インスタンスと世代) に合わせる。プロセスが無ければ空にしてから拒む (レビュー 38ccff8 §B)", broken: "                return Err(NotFast::Kernel(error));\n            }\n        };\n" },
+            Keep { path: FAST_RS, needle: "        let at = self.by_backing.as_slice().binary_search_by(|placed| placed.backing.cmp(&backing)).ok()?;\n        self.by_backing.get(at)\n", why: "表を埋めるたびに引く実体の置き場所は、ID の索引の二分探索で引く (台帳の全てを見ると実体の数に比例する。レビュー 38ccff8 §P1)", broken: "        self.placed.iter().find(|placed| placed.backing == backing)\n" },
+            Keep { path: FAST_RS, needle: "    fn the_layout_finds_every_backing_by_its_id_after_any_order_of_changes() {", why: "索引と位置の台帳が食い違わない試験", broken: "    fn layout_index() {" },
+            Keep { path: BENCH_RS, needle: "\"表の項目を埋める (台帳に実体 1024 個)\"", why: "台帳に実体が多いときの埋める手数を測り、実体の数に比例する退行を判定で捕まえる", broken: "\"表の項目を埋める\"" },
             Keep { path: FAST_RS, needle: "        let stale = now.is_none() || now != self.seen;\n", why: "合わせるときは、実行インスタンスと世代の両方を比べる (レビュー 38ccff8 §B)", broken: "        let stale = now.map(|now| now.1) != self.seen.map(|seen| seen.1);\n" },
             Keep { path: FAST_RS, needle: "        let Some(instance) = follows else {\n            self.flush();\n            return;\n        };", why: "直前の世代の次でない通知は、取りこぼしがあるので全てを空にする (レビュー 38ccff8 §B)", broken: "        let instance = follows.unwrap_or(InstanceId::new(0));" },
             Keep { path: FAST_RS, needle: "        self.seen = None;\n    }\n", why: "空にした表は、どのアドレス空間に合わせたかを忘れる", broken: "    }\n" },
@@ -1091,7 +1145,7 @@ pub const RULES: &[Rule] = &[
             // 名前と違う操作を呼ぶ。
             |repo| repo.edit(crate::frames::SIM_RS, |text| text.replacen("self.quiet(\"set_quota\", |k| k.set_quota(", "self.quiet(\"set_priority\", |k| k.set_quota(", 1)),
             // 表に無い操作を照合つきで呼ぶ、照合しない操作が表にある。
-            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("    Frame { op: \"drop_timer\", changes: &[\"timers\", \"due\", \"objects\", \"effects\"] },\n", "", 1)),
+            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("    Frame { op: \"drop_timer\", changes: &[\"timers\", \"due\", \"objects\", \"effects\", \"processes\"] },\n", "", 1)),
         ],
     },
     Rule {
@@ -2892,6 +2946,31 @@ fn backend_boundary(repo: &Repo, report: &mut Report) {
     }
 }
 
+fn hot_paths(repo: &Repo, report: &mut Report) {
+    // 待機を確定する道 (settle) と通信路の取り出し (drain_into) は、列の全体や要素ごとの反復をしない。
+    for (path, function, banned, why) in [
+        ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", ".waiters.iter()", "待機を確定する道が待機列の全体を見ている (一度に起きる待機者の数の二乗になる)"),
+        ("crates/kome/src/store.rs", "    pub(crate) fn drain_into(", "for (slot, value)", "通信路の中身を要素ごとに写している"),
+    ] {
+        let text = repo.text(path);
+        let Some(start) = text.find(function) else {
+            report.add(path, 1, format!("`{}` が見つからない", function.trim()));
+            continue;
+        };
+        let body = text.get(start..).and_then(|rest| rest.find("\n    }\n").and_then(|end| rest.get(..end))).unwrap_or("");
+        if body.contains(banned) {
+            report.add_at(repo, path, function, why);
+        }
+    }
+}
+
+fn holders_name(repo: &Repo, report: &mut Report) {
+    let files: Vec<(&str, &str)> = kernel_files(repo).collect();
+    for (path, line, message) in crate::holders::check(&files) {
+        report.add(&path, line, message);
+    }
+}
+
 fn process_quota(repo: &Repo, report: &mut Report) {
     let process_rs = "crates/kome/src/process.rs";
     // 状態全体の上限のうち、プロセスごとに数えるものは、割り当てと合わせる関数を通してだけ読む。
@@ -2917,6 +2996,14 @@ fn process_quota(repo: &Repo, report: &mut Report) {
         ("crates/kome/src/thread.rs", ">= u64::from(owner.quota.threads()) {", "create_thread が、スレッドの数の割り当てを見ていない"),
         (IO_RS, "if ios > owner.quota.ios() {", "prepare_io が、I/O 要求の数の割り当てを見ていない"),
         ("crates/kome/src/mem.rs", "total <= owner.quota.mapped_bytes()", "map が、実体つきのバイト数の割り当てを見ていない"),
+        (TIMER_RS, "let charged = owner.charged.timers.checked_add(1).filter(|charged| *charged <= owner.quota.timers());", "create_timer が、タイマの数の割り当てを見ていない (レビュー 38ccff8 §S1)"),
+        ("crates/kome/src/mem.rs", "let charged = owner.charged.backing_bytes.checked_add(len).filter(|charged| *charged <= owner.quota.backing_bytes());", "create_backing が、作った実体の長さの割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
+        (IPC_RS, "let charged = owner.charged.channel_bytes.checked_add(capacity).filter(|charged| *charged <= owner.quota.channel_bytes());", "create_channel が、作った通信路の容量の割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
+        (TIMER_RS, "maker.charged.timers = maker.charged.timers.checked_sub(1)", "タイマを消すときに、作ったプロセスの記録から引いていない"),
+        ("crates/kome/src/mem.rs", BACKING_UNCHARGED, "実体を回収するときに、作ったプロセスの記録から引いていない"),
+        (IPC_RS, "maker.charged.channel_bytes = maker.charged.channel_bytes.checked_sub(capacity)", "通信路を回収するときに、作ったプロセスの記録から引いていない"),
+        ("crates/kome/src/audit.rs", CHARGED_AUDITED, "監査が、プロセスが作った資源の量の記録を、表から数え直した値と比べていない"),
+        (TESTS_RS, "fn a_quota_bounds_the_timers_and_bytes_a_process_creates() {", "タイマ・実体の長さ・通信路の容量の割り当ての試験が無い"),
         ("crates/kome/src/audit.rs", "space.backed == space.count_mapped_bytes()", "監査が、空間の持つ実体つきのバイト数を、表から数え直した値と比べていない"),
     ];
     for (path, needed, message) in sites {

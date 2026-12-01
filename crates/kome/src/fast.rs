@@ -59,7 +59,7 @@ use crate::error::{Error, Invariant, Refusal};
 use crate::id::{BackingId, ProcessId};
 use crate::io::HostError;
 use crate::kernel::{InstanceId, Kernel};
-use crate::mem::{MapGen, MapSource, MemFault};
+use crate::mem::{MapGen, MapSource, MappingInfo, MemFault};
 use crate::store::List;
 
 /// 線形領域の中の位置 (先頭からのバイト数)。
@@ -118,8 +118,10 @@ struct Placed {
 pub struct LinearLayout {
     capacity: u64,
     align: PageSize,
-    /// 位置の昇順。
+    /// 位置の昇順 (空きを先頭から探す)。
     placed: List<Placed>,
+    /// `placed` と同じものを実体の ID の昇順に並べた索引。表を埋めるたびに実体を引くので、二分探索で引く。
+    by_backing: List<Placed>,
 }
 
 impl LinearLayout {
@@ -130,7 +132,7 @@ impl LinearLayout {
     /// - 後: 大きさ `capacity`、粒度 `align` の、何も置いていない台帳 @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     #[must_use]
     pub const fn new(capacity: u64, align: PageSize) -> LinearLayout {
-        LinearLayout { capacity, align, placed: List::new() }
+        LinearLayout { capacity, align, placed: List::new(), by_backing: List::new() }
     }
 
     /// 領域の大きさ。
@@ -150,12 +152,12 @@ impl LinearLayout {
     /// - 前: なし
     /// - 拒む: 置いてあれば `Twice`、長さが 0 か揃えると溢れれば `BadLength`、連続した空きが無ければ `Full`、台帳を伸ばせなければ `HostMemory`
     /// - 後: 粒度に揃った、他のどの実体とも重ならず領域に収まる最も前の位置へ置き、その位置を返す @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
-    /// - 変える: self.placed
+    /// - 変える: self.placed, self.by_backing
     /// - 失敗: 何も変えない @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     pub fn place(&mut self, backing: BackingId, len: u64) -> Result<LinearOffset, NotPlaced> {
-        if self.find(backing).is_some() {
+        let Err(indexed) = self.by_backing.as_slice().binary_search_by(|placed| placed.backing.cmp(&backing)) else {
             return Err(NotPlaced::Twice);
-        }
+        };
         let mask = self.align.bytes().wrapping_sub(1);
         let room = len.checked_add(mask).map(|padded| padded & !mask).filter(|room| *room != 0).ok_or(NotPlaced::BadLength)?;
         // 先頭から、前の実体の終わりと次の実体の始まりの間を見る。
@@ -171,7 +173,12 @@ impl LinearLayout {
         if at == self.placed.len() && self.capacity.saturating_sub(free_from) < room {
             return Err(NotPlaced::Full);
         }
-        self.placed.insert(at, Placed { backing, start: free_from, len, room }, Invariant::MemFastPath).map_err(|_| NotPlaced::HostMemory)?;
+        // 二つの台帳を伸ばしてから入れる (片方だけに入った状態を残さない)。
+        self.placed.reserve(1).map_err(|_| NotPlaced::HostMemory)?;
+        self.by_backing.reserve(1).map_err(|_| NotPlaced::HostMemory)?;
+        let entry = Placed { backing, start: free_from, len, room };
+        self.placed.insert_within(at, entry, Invariant::MemFastPath).map_err(|_| NotPlaced::HostMemory)?;
+        self.by_backing.insert_within(indexed, entry, Invariant::MemFastPath).map_err(|_| NotPlaced::HostMemory)?;
         Ok(LinearOffset(free_from))
     }
 
@@ -180,7 +187,8 @@ impl LinearLayout {
     /// - 拒む: `backing` を置いていなければ `None`
     /// - 後: `backing` の置き場所
     fn find(&self, backing: BackingId) -> Option<&Placed> {
-        self.placed.iter().find(|placed| placed.backing == backing)
+        let at = self.by_backing.as_slice().binary_search_by(|placed| placed.backing.cmp(&backing)).ok()?;
+        self.by_backing.get(at)
     }
 
     /// `backing` の位置と長さ。置いていなければ `None`。
@@ -200,9 +208,14 @@ impl LinearLayout {
     /// - 前: なし
     /// - 拒む: `backing` を置いていなければ `None` で、何も変えない @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     /// - 後: `backing` を外し、置いていた位置を返す。空いた場所は次に置く実体が使える @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
-    /// - 変える: self.placed
+    /// - 変える: self.placed, self.by_backing
     pub fn release(&mut self, backing: BackingId) -> Option<LinearOffset> {
-        self.placed.remove_first(|placed| placed.backing == backing).map(|placed| LinearOffset(placed.start))
+        // 両方の台帳で位置を見つけてから外す (片方だけから外れた状態を残さない)。
+        let at = self.by_backing.as_slice().binary_search_by(|placed| placed.backing.cmp(&backing)).ok()?;
+        let start = self.by_backing.get(at)?.start;
+        let place = self.placed.as_slice().binary_search_by(|placed| placed.start.cmp(&start)).ok()?;
+        self.by_backing.remove(at)?;
+        self.placed.remove(place).map(|placed| LinearOffset(placed.start))
     }
 
     /// 置いてある実体の数。
@@ -642,7 +655,14 @@ impl CodePages {
     /// - 後: `backing` の頁が一つも残らず、他の頁は残る @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 変える: self.pages
     pub fn forget(&mut self, backing: BackingId) {
-        while self.pages.remove_first(|page| page.backing == backing).is_some() {}
+        // 頁は (実体, 位置) の順に並ぶので、一つの実体の頁は続いている。まとめて外す。
+        let pages = self.pages.as_slice();
+        let (from, to) = (pages.partition_point(|page| page.backing < backing), pages.partition_point(|page| page.backing <= backing));
+        // partition_point の二つの位置は `from <= to <= 長さ` を満たすので、外せないことは無い。満たさない
+        // 列 (順序が崩れた) でも、実体の頁を一つずつ探して外す道で、約束 (一つも残らない) は守る。
+        if !self.pages.remove_range(from, to) {
+            while self.pages.remove_first(|page| page.backing == backing).is_some() {}
+        }
     }
 
     /// `page` のバイトを一つでも含む頁が入っているか。粒度の違う頁を渡しても、含むバイトで答える
@@ -829,8 +849,16 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 失敗: 変えうる self.entries, self.origins, self.seen — 項目が今のアドレス空間と合っていなかった (通知を取りこぼした、別の実行インスタンス) なら、拒む前に全てを空にしている。合っていたなら何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
     /// - 順序: 埋める前に [`SoftTlb::sync`] で今のアドレス空間と合わせる @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
     pub fn fill(&mut self, kernel: &Kernel, layout: &LinearLayout, code: &CodePages, addr: GuestAddr, access: Access) -> Result<TlbEntry<W>, NotFast> {
-        self.sync(kernel);
-        let (origin, position) = self.resolve(kernel, layout, addr, access)?;
+        // 合わせる (`sync`) のと引くのを、プロセスの一度の引き当てで済ませる。
+        let (generation, found) = match kernel.fast_lookup(self.process, addr, access) {
+            Ok(looked) => looked,
+            Err(error) => {
+                self.align(None);
+                return Err(NotFast::Kernel(error));
+            }
+        };
+        self.align(Some((kernel.instance(), generation)));
+        let (origin, position) = self.resolve(layout, addr, found.map_err(NotFast::Fault)?)?;
         let slot = self.slot(addr.get()).ok_or(BROKEN)?;
         if self.page != code.granule || page_base(code.granule, origin.page.at) != origin.page.at {
             return Err(NotFast::Slow);
@@ -857,19 +885,17 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 前: なし
     /// - 拒む: 基準の経路が拒むなら同じ `Kernel` か `Fault`。頁の全体が一つのマッピングと線形領域の一つの実体の中に無ければ `Slow`
     /// - 後: `addr` の頁の元と、頁の先頭の線形領域の中の位置 @test(a_fill_fails_exactly_as_the_reference_path_does) @test(what_the_table_cannot_hold_goes_to_the_slow_path)
-    fn resolve(&self, kernel: &Kernel, layout: &LinearLayout, addr: GuestAddr, access: Access) -> Result<(Origin, u64), NotFast> {
-        let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;
-        let span = kernel.translate(self.process, one, access).map_err(NotFast::Kernel)?.map_err(NotFast::Fault)?;
-        let mapping = kernel.mapping_at(self.process, addr).map_err(NotFast::Kernel)?.ok_or(NotFast::Slow)?;
+    fn resolve(&self, layout: &LinearLayout, addr: GuestAddr, mapping: MappingInfo) -> Result<(Origin, u64), NotFast> {
         let guest = self.base(addr.get());
-        let into = addr.get().wrapping_sub(guest);
         // 頁の全体が、一つのマッピングと一つの実体の中にある。
         let whole = GuestRange::new(GuestAddr::new(guest), self.page.bytes()).ok_or(NotFast::Slow)?;
         if !mapping.range().contains(whole.start()) || !mapping.range().contains(whole.last()) {
             return Err(NotFast::Slow);
         }
-        let MapSource::Backing { backing, .. } = mapping.source() else { return Err(NotFast::Slow) };
-        let at = span.offset().get().checked_sub(into).ok_or(NotFast::Slow)?;
+        let MapSource::Backing { backing, offset } = mapping.source() else { return Err(NotFast::Slow) };
+        // 頁の先頭の、実体の中の位置 (マッピングが見せる実体の位置に、マッピングの先頭からのずれを足したもの)。
+        let skipped = guest.checked_sub(mapping.range().start().get()).ok_or(NotFast::Slow)?;
+        let at = offset.get().checked_add(skipped).ok_or(NotFast::Slow)?;
         let (start, len) = layout.locate(backing).ok_or(NotFast::Slow)?;
         if at.checked_add(self.page.bytes()).is_none_or(|end| end > len) {
             return Err(NotFast::Slow);
@@ -944,7 +970,17 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 後: 項目は `kernel` の今のアドレス空間と合っている。合っていなかった (世代か実行インスタンスが違う、プロセスが無い) なら全ての項目を空にして真、合っていれば何も変えずに偽 @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
     /// - 変える: self.entries, self.origins, self.seen
     pub fn sync(&mut self, kernel: &Kernel) -> bool {
-        let now = kernel.map_generation(self.process).ok().map(|generation| (kernel.instance(), generation));
+        self.align(kernel.map_generation(self.process).ok().map(|generation| (kernel.instance(), generation)))
+    }
+
+    /// 項目を、今のアドレス空間 `now` (実行インスタンスと世代。プロセスが無ければ `None`) に合わせる。
+    /// 合っていなかったら全てを空にして真。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `now` が覚えたものと違うか `None` なら全ての項目を空にして真、同じなら何も変えずに偽。どちらも `now` を覚える @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
+    /// - 変える: self.entries, self.origins, self.seen
+    fn align(&mut self, now: Option<(InstanceId, MapGen)>) -> bool {
         let stale = now.is_none() || now != self.seen;
         if stale {
             self.flush();
@@ -1074,6 +1110,55 @@ mod tests {
         assert_eq!(layout.release(ids[3]), Some(LinearOffset::new(PAGE)));
         assert_eq!(layout.place(ids[1], 4 * PAGE), Err(NotPlaced::Full));
         assert_eq!(layout.place(ids[1], 3 * PAGE), Ok(LinearOffset::new(PAGE)));
+    }
+
+    /// 実体の ID の索引と位置の台帳は、置く・外すをどの順で繰り返しても同じものを指す。ID の順と
+    /// 位置の順が食い違う並び (後で作った実体が前の空きへ入る) を含む。
+    #[test]
+    fn the_layout_finds_every_backing_by_its_id_after_any_order_of_changes() {
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let (process, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
+        let ids: Vec<BackingId> = (0..48).map(|_| kernel.create_backing(process, PAGE).unwrap()).collect();
+        let mut layout = LinearLayout::new(40 * PAGE, page());
+        let mut model: Vec<(BackingId, u64, u64)> = Vec::new();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..4000 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let id = ids[usize::try_from(state >> 58).unwrap() % ids.len()];
+            let pages = (state >> 40) % 3 + 1;
+            let placed = model.iter().position(|(backing, _, _)| *backing == id);
+            if let Some(at) = placed {
+                let (_, start, _) = model.remove(at);
+                assert_eq!(layout.release(id), Some(LinearOffset::new(start)));
+            } else {
+                // モデルの最初の空き。
+                let mut sorted: Vec<(u64, u64)> = model.iter().map(|(_, start, len)| (*start, *len)).collect();
+                sorted.sort_unstable();
+                let (mut free, mut gap) = (0u64, false);
+                for (start, len) in &sorted {
+                    if start - free >= pages * PAGE {
+                        gap = true;
+                        break;
+                    }
+                    free = start + len;
+                }
+                let fits = gap || free + pages * PAGE <= 40 * PAGE;
+                match layout.place(id, pages * PAGE) {
+                    Ok(at) => {
+                        assert!(fits, "モデルでは入らない {id:?}");
+                        assert_eq!(at, LinearOffset::new(free));
+                        model.push((id, free, pages * PAGE));
+                    }
+                    Err(NotPlaced::Full) => assert!(!fits, "モデルでは入る {id:?}"),
+                    Err(other) => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(layout.len(), model.len());
+            for backing in &ids {
+                let expected = model.iter().find(|(id, _, _)| id == backing).map(|(_, start, len)| (LinearOffset::new(*start), *len));
+                assert_eq!(layout.locate(*backing), expected);
+            }
+        }
     }
 
     #[test]

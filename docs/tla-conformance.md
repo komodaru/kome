@@ -165,7 +165,7 @@
 | モデルの動き | 実装の操作 |
 | --- | --- |
 | `Grant(t)`、`Return(t, next)`、`Continue(t)` | `grant_thread`、`relinquish`、`continue_thread` |
-| `Unmap`、`Map` | `Kernel::unmap`、`Kernel::map` |
+| `Unmap`、`Map` | `Kernel::unmap`、`Kernel::map` (P が実体を保持している間だけ。保持していなければ `Refused(NotHeld)`) |
 | `Narrow`、`Widen` | `Kernel::protect` (読み書きから読むだけへ、その逆) |
 | `Release` | `Kernel::release_backing` |
 
@@ -189,11 +189,12 @@
 | `handles`、`pins` | `Object::handles`、`Object::pins`。資源を破棄した後は 0 |
 | `object` | 資源が表にあるか |
 | `reclaims` | 履歴。この資源の `Effect::ObjectReclaimed` の数 |
+| `trespass` | 履歴。保持していないプロセスの名指し (待機、通知、I/O の通知先) を受け付けたか。実装は `Refused(NotHeld)` で拒むので常に `FALSE` で、受け付ければモデルに無い遷移として落ちる |
 
 | モデルの動き | 実装の操作 |
 | --- | --- |
 | `Retain(p)`、`Release(p)` | `retain_object`、`release_object` |
-| `Wait`、`Signal` | `Kernel::wait` (期限なし)、`Kernel::signal(Add(1))` |
+| `Wait`、`Signal(p)` | Q のスレッドの `Kernel::wait` (期限なし)、p の `Kernel::signal(p, _, Add(1))` |
 | `IoPrepare`、`IoRelease` | `prepare_io` (この資源を通知先にする)、`release_io` |
 | `Exit(p)` | `exit_process` |
 

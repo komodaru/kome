@@ -231,9 +231,10 @@ impl TryClone for Channel {
     /// - 拒む: 中身を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 等しい写し @test(a_restored_state_carries_the_channel_content)
     fn try_clone(&self) -> Result<Channel, Error> {
-        let Channel { spec, capacity, bytes, frames, senders, receivers, readable, writable } = self;
+        let Channel { spec, owner, capacity, bytes, frames, senders, receivers, readable, writable } = self;
         Ok(Channel {
             spec: *spec,
+            owner: *owner,
             capacity: *capacity,
             bytes: bytes.try_clone()?,
             frames: frames.try_clone()?,
@@ -248,6 +249,8 @@ impl TryClone for Channel {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Channel {
     spec: ChannelSpec,
+    /// 作ったプロセス。容量は、回収されるまでこのプロセスの割り当て ([`crate::Quota::channel_bytes`]) に数える。
+    pub(crate) owner: ProcessId,
     /// 持てるバイト数。
     pub(crate) capacity: u64,
     pub(crate) bytes: Queue<u8>,
@@ -345,11 +348,12 @@ impl Kernel {
     /// 通信路を作る。`process` が送る端と受ける端を一つずつ保持する。
     ///
     /// 読める・書けるの通知の資源は誰にも保持されていない。通信路がある間は破棄されない。
-    /// それより長く使うプロセスは [`Kernel::retain_object`] で保持する。
+    /// 通知を待つプロセスと、通信路より長く使うプロセスは [`Kernel::retain_object`] で保持する
+    /// (保持していない資源を名指した待機は `Refused(NotHeld)`)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 形の数か容量が 0 なら `Refused(BadChannelSpec)`。容量の合計が上限を超えれば `Exhausted(ChannelBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
+    /// - 拒む: 形の数か容量が 0 なら `Refused(BadChannelSpec)`。容量の合計が上限を超えれば `Exhausted(ChannelBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` が作った回収されていない通信路の容量の合計が割り当てを超えれば `Exhausted(ChannelBytes)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
     /// - 後: 空の通信路と、読めない・書ける状態の通知の資源を返す。`process` が両端を一つずつ保持する。容量はここで全て確保する @test(messages_keep_their_boundaries_and_order) @test(readers_and_writers_wait_on_the_channel)
     /// - 変える: self.channels, self.channel_bytes, self.objects, self.processes, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
@@ -363,6 +367,9 @@ impl Kernel {
             .filter(|total| *total <= self.limits.channel_bytes())
             .ok_or(Error::Exhausted(Resource::ChannelBytes))?;
         let limit = self.holdings_limit(process);
+        let owner = self.alive(process)?;
+        let charged = owner.charged.channel_bytes.checked_add(capacity).filter(|charged| *charged <= owner.quota.channel_bytes());
+        let charged = charged.ok_or(Error::Exhausted(Resource::ChannelBytes))?;
         let owner = self.alive_mut(process)?;
         owner.senders.room_for_new(limit)?;
         owner.receivers.room_for_new(limit)?;
@@ -378,6 +385,7 @@ impl Kernel {
         let writable = self.objects.insert_reserved(Object::driven(true))?;
         let channel = self.channels.insert_reserved(Channel {
             spec,
+            owner: process,
             capacity,
             bytes,
             frames,
@@ -389,6 +397,7 @@ impl Kernel {
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ChannelKept))?;
         owner.senders.add_new(channel)?;
         owner.receivers.add_new(channel)?;
+        owner.charged.channel_bytes = charged;
         self.channel_bytes = total;
         Ok(ChannelCreated { channel, readable, writable })
     }
@@ -454,7 +463,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`。送る端か運ぶ資源を保持していなければ `Refused(NotHeld)`。長すぎれば `Refused(MessageTooLong)`、流れで資源を運べば `Refused(ParcelOnStream)`。運ぶ資源の固定が溢れれば `Exhausted(Pins)` @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
+    /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`。送る端か運ぶ資源を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)。長すぎれば `Refused(MessageTooLong)`、流れで資源を運べば `Refused(ParcelOnStream)`。運ぶ資源の固定が溢れれば `Exhausted(Pins)` @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 後: 受ける端が無ければ `NoReceiver`、空きが無ければ `Full` で、どちらも何も変えない。そうでなければメッセージは全部、流れは入るぶんを受け付けて数を返し、運ぶ保持を通信路へ移し、通知を中身に合わせる @test(messages_keep_their_boundaries_and_order) @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 変える: self.channels, self.processes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
@@ -571,7 +580,7 @@ impl Kernel {
     /// - 前: プロセス側の保持の記録は呼んだ側が減らしてある
     /// - 拒む: 通信路が無いか端の保持が 0 なら `Broken(ChannelKept)`。他は呼んだ関数の `Broken`
     /// - 後: その端の保持が一つ減る。受ける端が無ければ中身と運ばれていた保持を捨てる。どの場合も通知を中身と残った端に合わせて待機を確定し、その後で両端が無ければ通信路を回収して通知の資源の固定を外す。確保しない @test(a_channel_without_receivers_drops_its_content) @test(process_exit_closes_its_ends) @test(the_last_close_leaves_retained_notifications_at_their_final_levels) @tla(ChannelWait:LevelsMatch)
-    /// - 変える: self.channels, self.channel_bytes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes
+    /// - 変える: self.channels, self.channel_bytes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes, self.processes
     /// - 失敗: 何も変えない
     /// - 不変: 端の保持の数は保持者の数と一致する @inv(IPC-1) @inv(OBJ-1) @inv(MEM-1)
     pub(crate) fn drop_end(&mut self, channel: ChannelId, end: End) -> Result<(), Error> {
@@ -598,9 +607,12 @@ impl Kernel {
         if entry.senders != 0 || entry.receivers != 0 {
             return Ok(());
         }
-        let (readable, writable, capacity) = (entry.readable, entry.writable, entry.capacity);
+        let (readable, writable, capacity, maker) = (entry.readable, entry.writable, entry.capacity, entry.owner);
         self.channels.remove(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;
         self.channel_bytes = self.channel_bytes.checked_sub(capacity).ok_or(Error::Broken(Invariant::ChannelKept))?;
+        if let Some(maker) = self.processes.get_mut(maker) {
+            maker.charged.channel_bytes = maker.charged.channel_bytes.checked_sub(capacity).ok_or(Error::Broken(Invariant::ChannelKept))?;
+        }
         self.unpin(readable)?;
         self.unpin(writable)
     }
@@ -646,7 +658,7 @@ impl Kernel {
         let owner = self.processes.find(process, &self.lineage)?;
         let held = match parcel {
             Parcel::Object(object) => {
-                self.can_pin(object, 1)?;
+                self.can_pin(process, object, 1)?;
                 owner.objects.count_of(object)
             }
             Parcel::Backing(backing) => {
@@ -724,7 +736,7 @@ impl Kernel {
     /// - 前: `parcel` は捨てる中身が運んでいた保持
     /// - 拒む: 記録が食い違えば `Broken(ChannelKept)`。他は呼んだ関数の `Broken`
     /// - 後: 運ばれている固定が外れ、誰も使わなくなった資源は破棄される。確保しない @test(a_carried_backing_is_released_when_nobody_can_receive_it)
-    /// - 変える: self.objects, self.effects, self.backings, self.backing_bytes
+    /// - 変える: self.objects, self.effects, self.backings, self.backing_bytes, self.processes
     /// - 失敗: 何も変えない
     /// - 不変: 使用中の資源を破棄しない @inv(OBJ-1) @inv(MEM-1)
     fn parcel_drop(&mut self, parcel: Parcel) -> Result<(), Error> {

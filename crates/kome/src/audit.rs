@@ -13,7 +13,7 @@ use crate::ipc::Parcel;
 use crate::kernel::{Due, Kernel};
 use crate::mem::MapSource;
 use crate::addr::Prot;
-use crate::process::Life;
+use crate::process::{Charged, Life};
 use crate::runq::Waiting;
 use crate::thread::Run;
 
@@ -80,6 +80,7 @@ impl Kernel {
         self.audit_time()?;
         self.audit_memory()?;
         self.audit_channels()?;
+        self.audit_charged()?;
         self.audit_effects()
     }
 
@@ -216,6 +217,23 @@ impl Kernel {
                 Invariant::RunQueue,
                 "実行待ちの列で、親の席より先に貸す席が下にある",
             )?;
+        }
+        Ok(())
+    }
+
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: プロセスが作った資源の量の記録が表から数え直した値と違えば `ProcessTree` の違反 @test(audit_detects_a_thread_outside_its_process)
+    /// - 後: 各プロセスの `charged` は、そのプロセスが作った生きているタイマの数・実体の長さ・通信路の容量の合計と等しい @inv(PROC-1)
+    fn audit_charged(&self) -> Result<(), Violation> {
+        for (id, process) in self.processes.iter() {
+            // 作った資源の量は、作るときと回収するときに数える。表から数え直した値と一致する。
+            let recount = Charged {
+                timers: u32::try_from(count(self.timers.iter().filter(|(_, timer)| timer.process == id))).unwrap_or(u32::MAX),
+                backing_bytes: self.backings.iter().filter(|(_, backing)| backing.owner == id).fold(0u64, |total, (_, backing)| total.saturating_add(backing.len)),
+                channel_bytes: self.channels.iter().filter(|(_, channel)| channel.owner == id).fold(0u64, |total, (_, channel)| total.saturating_add(channel.capacity)),
+            };
+            ensure(process.charged == recount, Invariant::ProcessTree, "プロセスが作った資源の量の記録が、表から数え直した値と合わない")?;
         }
         Ok(())
     }

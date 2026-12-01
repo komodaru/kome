@@ -142,7 +142,7 @@ fn the_generator_reaches_every_scheduling_outcome() {
     assert_eq!(reached, BTreeSet::from(all));
 }
 
-/// プロセスへの割り当てが空回りしていないこと: 三つの割り当てのそれぞれで、超える操作の拒否に到達する。
+/// プロセスへの割り当てが空回りしていないこと: 割り当てのそれぞれで、超える操作の拒否に到達する。
 /// 拒否と受理が割り当てどおりであることは、操作のたびに確かめている。
 #[test]
 fn the_generator_reaches_every_quota() {
@@ -150,7 +150,26 @@ fn the_generator_reaches_every_quota() {
     for seed in 0..200 {
         reached.extend(drive(&noise(seed, 3000)).unwrap().reached.into_iter().filter(|tag| tag.starts_with("quota:")));
     }
-    assert_eq!(reached, BTreeSet::from(["quota:threads", "quota:ios", "quota:mapped", "quota:mappings", "quota:mappings-kept", "quota:whole-protect"]));
+    let all = [
+        "quota:threads",
+        "quota:ios",
+        "quota:mapped",
+        "quota:mappings",
+        "quota:mappings-kept",
+        "quota:whole-protect",
+        "quota:timers",
+        "quota:backing-bytes",
+        "quota:channel-bytes",
+    ];
+    assert_eq!(reached, BTreeSet::from(all));
+}
+
+/// 保持していない資源を名指す操作 (待機、数の変更、タイマと I/O の通知先、マッピング) が、
+/// 実際に生成され、`NotHeld` で拒まれるところまで届いていること。
+#[test]
+fn the_generator_names_resources_the_process_does_not_hold() {
+    let reached = (0..200).any(|seed| drive(&noise(seed, 3000)).unwrap().reached.contains("auth:not-held"));
+    assert!(reached, "保持していない資源を名指す操作に届かない");
 }
 
 /// ゲストのアドレスでの読み書きが空回りしていないこと: 書き込み、読み出し、ページの境界をまたぐ

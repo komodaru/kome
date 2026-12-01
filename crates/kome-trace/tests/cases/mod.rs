@@ -58,7 +58,11 @@ fn step(r: &mut Recording, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u
     let end = if c % 2 == 0 { End::Send } else { End::Receive };
     let bytes = [u8::try_from(a % 251).unwrap(); 12];
     let mut buffer = [0u8; 16];
-    let targets: Vec<ObjectId> = [object, pick(&pools.objects, c)].into_iter().flatten().take(usize::try_from(1 + c % 2).unwrap()).collect();
+    // 待機の対象は、たいてい待つスレッドのプロセスが保持する資源から選ぶ (保持しない資源の待機は拒まれる)。
+    let owner = thread.and_then(|thread| r.kernel().process_of(thread).ok());
+    let held: Vec<ObjectId> = pools.objects.iter().copied().filter(|object| owner.is_some_and(|owner| r.kernel().object_holds(owner, *object).is_ok_and(|held| held > 0))).collect();
+    let choices = if held.is_empty() || a % 5 == 0 { &pools.objects } else { &held };
+    let targets: Vec<ObjectId> = [pick(choices, b), pick(choices, c)].into_iter().flatten().take(usize::try_from(1 + c % 2).unwrap()).collect();
     let input = match kind % KINDS {
         0 => Input::CreateProcess(if a % 2 == 0 { AddrWidth::Bits64 } else { AddrWidth::Bits32 }, PageSize::new(PAGE).unwrap()),
         1 if c % 7 == 0 => Input::ExitProcess(process?, code),
@@ -92,7 +96,7 @@ fn step(r: &mut Recording, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u
         13 => Input::CreateObject(process?, SignalSpec::new(if a % 2 == 0 { SignalMode::Keep } else { SignalMode::Consume }, 1 + c % 3).starting_at(b % 2)),
         14 => Input::RetainObject(process?, object?),
         15 => Input::ReleaseObject(process?, object?),
-        16 => Input::Signal(object?, if c % 2 == 0 { SignalOp::Add(1) } else { SignalOp::Set(c % 3) }),
+        16 => Input::Signal(process?, object?, if c % 2 == 0 { SignalOp::Add(1) } else { SignalOp::Set(c % 3) }),
         17 => Input::Wait(
             thread?,
             &targets,

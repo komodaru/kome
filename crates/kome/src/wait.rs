@@ -89,7 +89,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、サービス中でなければ `Refused(NotServicing)`。対象が上限より多ければ `Exhausted(WaitTargets)`、対象が生きていなければ `Stale`/`Foreign`、固定の数が溢れれば `Exhausted(Pins)`、同じ対象が二度あれば `Refused(DuplicateTarget)`。列・期限・`Effect` の席が取れなければ `Exhausted(..)` @test(wait_validates_before_changing_anything) @test(limits_are_refusals)
+    /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、サービス中でなければ `Refused(NotServicing)`。対象が上限より多ければ `Exhausted(WaitTargets)`、対象が生きていなければ `Stale`/`Foreign`、スレッドのプロセスが対象を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)、固定の数が溢れれば `Exhausted(Pins)`、同じ対象が二度あれば `Refused(DuplicateTarget)`。列・期限・`Effect` の席が取れなければ `Exhausted(..)` @test(wait_validates_before_changing_anything) @test(limits_are_refusals)
     /// - 後: 成立していれば対象を消費して `Done` を返す。期限が過ぎていれば `Done(TimedOut)`。どちらでもなければ対象と期限に登録して `Blocked` を返し、結果は `WaitDone` で一度だけ届く @test(a_satisfied_wait_does_not_register) @test(wait_all_takes_everything_at_once_or_nothing) @test(a_wait_times_out_exactly_once_at_its_deadline)
     /// - 変える: self.threads, self.objects, self.due, self.seq, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(wait_validates_before_changing_anything) @frame
@@ -107,11 +107,12 @@ impl Kernel {
         if entry.run != Run::Servicing {
             return Err(Error::Refused(Refusal::NotServicing));
         }
+        let process = entry.process;
         if u64::try_from(targets.len()).unwrap_or(u64::MAX) > u64::from(self.limits.wait_targets()) {
             return Err(Error::Exhausted(Resource::WaitTargets));
         }
         for (at, target) in targets.iter().enumerate() {
-            self.can_pin(*target, 1)?;
+            self.can_pin(process, *target, 1)?;
             if targets.iter().take(at).any(|earlier| earlier == target) {
                 return Err(Error::Refused(Refusal::DuplicateTarget));
             }
@@ -140,8 +141,10 @@ impl Kernel {
         let mut list: List<ObjectId> = core::mem::replace(&mut entry.spare, List::new());
         for target in targets {
             list.push_reserved(*target, Invariant::WaitOnce)?;
-            self.pin(*target)?;
-            self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.push_reserved(thread, Invariant::WaitOnce)?;
+            // 固定と待機列への登録を、資源の一度の引き当てで済ませる。
+            let object = self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?;
+            object.add_pin()?;
+            object.waiters.push_reserved(thread, Invariant::WaitOnce)?;
         }
         let due = match due {
             Some(at) => {
@@ -246,15 +249,11 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 登録は対象・期限と一対一 @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1)
     pub(crate) fn detach_wait(&mut self, thread: ThreadId, wait: &Wait) -> Result<(), Error> {
-        for target in wait.targets.iter() {
-            let object = self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?;
-            object.waiters.remove_first(|waiter| *waiter == thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
-        }
         if let Some((at, seq)) = wait.due {
             self.due_remove(at, seq, Due::Wait(thread))?;
         }
         for target in wait.targets.iter() {
-            self.unpin(*target)?;
+            self.leave_wait(*target, thread)?;
         }
         Ok(())
     }
@@ -322,8 +321,10 @@ impl Kernel {
             match self.evaluate(wait.targets.as_slice(), wait.mode)? {
                 Some(outcome) => {
                     self.finish_wait(thread, outcome)?;
-                    // 確定した待機は待機列から外れている。残っていれば同じ待機を繰り返すので止める。
-                    let listed = self.objects.get(object).is_some_and(|o| o.waiters.iter().any(|w| *w == thread));
+                    // 確定した待機は待機列から外れている。同じ位置に残っていれば同じ待機を繰り返すので止める。
+                    // 一つの待機は同じ資源に一度しか並ばない (DuplicateTarget) ので、見るのはこの位置だけでよい。
+                    // 列の全体を見ると、一度に起きる待機者の数の二乗の手数になる (レビュー 38ccff8 §P5)。
+                    let listed = self.objects.get(object).is_some_and(|o| o.waiters.get(at) == Some(&thread));
                     if listed {
                         return Err(Error::Broken(Invariant::WaitOnce));
                     }

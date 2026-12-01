@@ -65,7 +65,7 @@ pub enum Input<'a> {
     /// [`Kernel::release_object`]
     ReleaseObject(ProcessId, ObjectId),
     /// [`Kernel::signal`]
-    Signal(ObjectId, SignalOp),
+    Signal(ProcessId, ObjectId, SignalOp),
     /// [`Kernel::wait`]
     Wait(ThreadId, &'a [ObjectId], WaitMode, Deadline, Interruptible),
     /// [`Kernel::interrupt_wait`]
@@ -211,7 +211,7 @@ impl Kernel {
             Input::CreateObject(process, spec) => Reply::Object(self.create_object(process, spec)?),
             Input::RetainObject(process, object) => self.retain_object(process, object).map(|()| Reply::Done)?,
             Input::ReleaseObject(process, object) => self.release_object(process, object).map(|()| Reply::Done)?,
-            Input::Signal(object, op) => Reply::Count(self.signal(object, op)?),
+            Input::Signal(process, object, op) => Reply::Count(self.signal(process, object, op)?),
             Input::Wait(thread, targets, mode, deadline, interruptible) => {
                 Reply::Wait(self.wait(thread, targets, mode, deadline, interruptible)?)
             }

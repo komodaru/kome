@@ -220,6 +220,17 @@ impl<K: Kind> Holdings<K> {
         self.find(id).ok().and_then(|at| self.list.get(at)).map_or(0, |held| held.count)
     }
 
+    /// `id` を一つ以上持っていることを確かめる。持っていなければ `Refused(NotHeld)`。資源を名指す操作が、
+    /// 名指したプロセスの保持を確かめるのに使う (レビュー 38ccff8 §7.3)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 持っていなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)
+    /// - 後: `id` を一つ以上持っている
+    pub(crate) fn require(&self, id: Id<K>) -> Result<(), Error> {
+        if self.count_of(id) == 0 { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }
+    }
+
     /// # 契約
     /// - 前: なし
     /// - 後: 何も持っていないときちょうど真 @test(holdings_count_and_stay_sorted)
@@ -244,7 +255,7 @@ impl TryClone for Process {
     /// - 拒む: 一覧やアドレス空間を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 等しい写し @test(a_restored_state_behaves_like_the_original)
     fn try_clone(&self) -> Result<Process, Error> {
-        let Process { life, quota, exit_signal, threads, objects, backings, senders, receivers, space, ios, stale_runners } = self;
+        let Process { life, quota, exit_signal, threads, objects, backings, senders, receivers, space, ios, stale_runners, charged } = self;
         Ok(Process {
             life: *life,
             quota: *quota,
@@ -257,6 +268,7 @@ impl TryClone for Process {
             space: space.try_clone()?,
             ios: *ios,
             stale_runners: *stale_runners,
+            charged: *charged,
         })
     }
 }
@@ -278,6 +290,22 @@ pub(crate) struct Process {
     pub(crate) ios: u32,
     /// 権限を減らす変更より前の世代で実行中のスレッドの数。
     pub(crate) stale_runners: u32,
+    /// このプロセスが作って、まだ回収されていないタイマ・実体・通信路の量。割り当てと比べる値で、
+    /// 作るたびに表を数え直さない (数え直すと、作る手数が表の大きさに比例する。レビュー 38ccff8 §P3)。
+    pub(crate) charged: Charged,
+}
+
+/// プロセスが作った資源の量 ([`Quota`] の `timers`、`backing_bytes`、`channel_bytes` と比べる)。
+/// 作ったプロセスが表から消えた後に回収された資源は、どのプロセスの量からも引かない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Charged {
+    pub(crate) timers: u32,
+    pub(crate) backing_bytes: u64,
+    pub(crate) channel_bytes: u64,
+}
+
+impl Charged {
+    pub(crate) const NONE: Charged = Charged { timers: 0, backing_bytes: 0, channel_bytes: 0 };
 }
 
 macro_rules! quota {
@@ -340,6 +368,13 @@ quota! {
     mappings / with_mappings: u32;
     /// 実体つきで対応づけているバイト数。超えると `Exhausted(MappedBytes)`。
     mapped_bytes / with_mapped_bytes: u64;
+    /// タイマの数。超えると `Exhausted(Timers)`。
+    timers / with_timers: u32;
+    /// このプロセスが作った実体の長さの合計 (実体が回収されるまで数える。保持を手放しても、他へ渡しても
+    /// 作ったプロセスに数える)。超えると `Exhausted(BackingBytes)`。
+    backing_bytes / with_backing_bytes: u64;
+    /// このプロセスが作った通信路の容量の合計 (通信路が回収されるまで数える)。超えると `Exhausted(ChannelBytes)`。
+    channel_bytes / with_channel_bytes: u64;
 }
 
 /// 数の上限。中の数は読めず、比べられるのは操作の前後の数 ([`Ceiling::refuses`]) だけである。
@@ -477,6 +512,7 @@ impl Kernel {
             space: Space::new(width, page),
             ios: 0,
             stale_runners: 0,
+            charged: Charged::NONE,
         })?;
         Ok((process, exit_signal))
     }
