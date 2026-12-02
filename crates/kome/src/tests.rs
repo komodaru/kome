@@ -772,6 +772,30 @@ fn a_closed_object_lives_until_its_waiters_leave() {
     assert_eq!(k.interrupt_wait(t), Err(Error::Refused(Refusal::NotWaiting)));
 }
 
+/// 待っている間に保持を外した資源 (別のプロセスの終了の通知) は、通知で最後の待機が成立し、通知した側
+/// (終わるプロセス) が固定を外したところで破棄する。settle は待機の固定をまとめて外すが、通知した側の固定が
+/// 残るので settle の中では破棄しない。破棄の通知は待機の結果の通知より後に出る。
+#[test]
+fn a_released_object_is_reclaimed_when_its_last_waiter_is_woken() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (watcher, _) = thread(&mut k, p);
+    let (other, target_exit) = process(&mut k);
+    let (target, _) = thread(&mut k, other);
+    ok!(k, k.retain_object(p, target_exit));
+    assert_eq!(trap(&mut k, W0), watcher);
+    assert_eq!(wait_any(&mut k, watcher, &[target_exit]), WaitStart::Blocked);
+    ok!(k, k.release_object(p, target_exit));
+    drain(&mut k);
+    ok!(k, k.terminate_thread(target, ExitCode::new(3)));
+    let effects = drain(&mut k);
+    let done = effects.iter().position(|effect| matches!(effect, Effect::WaitDone { thread, .. } if *thread == watcher));
+    let reclaimed = effects.iter().position(|effect| *effect == Effect::ObjectReclaimed { object: target_exit });
+    assert!(matches!((done, reclaimed), (Some(done), Some(reclaimed)) if done < reclaimed), "{effects:?}");
+    assert_eq!(k.signal_count(target_exit), Err(Error::Stale(Tag::Object)));
+    k.audit().unwrap();
+}
+
 /// 待機の対象の列は、スレッドが持つ容量を使い回す。二度目からの待機は、対象の列のために確保しない。
 #[test]
 fn a_thread_reuses_the_room_of_its_earlier_wait() {

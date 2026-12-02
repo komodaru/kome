@@ -302,12 +302,14 @@ fn main() {
     scheduling(&bench);
     waiting(&bench);
     crowded_wait(&bench);
-    mixed_wait(&bench);
     channels(&bench);
     memory(&bench);
     timers(&bench);
     snapshots(&bench);
     hosts(&bench);
+    // 2048 本の待機者の状態を作って捨てると、C ライブラリの確保器の状態が変わり、後の測定 (写しを取って
+    // 復元する) の確保が二倍ほど遅くなる (2026-12-02 の CI で 50 倍の比が 165 倍。手元でも、この測定を後ろへ回すと戻ることを確かめた)。他の測定を乱さないよう最後に測る。
+    mixed_wait(&bench);
     if let Err(why) = bench.finish() {
         eprintln!("kome-bench: {why}");
         std::process::exit(1);

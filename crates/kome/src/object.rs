@@ -425,7 +425,7 @@ impl Kernel {
     /// - 変える: self.objects, self.effects
     /// - 失敗: 何も変えない
     /// - 不変: 使用中の資源を破棄しない @inv(OBJ-1) @inv(FX-1)
-    pub(crate) fn reclaim_object(&mut self, object: ObjectId) -> Result<(), Error> {
+    fn reclaim_object(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         if entry.handles != 0 || entry.pins != 0 {
             return Err(Error::Broken(Invariant::ObjectRefs));

@@ -334,12 +334,12 @@ impl Kernel {
     /// 確保しない。
     ///
     /// # 契約
-    /// - 前: なし
-    /// - 拒む: 待機列のスレッドが無いか待機中でなければ `Broken(WaitOnce)`。固定の数が食い違えば `Broken(ObjectRefs)`。他は呼んだ関数の `Broken`
-    /// - 後: `object` が残っていれば、その数が 0 になるか待機列の終わりまで、成立した待機を登録順に確定する。成立しない待機は登録順のまま待機列に残る。成立した待機の固定を外し、保持も固定も無くなれば資源を破棄して `ObjectReclaimed` を (全ての `WaitDone` の後に) 出す。確保しない @test(waiters_are_woken_in_registration_order) @test(a_closed_object_lives_until_its_waiters_leave) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
+    /// - 前: 呼ぶ側が `object` の保持か固定を持つ (`signal` は保持を確かめ、`raise` の通知先は固定してある) @caller
+    /// - 拒む: 待機列のスレッドが無いか待機中でなければ `Broken(WaitOnce)`。固定の数が食い違うか、確定した待機の固定を外して保持も固定も無くなれば `Broken(ObjectRefs)`。他は呼んだ関数の `Broken`
+    /// - 後: `object` が残っていれば、その数が 0 になるか待機列の終わりまで、成立した待機を登録順に確定する。成立しない待機は登録順のまま待機列に残る。成立した待機の固定をまとめて外す (資源は呼ぶ側の保持か固定で残る)。確保しない @test(waiters_are_woken_in_registration_order) @test(a_released_object_is_reclaimed_when_its_last_waiter_is_woken) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
     /// - 変える: self.threads, self.objects, self.due, self.effects
     /// - 失敗: 何も変えない
-    /// - 順序: 成立した待機は登録順に確定する。資源の破棄の通知は、確定した待機の通知より後 @test(waiters_are_woken_in_registration_order) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
+    /// - 順序: 成立した待機は登録順に確定する @test(waiters_are_woken_in_registration_order) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
     /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2) @inv(WAIT-1)
     pub(crate) fn settle(&mut self, object: ObjectId) -> Result<(), Error> {
         let Some(entry) = self.objects.get(object) else { return Ok(()) };
@@ -377,8 +377,10 @@ impl Kernel {
         }
         let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
         entry.waiters.close_gap(kept, read, Invariant::WaitOnce)?;
+        // 数を変えた側 (保持者の signal、固定を持つタイマ・I/O・終了の通知、通信路) が保持か固定を持つので、
+        // 確定した待機の固定を外しても資源は残る。破棄は、その側が保持か固定を外すところで起きる。
         if entry.drop_pins(released)? {
-            self.reclaim_object(object)?;
+            return Err(Error::Broken(Invariant::ObjectRefs));
         }
         Ok(())
     }
