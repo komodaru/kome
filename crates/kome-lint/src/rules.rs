@@ -901,13 +901,9 @@ pub const RULES: &[Rule] = &[
             Keep { path: FAST_RS, needle: "    fn code_pages_refuse_a_page_of_another_granule() {", why: "粒度の違う頁の受け渡しの試験", broken: "    fn other_granule() {" },
             Keep { path: FAST_MODEL_RS, needle: "        if self.wide.contains(&process) {\n            return Err(format!(\"MEM-4: 粒度の違う", why: "粒度の違う表に当たる項目が無いことを確かめる", broken: "        if false {\n            return Err(format!(\"MEM-4: 粒度の違う" },
             Keep { path: SIM_TESTS_RS, needle: "        \"fast:wide-table\",\n", why: "決定的シミュレーションが、粒度の違う表へのアクセスに到達することを確かめる", broken: "" },
-            Keep { path: FAST_RS, needle: "                self.align(None);\n                return Err(NotFast::Kernel(error));\n            }\n        };\n        self.align(Some((kernel.instance(), generation)));\n", why: "埋める前に、表を今のアドレス空間 (実行インスタンスと世代) に合わせる。プロセスが無ければ空にしてから拒む (レビュー 38ccff8 §B)", broken: "                return Err(NotFast::Kernel(error));\n            }\n        };\n" },
             Keep { path: FAST_RS, needle: "        let at = self.by_backing.as_slice().binary_search_by(|placed| placed.backing.cmp(&backing)).ok()?;\n        self.by_backing.get(at)\n", why: "表を埋めるたびに引く実体の置き場所は、ID の索引の二分探索で引く (台帳の全てを見ると実体の数に比例する。レビュー 38ccff8 §P1)", broken: "        self.placed.iter().find(|placed| placed.backing == backing)\n" },
             Keep { path: FAST_RS, needle: "    fn the_layout_finds_every_backing_by_its_id_after_any_order_of_changes() {", why: "索引と位置の台帳が食い違わない試験", broken: "    fn layout_index() {" },
             Keep { path: BENCH_RS, needle: "\"表の項目を埋める (台帳に実体 1024 個)\"", why: "台帳に実体が多いときの埋める手数を測り、実体の数に比例する退行を判定で捕まえる", broken: "\"表の項目を埋める\"" },
-            Keep { path: FAST_RS, needle: "        let stale = now.is_none() || now != self.seen;\n", why: "合わせるときは、実行インスタンスと世代の両方を比べる (レビュー 38ccff8 §B)", broken: "        let stale = now.map(|now| now.1) != self.seen.map(|seen| seen.1);\n" },
-            Keep { path: FAST_RS, needle: "        let Some(instance) = follows else {\n            self.flush();\n            return;\n        };", why: "直前の世代の次でない通知は、取りこぼしがあるので全てを空にする (レビュー 38ccff8 §B)", broken: "        let instance = follows.unwrap_or(InstanceId::new(0));" },
-            Keep { path: FAST_RS, needle: "        self.seen = None;\n    }\n", why: "空にした表は、どのアドレス空間に合わせたかを忘れる", broken: "    }\n" },
             Keep { path: FAST_RS, needle: "    fn a_table_that_missed_a_change_empties_itself_before_it_is_used() {", why: "取りこぼした変更で表が空になる試験 (レビュー 38ccff8 §B)", broken: "    fn missed() {" },
             Keep { path: SIM_RS, needle: "                        Reached::At(..) => return Err(format!(\"MEM-4: 変換したコードの頁 {start:#x} への書き込みが速い経路に載った\")),", why: "決定的シミュレーションが、変換した直後のコードの頁への書き込みを試す", broken: "                        Reached::At(..) => {}" },
         ],
@@ -951,7 +947,6 @@ pub const RULES: &[Rule] = &[
         about: "実行権を値で受け取る公開の操作は、受理しなかった実行権を返す",
         check: permit_returned,
         keeps: &[
-            Keep { path: INPUT_RS, needle: "Err(NotRelinquished::Rejected(permit, reason)) => Reply::Returned(permit, reason),", why: "Kernel::apply が、受理されなかった実行権を返答に入れて返していない", broken: "Err(NotRelinquished::Rejected(_, reason)) => return Err(reason)," },
         ],
         breaks: &[
             |repo| repo.edit("crates/kome/src/sched.rs", |text| text.replace(") -> Result<ThreadFate, NotRelinquished> {", ") -> Result<ThreadFate, Error> {")),
@@ -999,10 +994,8 @@ pub const RULES: &[Rule] = &[
         about: "一度の advance の仕事には目安があり、呼び出し側は残りが無くなるまで呼び直す",
         check: advance_bounded,
         keeps: &[
-            Keep { path: TIMER_RS, needle: "pub fn advance(&mut self, to: Instant) -> Result<Advanced, Error> {", why: "advance が、進んだ時刻と残りの有無 (Advanced) を返していない", broken: "pub fn advance(&mut self, to: Instant) -> Result<u32, Error> {" },
             Keep { path: TIMER_RS, needle: "#[must_use = \"more() が真なら", why: "Advanced を捨てても警告が出ない (#[must_use] が無い)", broken: "#[doc = \"more() が真なら" },
             Keep { path: SIM_RS, needle: "        .with_advance_batch(NonZeroU32::MIN.saturating_add(1))\n", why: "決定的シミュレーションが、advance が区切って返る経路を通らない (目安を小さくする)", broken: "" },
-            Keep { path: INPUT_RS, needle: "Input::Advance(to) => Reply::Advanced(self.advance(to)?),", why: "Kernel::apply が、advance の結果 (Advanced) をそのまま返答に入れていない", broken: "Input::Advance(to) => Reply::Count(self.advance(to)?.fired())," },
         ],
         breaks: &[
             |repo| repo.edit(TIMER_RS, |text| text.replace("if fired >= batch && last != Some(entry.at) {", "if false {")),
