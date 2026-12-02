@@ -8,9 +8,9 @@
 #    共有の機械では、ほかの仕事に邪魔された測定が数十 % 遅くなる。邪魔は遅くする向きにしか働かない
 #    ので、操作ごとに、測った中の最小値どうしを比べる。収まるまで六回まで測り足し、六回ぶんの
 #    最小値でも超えているときだけ失敗にする。
-#    遅くなることを受け入れた操作は、同じコミットで docs/bench-gate.tsv の行を取り直す。
-#    記録の比を 1.15 倍より大きく引き上げた操作は、この比較から外す (測り直しの揺れで行が
-#    少し変わっただけの操作は、外さない)。
+#    遅くなることを受け入れた操作は、同じコミットで docs/bench-gate.tsv と docs/bench-counts.tsv の
+#    行を取り直す。時間の比を 1.15 倍より、または命令の数を 1.05 倍より大きく引き上げた操作は、
+#    この比較から外す (測り直しの揺れで行が少し変わっただけの操作は、外さない)。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$PWD"
@@ -32,14 +32,20 @@ cleanup() {
 trap cleanup EXIT
 git worktree add --detach "$work/base" "$base" >/dev/null
 
-# 遅くなることを受け入れた操作: このコミットが、記録の比を 1.15 倍より大きく引き上げたもの。
+# 遅くなることを受け入れた操作: このコミットが、時間の記録の比を 1.15 倍より大きく引き上げたものと、
+# 命令の数の記録を 1.05 倍より大きく引き上げたもの (kome_bench::accepted)。命令の数は機械に左右されない
+# ので、数の記録の引き上げは受け入れを確かに表す。時間の記録だけで判定すると、手元と CI で遅くなり方が
+# 違う操作が失敗する (2026-12-01、a9b01d6 のタイマの操作)。
 git show "$base:docs/bench-gate.tsv" >"$work/before.tsv"
-awk -F'\t' -v before="$work/before.tsv" '
-    BEGIN { while ((getline line < before) > 0) { split(line, cell, "\t"); recorded[cell[1]] = cell[2] } }
-    !/^#/ && ($1 in recorded) && $2 > recorded[$1] * 1.15 { print $1 }
-' docs/bench-gate.tsv >"$work/accepted.txt"
+if git cat-file -e "$base:docs/bench-counts.tsv" 2>/dev/null; then
+    git show "$base:docs/bench-counts.tsv" >"$work/counts-before.tsv"
+else
+    # 一つ前のコミットに数の記録が無ければ、数の記録で受け入れた操作は無い。
+    cp docs/bench-counts.tsv "$work/counts-before.tsv"
+fi
+cargo run -q -p kome-bench --locked --bin bench-accepted -- "$work/before.tsv" docs/bench-gate.tsv "$work/counts-before.tsv" docs/bench-counts.tsv >"$work/accepted.txt"
 if [ -s "$work/accepted.txt" ]; then
-    echo "bench-gate: 記録の比を引き上げた操作は、一つ前のコミットと比べない:"
+    echo "bench-gate: 記録を引き上げた操作は、一つ前のコミットと比べない:"
     sed 's/^/  /' "$work/accepted.txt"
 fi
 

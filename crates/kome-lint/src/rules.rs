@@ -768,6 +768,9 @@ pub const RULES: &[Rule] = &[
             Keep { path: BENCH_LIB, needle: "if *least < *kept || kept.is_nan() { *least } else { *kept }", why: "測り足すときは、操作ごとに小さい方を残す", broken: "*least" },
             Keep { path: BENCH_SH, needle: "base=\"$(git rev-parse --verify 'HEAD^')\"\n", why: "一つ前のコミットが無ければ失敗する", broken: "base=\"$(git rev-parse --verify 'HEAD^')\" || exit 0\n" },
             Keep { path: BENCH_LIB, needle: "            None => Verdict::NotMeasured,", why: "記録にある操作を測っていなければ、失敗にする", broken: "            None => Verdict::Within(0.0, recorded)," },
+            Keep { path: BENCH_LIB, needle: "        if gate_before.iter().any(|(known, before)| *known == name && now > before * AGAINST_LIMIT) {", why: "時間の記録の比を幅より大きく引き上げた操作だけを、一つ前のコミットとの比較から外す", broken: "        if gate_before.iter().any(|(known, before)| *known == name && now != *before) {" },
+            Keep { path: BENCH_LIB, needle: "        let raised = counts_before.iter().any(|before| before.name == now.name && now.instructions > before.instructions * counts::COUNT_LIMIT);", why: "命令の数の記録を幅より大きく引き上げた操作 (受け入れた退行) を、一つ前のコミットとの時間の比較から外す", broken: "        let raised = false;" },
+            Keep { path: BENCH_LIB, needle: "    fn an_operation_whose_instruction_record_was_raised_is_not_compared_with_the_previous_commit() {", why: "命令の数の記録で退行を受け入れたことを読む試験が無い (a9b01d6 のタイマの形)", broken: "    fn accepted_rows() {" },
             Keep { path: BENCH_COUNTS_RS, needle: "pub const COUNT_LIMIT: f64 = 1.05;", why: "命令の数の記録との比較の幅", broken: "pub const COUNT_LIMIT: f64 = 5.0;" },
             Keep { path: BENCH_COUNTS_RS, needle: "Some(now) if now.allocations > record.allocations + 0.0005 => Counted::MoreAllocations(now.allocations, record.allocations),", why: "確保の数が少しでも増えたら、失敗にする", broken: "Some(now) if now.allocations > record.allocations + 1.0 => Counted::MoreAllocations(now.allocations, record.allocations)," },
             Keep { path: BENCH_COUNTS_RS, needle: "Some(now) if now.instructions <= record.instructions * limit => Counted::Within(now.instructions, record.instructions),", why: "命令の数が幅を超えたら、失敗にする (読めなかった数は収まったと見なさない)", broken: "Some(now) if now.instructions <= record.instructions * limit || now.instructions.is_nan() => Counted::Within(now.instructions, record.instructions)," },
@@ -788,7 +791,7 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(BENCH_COUNTS, |text| text.replace("タイマを仕掛けて期限まで進める\t", "タイマ\t")),
             |repo| repo.edit(BENCH_COUNTS, |text| text.replace("\n基準の仕事\t", "\n# 基準の仕事\t")),
             |repo| repo.edit(BENCH_LIB, |text| text.replace("&least, reference, AGAINST_LIMIT, false)", "&least, reference, LIMIT, false)")),
-            |repo| repo.edit(BENCH_SH, |text| text.replace("$2 > recorded[$1] * 1.15 { print $1 }", "$2 != recorded[$1] { print $1 }")),
+            |repo| repo.edit(BENCH_SH, |text| text.replace(" docs/bench-gate.tsv \"$work/counts-before.tsv\" docs/bench-counts.tsv >", " docs/bench-gate.tsv \"$work/counts-before.tsv\" \"$work/counts-before.tsv\" >")),
             |repo| repo.edit(BENCH_RS, |text| text.replace("    if let Err(why) = bench.finish() {", "    if let Err(why) = Ok::<(), String>(()) {")),
         ],
     },
@@ -2655,7 +2658,10 @@ fn bench_listed(repo: &Repo, report: &mut Report) {
     let script = repo.text(BENCH_SH);
     let steps = [
         ("cargo bench -p kome-bench --locked -- --record \"$work/all.tsv\")", "一つ前のコミットを、同じ機械で測って最小値を足し込む"),
-        ("    !/^#/ && ($1 in recorded) && $2 > recorded[$1] * 1.15 { print $1 }\n", "比較から外すのは、記録の比を幅より大きく引き上げた操作だけ"),
+        (
+            "cargo run -q -p kome-bench --locked --bin bench-accepted -- \"$work/before.tsv\" docs/bench-gate.tsv \"$work/counts-before.tsv\" docs/bench-counts.tsv >\"$work/accepted.txt\"\n",
+            "比較から外すのは、時間か命令の数の記録を幅より大きく引き上げた操作だけ (kome_bench::accepted)",
+        ),
     ];
     for (needed, what) in steps {
         if !script.contains(needed) {

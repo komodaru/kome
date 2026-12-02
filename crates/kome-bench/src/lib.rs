@@ -74,13 +74,8 @@ pub fn judge(baseline: &str, measured: &[(String, f64)], reference: f64, limit: 
         return Err(format!("{REFERENCE} の時間 {reference} が正でない"));
     }
     let mut verdicts = Vec::new();
-    for line in baseline.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
-        let (name, recorded) = line.split_once('\t').ok_or(format!("記録の行を読めない: {line}"))?;
-        let recorded: f64 = recorded.trim().parse().map_err(|_| format!("記録の比を読めない: {line}"))?;
-        if !recorded.is_finite() || recorded <= 0.0 {
-            return Err(format!("記録の比が正でない: {line}"));
-        }
-        let verdict = match measured.iter().find(|(measured, _)| measured == name) {
+    for (name, recorded) in parse_gate(baseline)? {
+        let verdict = match measured.iter().find(|(measured, _)| *measured == name) {
             None => Verdict::NotMeasured,
             Some((_, least)) => {
                 let ratio = least / reference;
@@ -88,12 +83,56 @@ pub fn judge(baseline: &str, measured: &[(String, f64)], reference: f64, limit: 
                 if ratio <= recorded * limit { Verdict::Within(ratio, recorded) } else { Verdict::Slower(ratio, recorded) }
             }
         };
-        verdicts.push((name.to_owned(), verdict));
-    }
-    if verdicts.is_empty() {
-        return Err("記録に操作が一つも無い".into());
+        verdicts.push((name, verdict));
     }
     Ok(verdicts)
+}
+
+/// 時間の記録 (`名前<TAB>比` の行。`#` で始まる行は注釈) を読む。比は正。操作が一つも無ければ失敗。
+pub fn parse_gate(text: &str) -> Result<Vec<(String, f64)>, String> {
+    let mut rows = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let (name, recorded) = line.split_once('\t').ok_or(format!("記録の行を読めない: {line}"))?;
+        let recorded: f64 = recorded.trim().parse().map_err(|_| format!("記録の比を読めない: {line}"))?;
+        if !recorded.is_finite() || recorded <= 0.0 {
+            return Err(format!("記録の比が正でない: {line}"));
+        }
+        rows.push((name.to_owned(), recorded));
+    }
+    if rows.is_empty() {
+        return Err("記録に操作が一つも無い".into());
+    }
+    Ok(rows)
+}
+
+/// 一つ前のコミットと時間で比べない操作 (遅くなることを、このコミットが受け入れたもの) を選ぶ。
+///
+/// 次のどちらかに当たる操作を返す:
+/// - 時間の記録 (docs/bench-gate.tsv) の比を、[`AGAINST_LIMIT`] 倍より大きく引き上げた。
+/// - 命令の数の記録 (docs/bench-counts.tsv) を、[`counts::COUNT_LIMIT`] 倍より大きく引き上げた。
+///
+/// 命令の数は機械に左右されないので、数の記録を引き上げたことは、退行を受け入れたことを確かに表す。
+/// 時間の記録は記録した機械で測るので、CI の機械で同じだけ遅くなるとは限らない (2026-12-01、
+/// a9b01d6 でタイマの操作の命令が 477 から 555 に増え、手元の時間の比は 1.07 倍、CI では 1.25 倍だった。
+/// 時間の記録だけで受け入れを判定していたので、一つ前のコミットとの比較が失敗した)。
+/// 数の記録を引き上げずに命令が増えた操作は、数の判定 (`--counts`) が失敗にする。
+pub fn accepted(gate_before: &str, gate_now: &str, counts_before: &str, counts_now: &str) -> Result<Vec<String>, String> {
+    let gate_before = parse_gate(gate_before)?;
+    let counts_before = counts::parse(counts_before)?;
+    let counts_now = counts::parse(counts_now)?;
+    let mut names: Vec<String> = Vec::new();
+    for (name, now) in parse_gate(gate_now)? {
+        if gate_before.iter().any(|(known, before)| *known == name && now > before * AGAINST_LIMIT) {
+            names.push(name);
+        }
+    }
+    for now in &counts_now {
+        let raised = counts_before.iter().any(|before| before.name == now.name && now.instructions > before.instructions * counts::COUNT_LIMIT);
+        if raised && !names.contains(&now.name) {
+            names.push(now.name.clone());
+        }
+    }
+    Ok(names)
 }
 
 /// `cargo bench` は crate のディレクトリで動く。引数のパスは、リポジトリの根から読む。
@@ -448,7 +487,7 @@ fn report(name: &str, samples: &mut [f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AGAINST_LIMIT, LIMIT, REFERENCE, Verdict, judge, merge, parse_record, ratios};
+    use super::{AGAINST_LIMIT, LIMIT, REFERENCE, Verdict, accepted, judge, merge, parse_record, ratios};
 
     fn measured(pairs: &[(&str, f64)]) -> Vec<(String, f64)> {
         pairs.iter().map(|(name, least)| ((*name).to_owned(), *least)).collect()
@@ -509,5 +548,24 @@ mod tests {
         for (baseline, reference) in [("", 1.0), ("# 注釈だけ\n", 1.0), ("借りる 2.0\n", 1.0), ("借りる\tx\n", 1.0), ("借りる\t0\n", 1.0), ("借りる\t-1\n", 1.0), ("借りる\t2.0\n", 0.0), ("借りる\t2.0\n", f64::NAN)] {
             assert!(judge(baseline, &seen, reference, LIMIT).is_err(), "{baseline:?} {reference}");
         }
+    }
+
+    #[test]
+    fn an_operation_whose_instruction_record_was_raised_is_not_compared_with_the_previous_commit() {
+        let counts = |timer: f64| format!("# 注釈\n基準の仕事\t647.0\t0.000\t0.000\t1.000\nタイマ\t{timer:.1}\t0.000\t0.000\t0.000\n借りる\t612.0\t0.000\t0.000\t1.000\n");
+        let gate = |timer: f64, lend: f64| format!("# 注釈\nタイマ\t{timer:.3}\n借りる\t{lend:.3}\n");
+        // a9b01d6 の形: 命令は 477 から 555 (1.16 倍) に増えたが、手元で取り直した時間の比は 1.07 倍だった。
+        assert_eq!(accepted(&gate(0.228, 0.516), &gate(0.243, 0.516), &counts(477.0), &counts(555.0)).unwrap(), vec!["タイマ".to_owned()]);
+        // 数の判定の幅に収まる増え方は、受け入れたことにならない。
+        assert!(accepted(&gate(0.228, 0.516), &gate(0.228, 0.516), &counts(477.0), &counts(500.0)).unwrap().is_empty());
+        // 時間の記録を AGAINST_LIMIT 倍より大きく引き上げたものも、受け入れたもの。一度だけ挙げる。
+        let raised = 0.516 * AGAINST_LIMIT + 0.01;
+        assert_eq!(accepted(&gate(0.228, 0.516), &gate(0.228, raised), &counts(477.0), &counts(477.0)).unwrap(), vec!["借りる".to_owned()]);
+        assert_eq!(accepted(&gate(0.228, 0.516), &gate(0.3, 0.516), &counts(477.0), &counts(555.0)).unwrap(), vec!["タイマ".to_owned()]);
+        // 前のコミットに無い操作 (新しく足した測定) は、そもそも比べない。
+        assert!(accepted(&gate(0.228, 0.516), &gate(0.228, 0.516), &counts(477.0), &format!("{}新しい\t9.0\t0.000\t0.000\t0.000\n", counts(477.0))).unwrap().is_empty());
+        // 読めない記録は失敗にする。
+        assert!(accepted("", &gate(0.228, 0.516), &counts(477.0), &counts(477.0)).is_err());
+        assert!(accepted(&gate(0.228, 0.516), &gate(0.228, 0.516), "タイマ 1\n", &counts(477.0)).is_err());
     }
 }
