@@ -11,11 +11,13 @@
 #    遅くなることを受け入れた操作は、同じコミットで docs/bench-gate.tsv と docs/bench-counts.tsv の
 #    行を取り直す。時間の比を 1.15 倍より、または命令の数を 1.05 倍より大きく引き上げた操作は、
 #    この比較から外す (測り直しの揺れで行が少し変わっただけの操作は、外さない)。
+# `cargo bench` には `--bench kernel` を付ける。付けないと、測定でない実行ファイル (bench-accepted) にも
+# 引数が渡り、測る相手の一つ前のコミットがその実行ファイルを測定から外していなければ失敗する。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$PWD"
 
-cargo bench -p kome-bench --locked -- --gate docs/bench-gate.tsv
+cargo bench -p kome-bench --bench kernel --locked -- --gate docs/bench-gate.tsv
 
 # 一つ前のコミットが無いのは、履歴を一つしか取っていないときである (CI は二つ取る)。
 base="$(git rev-parse --verify 'HEAD^')"
@@ -50,9 +52,9 @@ if [ -s "$work/accepted.txt" ]; then
 fi
 
 for round in 1 2 3 4 5 6; do
-    (cd "$work/base" && CARGO_TARGET_DIR="$root/target/bench-base" cargo bench -p kome-bench --locked -- --record "$work/all.tsv")
+    (cd "$work/base" && CARGO_TARGET_DIR="$root/target/bench-base" cargo bench -p kome-bench --bench kernel --locked -- --record "$work/all.tsv")
     awk -F'\t' -v list="$work/accepted.txt" 'BEGIN { while ((getline name < list) > 0) accepted[name] = 1 } !($1 in accepted)' "$work/all.tsv" >"$work/base.tsv"
-    if cargo bench -p kome-bench --locked -- --record "$work/head.tsv" --against "$work/base.tsv"; then
+    if cargo bench -p kome-bench --bench kernel --locked -- --record "$work/head.tsv" --against "$work/base.tsv"; then
         echo "bench-gate: 一つ前のコミット $base より遅くなっていない ($round 回ぶんの最小値)"
         exit 0
     fi

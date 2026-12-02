@@ -749,8 +749,8 @@ pub const RULES: &[Rule] = &[
             Keep { path: BENCH_LIB, needle: "pub const LIMIT: f64 = 2.0;", why: "記録との比較の幅", broken: "pub const LIMIT: f64 = 200.0;" },
             Keep { path: BENCH_LIB, needle: "if ratio <= recorded * limit {", why: "記録の比の幅を超えたら、遅くなったと判定する (測れなかった値は収まったと見なさない)", broken: "if ratio <= recorded * limit || ratio.is_nan() {" },
             Keep { path: BENCH_LIB, needle: "pub const AGAINST_LIMIT: f64 = 1.15;", why: "一つ前のコミットとの比較の幅", broken: "pub const AGAINST_LIMIT: f64 = 9.0;" },
-            Keep { path: BENCH_SH, needle: "cargo bench -p kome-bench --locked -- --gate docs/bench-gate.tsv\n", why: "記録と比べる", broken: "" },
-            Keep { path: BENCH_SH, needle: "    if cargo bench -p kome-bench --locked -- --record \"$work/head.tsv\" --against \"$work/base.tsv\"; then", why: "今のコミットの最小値を足し込み、一つ前のコミットと比べる", broken: "    if true; then" },
+            Keep { path: BENCH_SH, needle: "cargo bench -p kome-bench --bench kernel --locked -- --gate docs/bench-gate.tsv\n", why: "記録と比べる", broken: "" },
+            Keep { path: BENCH_SH, needle: "    if cargo bench -p kome-bench --bench kernel --locked -- --record \"$work/head.tsv\" --against \"$work/base.tsv\"; then", why: "今のコミットの最小値を足し込み、一つ前のコミットと比べる", broken: "    if true; then" },
             Keep { path: BENCH_SH, needle: "echo \"bench-gate: 六回ぶんの最小値でも、一つ前のコミット $base より遅い\" >&2\nexit 1\n", why: "測り足しても遅ければ失敗する", broken: "" },
             Keep { path: BENCH_LIB, needle: "if *least < *kept || kept.is_nan() { *least } else { *kept }", why: "測り足すときは、操作ごとに小さい方を残す", broken: "*least" },
             Keep { path: BENCH_SH, needle: "base=\"$(git rev-parse --verify 'HEAD^')\"\n", why: "一つ前のコミットが無ければ失敗する", broken: "base=\"$(git rev-parse --verify 'HEAD^')\" || exit 0\n" },
@@ -758,6 +758,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: BENCH_LIB, needle: "        if gate_before.iter().any(|(known, before)| *known == name && now > before * AGAINST_LIMIT) {", why: "時間の記録の比を幅より大きく引き上げた操作だけを、一つ前のコミットとの比較から外す", broken: "        if gate_before.iter().any(|(known, before)| *known == name && now != *before) {" },
             Keep { path: BENCH_LIB, needle: "        let raised = counts_before.iter().any(|before| before.name == now.name && now.instructions > before.instructions * counts::COUNT_LIMIT);", why: "命令の数の記録を幅より大きく引き上げた操作 (受け入れた退行) を、一つ前のコミットとの時間の比較から外す", broken: "        let raised = false;" },
             Keep { path: BENCH_LIB, needle: "    fn an_operation_whose_instruction_record_was_raised_is_not_compared_with_the_previous_commit() {", why: "命令の数の記録で退行を受け入れたことを読む試験が無い (a9b01d6 のタイマの形)", broken: "    fn accepted_rows() {" },
+            Keep { path: "crates/kome-bench/Cargo.toml", needle: "[[bin]]\nname = \"bench-accepted\"\npath = \"src/bin/bench-accepted.rs\"\nbench = false\n", why: "`cargo bench -- --smoke` などの引数が、測定でない実行ファイル (bench-accepted) にも渡って失敗する", broken: "" },
             Keep { path: BENCH_COUNTS_RS, needle: "pub const COUNT_LIMIT: f64 = 1.05;", why: "命令の数の記録との比較の幅", broken: "pub const COUNT_LIMIT: f64 = 5.0;" },
             Keep { path: BENCH_COUNTS_RS, needle: "Some(now) if now.allocations > record.allocations + 0.0005 => Counted::MoreAllocations(now.allocations, record.allocations),", why: "確保の数が少しでも増えたら、失敗にする", broken: "Some(now) if now.allocations > record.allocations + 1.0 => Counted::MoreAllocations(now.allocations, record.allocations)," },
             Keep { path: BENCH_COUNTS_RS, needle: "Some(now) if now.instructions <= record.instructions * limit => Counted::Within(now.instructions, record.instructions),", why: "命令の数が幅を超えたら、失敗にする (読めなかった数は収まったと見なさない)", broken: "Some(now) if now.instructions <= record.instructions * limit || now.instructions.is_nan() => Counted::Within(now.instructions, record.instructions)," },
@@ -2644,7 +2645,7 @@ fn bench_listed(repo: &Repo, report: &mut Report) {
     // 取れないときに、黙って通さない。
     let script = repo.text(BENCH_SH);
     let steps = [
-        ("cargo bench -p kome-bench --locked -- --record \"$work/all.tsv\")", "一つ前のコミットを、同じ機械で測って最小値を足し込む"),
+        ("cargo bench -p kome-bench --bench kernel --locked -- --record \"$work/all.tsv\")", "一つ前のコミットを、同じ機械で測って最小値を足し込む"),
         (
             "cargo run -q -p kome-bench --locked --bin bench-accepted -- \"$work/before.tsv\" docs/bench-gate.tsv \"$work/counts-before.tsv\" docs/bench-counts.tsv >\"$work/accepted.txt\"\n",
             "比較から外すのは、時間か命令の数の記録を幅より大きく引き上げた操作だけ (kome_bench::accepted)",
@@ -3370,10 +3371,10 @@ const CI_RUNS: [(&str, &str); 23] = [
     ("test", "scripts/ci/test.sh"),
     ("test", "git diff --exit-code -- tla"),
     ("test", "cargo test --locked --manifest-path checks/noalloc/Cargo.toml"),
-    ("test", "cargo bench -p kome-bench --locked -- --smoke"),
+    ("test", "cargo bench -p kome-bench --bench kernel --locked -- --smoke"),
     ("test", "scripts/ci/bench-gate.sh"),
     ("test", "scripts/ci/valgrind-install.sh"),
-    ("test", "cargo bench -p kome-bench --locked -- --counts docs/bench-counts.tsv"),
+    ("test", "cargo bench -p kome-bench --bench kernel --locked -- --counts docs/bench-counts.tsv"),
     ("no-std", "cargo build -p kome --locked --target wasm32v1-none"),
     ("no-std", "cargo build -p kome --locked --target thumbv7em-none-eabi"),
     ("miri", "cargo miri test -p kome --locked --lib"),

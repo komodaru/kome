@@ -18,6 +18,13 @@ kome-noalloc = { path = "../../checks/noalloc" }
 [lib]
 bench = false
 
+# 一つ前のコミットとの比較から外す操作を選ぶ (scripts/ci/bench-gate.sh)。`cargo bench` の引数を
+# 受け取らないように、測定の対象から外す。
+[[bin]]
+name = "bench-accepted"
+path = "src/bin/bench-accepted.rs"
+bench = false
+
 [[bench]]
 name = "kernel"
 harness = false
