@@ -38,19 +38,10 @@ impl<'a> Flow<'a> {
                     if let Some(init) = &local.init {
                         // `let maps = &mut owner.space.maps;` は別名を作るだけで、それ自身では書かない。書き込みは、
                         // 別名を通した呼び出しや代入で、その根へ数える。
-                        now = match &*init.expr {
-                            syn::Expr::Reference(reference) if reference.mutability.is_some() && self.root(&reference.expr).is_some() => {
-                                self.expr(&reference.expr, now, false)
-                            }
-                            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-                                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
-                                | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_)
-                                | syn::Expr::If(_) | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_)
-                                | syn::Expr::Loop(_) | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::MethodCall(_) | syn::Expr::Paren(_)
-                                | syn::Expr::Path(_) | syn::Expr::Range(_) | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_)
-                                | syn::Expr::Return(_) | syn::Expr::Struct(_) | syn::Expr::Try(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_)
-                                | syn::Expr::Unary(_) | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_)
-                                | _ => self.expr(&init.expr, now, false),
+                        now = if let syn::Expr::Reference(reference) = &*init.expr && reference.mutability.is_some() && self.root(&reference.expr).is_some() {
+                            self.expr(&reference.expr, now, false)
+                        } else {
+                            self.expr(&init.expr, now, false)
                         };
                         self.bind(&local.pat, &init.expr);
                         if let Some((_, diverge)) = &init.diverge {
@@ -155,17 +146,10 @@ impl<'a> Flow<'a> {
         if let syn::Expr::Reference(reference) = init {
             return self.type_of_expr(&reference.expr);
         }
-        let peeled = match init {
-            syn::Expr::Try(inner) => &*inner.expr,
-            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
-                | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_)
-                | syn::Expr::Group(_) | syn::Expr::If(_) | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_)
-                | syn::Expr::Lit(_) | syn::Expr::Loop(_) | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::MethodCall(_)
-                | syn::Expr::Paren(_) | syn::Expr::Path(_) | syn::Expr::Range(_) | syn::Expr::RawAddr(_)
-                | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_) | syn::Expr::Struct(_)
-                | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_) | syn::Expr::Unsafe(_)
-                | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => init,
+        let peeled = if let syn::Expr::Try(inner) = init {
+            &*inner.expr
+        } else {
+            init
         };
         // 範囲の中の入れ物 (`Arena<K, T>`) の貸す関数が型の引数 (`&mut T`) を貸すなら、受け手の欄の型の最後の引数が貸す先の型である。
         let lent = self.callee_of(peeled).and_then(|callee| callee.lent_ty.clone()).and_then(|ty| if type_parameter(&ty) { self.generic_element(peeled) } else { Some(ty) });
@@ -192,53 +176,41 @@ impl<'a> Flow<'a> {
     }
 
     pub(super) fn element_type(&self, init: &syn::Expr) -> Option<String> {
-        match init {
-            syn::Expr::Try(inner) => self.element_type(&inner.expr),
-            syn::Expr::Paren(inner) => self.element_type(&inner.expr),
-            syn::Expr::MethodCall(call) => {
-                let method = call.method.to_string();
-                if STD_LENDS.contains(&method.as_str()) {
-                    let full = self.field_full_type(&call.receiver)?;
-                    // 標準の入れ物の欄だけ: 範囲の中の型の `get_mut` が返すものは、その契約が決める。
-                    let container = full.split(['<', ' ']).next().unwrap_or(full);
-                    return STD_TYPES.contains(&container).then(|| last_argument(full)).flatten();
-                }
-                if ADAPTERS.contains(&method.as_str()) || ELEMENT_TAKERS.contains(&method.as_str()) || PASS_THROUGH.contains(&method.as_str()) {
-                    return self.element_type(&call.receiver);
-                }
-                None
+        if let syn::Expr::Try(inner) = init {
+            self.element_type(&inner.expr)
+        } else if let syn::Expr::Paren(inner) = init {
+            self.element_type(&inner.expr)
+        } else if let syn::Expr::MethodCall(call) = init {
+            let method = call.method.to_string();
+            if STD_LENDS.contains(&method.as_str()) {
+                let full = self.field_full_type(&call.receiver)?;
+                // 標準の入れ物の欄だけ: 範囲の中の型の `get_mut` が返すものは、その契約が決める。
+                let container = full.split(['<', ' ']).next().unwrap_or(full);
+                return STD_TYPES.contains(&container).then(|| last_argument(full)).flatten();
             }
-            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
-                | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_)
-                | syn::Expr::If(_) | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_)
-                | syn::Expr::Loop(_) | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::Path(_) | syn::Expr::Range(_)
-                | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_) | syn::Expr::Struct(_)
-                | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_) | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_)
-                | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => None,
+            if ADAPTERS.contains(&method.as_str()) || ELEMENT_TAKERS.contains(&method.as_str()) || PASS_THROUGH.contains(&method.as_str()) {
+                return self.element_type(&call.receiver);
+            }
+            None
+        } else {
+            None
         }
     }
 
     /// 式 (欄か引数) の型が開いたファイル (`File`) を持つか。
     pub(super) fn file_root(&self, expr: &syn::Expr) -> bool {
-        match expr {
-            syn::Expr::Field(field) => {
-                let syn::Member::Named(name) = &field.member else { return false };
-                self.type_of_expr(&field.base).is_some_and(|ty| self.funcs.holds_file(&self.func.path, ty.trim_start_matches('&'), &name.to_string()))
-            }
-            syn::Expr::Path(path) => path.path.get_ident().is_some_and(|ident| {
+        if let syn::Expr::Field(field) = expr {
+            let syn::Member::Named(name) = &field.member else { return false };
+            self.type_of_expr(&field.base).is_some_and(|ty| self.funcs.holds_file(&self.func.path, ty.trim_start_matches('&'), &name.to_string()))
+        } else if let syn::Expr::Path(path) = expr {
+            path.path.get_ident().is_some_and(|ident| {
                 let name = ident.to_string();
                 self.func.params.iter().any(|(param, ty, _)| *param == name && ty.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "File"))
-            }),
-            syn::Expr::Paren(inner) => self.file_root(&inner.expr),
-            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
-                | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_) | syn::Expr::If(_)
-                | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_) | syn::Expr::Loop(_)
-                | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::MethodCall(_) | syn::Expr::Range(_)
-                | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_)
-                | syn::Expr::Struct(_) | syn::Expr::Try(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_)
-                | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => false,
+            })
+        } else if let syn::Expr::Paren(inner) = expr {
+            self.file_root(&inner.expr)
+        } else {
+            false
         }
     }
 

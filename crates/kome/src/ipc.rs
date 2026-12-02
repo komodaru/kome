@@ -65,7 +65,7 @@ impl Messages {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: `count` 個まで、一つ `max_len` バイトまでのメッセージの列の形 @test(messages_keep_their_boundaries_and_order)
+    /// - 後: `count` 個まで、一つ `max_len` バイトまでのメッセージの列の形。`max_len` が 0 なら長さ 0 のメッセージだけの列で、容量は 0 バイト (数と、運ぶ資源だけを伝える) @test(messages_keep_their_boundaries_and_order) @test(a_channel_of_empty_messages_holds_only_their_count)
     #[must_use]
     pub const fn each_up_to(self, max_len: u32) -> ChannelSpec {
         ChannelSpec { framing: Framing::Messages { count: self.count, max_len } }
@@ -128,7 +128,7 @@ impl ChannelSpec {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 数か容量が 0 か、合計が `u64` を超えれば `None`
+    /// - 拒む: メッセージの数が 0 か、流れのバイト数が 0 か、合計が `u64` を超えれば `None`。メッセージの長さの上限が 0 (容量 0 バイト) なら拒まない @test(a_channel_of_empty_messages_holds_only_their_count)
     /// - 後: 持てるメッセージの数と、持てるバイト数 @test(channels_are_bounded_by_the_limits)
     pub(crate) fn sizes(self) -> Option<(u32, u64)> {
         match self.framing {
@@ -353,7 +353,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 形の数か容量が 0 なら `Refused(BadChannelSpec)`。容量の合計が上限を超えれば `Exhausted(ChannelBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` が作った回収されていない通信路の容量の合計が割り当てを超えれば `Exhausted(ChannelBytes)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
+    /// - 拒む: メッセージの数が 0 か、流れのバイト数が 0 なら `Refused(BadChannelSpec)` (メッセージの長さの上限が 0 の列は受け付ける @test(a_channel_of_empty_messages_holds_only_their_count))。容量の合計が上限を超えれば `Exhausted(ChannelBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` が作った回収されていない通信路の容量の合計が割り当てを超えれば `Exhausted(ChannelBytes)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
     /// - 後: 空の通信路と、読めない・書ける状態の通知の資源を返す。`process` が両端を一つずつ保持する。容量はここで全て確保する @test(messages_keep_their_boundaries_and_order) @test(readers_and_writers_wait_on_the_channel)
     /// - 変える: self.channels, self.channel_bytes, self.objects, self.processes, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame

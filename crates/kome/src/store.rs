@@ -438,6 +438,36 @@ impl<T> Queue<T> {
         self.items.pop_front()
     }
 
+    /// 先頭から `at` 番目を `value` に置き換える (一度の走査で列を詰めるときに、残す要素を前へ寄せる)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が長さ以上なら `Broken(owner)` で、何も変えない
+    /// - 後: `at` 番目が `value` になる。長さと他の要素は変わらない。確保しない @test(closing_a_gap_keeps_the_order_of_the_rest)
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(closing_a_gap_keeps_the_order_of_the_rest)
+    pub(crate) fn put(&mut self, at: usize, value: T, owner: Invariant) -> Result<(), Error> {
+        *self.items.get_mut(at).ok_or(Error::Broken(owner))? = value;
+        Ok(())
+    }
+
+    /// 先頭から `from` 番目から `to` 番目の手前までを取り除き、後ろを詰める。後ろの要素を一度ずつ動かすだけで、
+    /// 確保しない (一度の走査で外した要素の跡を、まとめて閉じる)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `from` が `to` より後か、`to` が長さより後なら `Broken(owner)` で、何も変えない
+    /// - 後: 長さが `to - from` 減り、`from` より前と `to` から後の要素は順序を保って残る。確保しない @test(closing_a_gap_keeps_the_order_of_the_rest)
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(closing_a_gap_keeps_the_order_of_the_rest)
+    pub(crate) fn close_gap(&mut self, from: usize, to: usize, owner: Invariant) -> Result<(), Error> {
+        if from > to || to > self.items.len() {
+            return Err(Error::Broken(owner));
+        }
+        self.items.drain(from..to);
+        Ok(())
+    }
+
     /// # 契約
     /// - 前: なし
     /// - 拒む: `at` が長さ以上なら `None`
@@ -613,6 +643,39 @@ mod tests {
                 assert_eq!(list.iter().copied().collect::<Vec<usize>>(), expected);
                 assert_eq!(list.capacity(), capacity, "外しても確保は変わらない");
             }
+        }
+    }
+
+    #[test]
+    fn closing_a_gap_keeps_the_order_of_the_rest() {
+        for len in 0..6usize {
+            for from in 0..=len {
+                for to in from..=len {
+                    let mut queue: Queue<usize> = Queue::new();
+                    queue.reserve(len).unwrap();
+                    for value in 0..len {
+                        queue.push_reserved(value, Invariant::WaitOnce).unwrap();
+                    }
+                    let capacity = queue.capacity();
+                    queue.close_gap(from, to, Invariant::WaitOnce).unwrap();
+                    let want: Vec<usize> = (0..from).chain(to..len).collect();
+                    assert_eq!(queue.iter().copied().collect::<Vec<_>>(), want);
+                    assert_eq!(queue.capacity(), capacity, "確保し直した");
+                }
+            }
+            let mut queue: Queue<usize> = Queue::new();
+            queue.reserve(len).unwrap();
+            for value in 0..len {
+                queue.push_reserved(value, Invariant::WaitOnce).unwrap();
+            }
+            assert_eq!(queue.close_gap(1, 0, Invariant::WaitOnce), Err(Error::Broken(Invariant::WaitOnce)));
+            assert_eq!(queue.close_gap(0, len.saturating_add(1), Invariant::WaitOnce), Err(Error::Broken(Invariant::WaitOnce)));
+            assert_eq!(queue.put(len, 9, Invariant::WaitOnce), Err(Error::Broken(Invariant::WaitOnce)));
+            if len > 0 {
+                queue.put(len.saturating_sub(1), 9, Invariant::WaitOnce).unwrap();
+                assert_eq!(queue.iter().last(), Some(&9));
+            }
+            assert_eq!(queue.len(), len, "失敗した操作が何かを変えた");
         }
     }
 

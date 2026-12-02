@@ -4,7 +4,7 @@ use std::thread;
 
 use kome::{
     Access, AddrWidth, BackingOffset, Budget, CodePages, Contexts, Deadline, Effect, Error, Executor, ExitCode, GuestAddr,
-    GuestRange, InstanceId, Instant, Interruptible, Kernel, Limits, LinearLayout, MapSource, PageSize, ProcessId, Prot, Ran,
+    GuestRange, InstanceId, Instant, Interruptible, Kernel, Limits, LinearLayout, MapSource, ObjectId, PageSize, ProcessId, Prot, Ran,
     RunPermit, SignalMode, SignalOp, SignalSpec, SoftTlb, Start, Stop, Stopped, ThreadFate, ThreadId, WaitMode, WaitStart,
     WorkerId, guest_read, run_once,
 };
@@ -88,26 +88,48 @@ fn crowded_wait(bench: &Bench) {
     const WAITERS: usize = 1024;
     let (mut k, p) = kernel();
     let gate = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
-    let mut waiters = Vec::with_capacity(WAITERS);
-    for _ in 0..WAITERS {
-        let (thread, _) = must(k.create_thread(p, Start::Ready));
-        let permit = some(must(k.grant(W0)));
-        must(k.relinquish(permit, Stop::Trap, Budget::new(0)).map_err(|refused| refused.error()));
-        waiters.push(thread);
+    let waiters: Vec<ThreadId> = (0..WAITERS).map(|_| parked(&mut k, p)).collect();
+    bench.measure("待機者 1024 本を通知一回で起こす", || wake_all(&mut k, p, gate, &waiters));
+}
+
+/// 待機を始めずに実行権を返したスレッドを一本作る。
+fn parked(k: &mut Kernel, p: ProcessId) -> ThreadId {
+    let (thread, _) = must(k.create_thread(p, Start::Ready));
+    let permit = some(must(k.grant(W0)));
+    must(k.relinquish(permit, Stop::Trap, Budget::new(0)).map_err(|refused| refused.error()));
+    thread
+}
+
+/// `waiters` の全員が `gate` だけを「どれか」で待ち、通知一回で全員が起き、数を 0 に戻す。
+fn wake_all(k: &mut Kernel, p: ProcessId, gate: ObjectId, waiters: &[ThreadId]) {
+    for thread in waiters {
+        let started = must(k.wait(*thread, &[gate], WaitMode::Any, Deadline::Never, Interruptible::No));
+        assert_eq!(started, WaitStart::Blocked);
     }
-    bench.measure("待機者 1024 本を通知一回で起こす", || {
-        for thread in &waiters {
-            let started = must(k.wait(*thread, &[gate], WaitMode::Any, Deadline::Never, Interruptible::No));
-            assert_eq!(started, WaitStart::Blocked);
-        }
-        must(k.signal(p, gate, SignalOp::Set(1)));
-        let mut woken = 0usize;
-        while k.poll_effect().is_some() {
-            woken = woken.saturating_add(1);
-        }
-        assert_eq!(woken, WAITERS);
-        must(k.signal(p, gate, SignalOp::Set(0)))
-    });
+    must(k.signal(p, gate, SignalOp::Set(1)));
+    let mut woken = 0usize;
+    while k.poll_effect().is_some() {
+        woken = woken.saturating_add(1);
+    }
+    assert_eq!(woken, waiters.len());
+    must(k.signal(p, gate, SignalOp::Set(0)));
+}
+
+/// 成立しない「すべて」の待機が先頭に残り、その後ろの「どれか」の待機だけが通知一回で起きるとき
+/// (レビュー 40582d5 §4)。先頭の待機を残したまま後ろを起こすたびに先頭から探し直すと、手数が待機者の数の
+/// 二乗になる。一回の測定で、後ろの 1024 本が待機を始め、通知一回で起き、数を戻す。先頭の 1024 本は
+/// 測定の前に登録したまま残る。
+fn mixed_wait(bench: &Bench) {
+    const HALF: usize = 1024;
+    let (mut k, p) = kernel();
+    let x = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
+    let y = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
+    let blocked: Vec<ThreadId> = (0..HALF).map(|_| parked(&mut k, p)).collect();
+    let woken: Vec<ThreadId> = (0..HALF).map(|_| parked(&mut k, p)).collect();
+    for thread in &blocked {
+        assert_eq!(must(k.wait(*thread, &[x, y], WaitMode::All, Deadline::Never, Interruptible::No)), WaitStart::Blocked);
+    }
+    bench.measure("待機者 2048 本の前半が成立しないまま後半を通知一回で起こす", || wake_all(&mut k, p, x, &woken));
 }
 
 fn channels(bench: &Bench) {
@@ -280,6 +302,7 @@ fn main() {
     scheduling(&bench);
     waiting(&bench);
     crowded_wait(&bench);
+    mixed_wait(&bench);
     channels(&bench);
     memory(&bench);
     timers(&bench);

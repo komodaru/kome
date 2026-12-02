@@ -6,12 +6,10 @@ use super::*;
 /// 欄の型の名前。共有の参照 (`&T`) の欄は `&` を頭に付ける: その欄を通しては、内側の可変性でしか
 /// 書き換えられない。
 pub(super) fn field_type(ty: &syn::Type) -> String {
-    match ty {
-        syn::Type::Reference(reference) if reference.mutability.is_none() => format!("&{}", last_name(&reference.elem)),
-        syn::Type::Array(_) | syn::Type::BareFn(_) | syn::Type::Group(_) | syn::Type::ImplTrait(_) | syn::Type::Infer(_)
-        | syn::Type::Macro(_) | syn::Type::Never(_) | syn::Type::Paren(_) | syn::Type::Path(_) | syn::Type::Ptr(_)
-        | syn::Type::Reference(_) | syn::Type::Slice(_) | syn::Type::TraitObject(_) | syn::Type::Tuple(_)
-        | syn::Type::Verbatim(_) | _ => last_name(ty),
+    if let syn::Type::Reference(reference) = ty && reference.mutability.is_none() {
+        format!("&{}", last_name(&reference.elem))
+    } else {
+        last_name(ty)
     }
 }
 
@@ -128,23 +126,22 @@ pub(super) fn lending_aliases(file: &syn::File) -> BTreeSet<String> {
 /// 戻り値の `&mut T` の `T` の名前。`Result` と `Option` の中も見る。
 pub(super) fn lent_ty(output: &syn::ReturnType) -> Option<String> {
     fn inner(ty: &syn::Type) -> Option<String> {
-        match ty {
-            syn::Type::Reference(reference) if reference.mutability.is_some() => Some(last_name(&reference.elem)),
-            syn::Type::Path(path) => {
-                let segment = path.path.segments.last()?;
-                let wrapper = segment.ident == "Result" || segment.ident == "Option";
-                let syn::PathArguments::AngleBracketed(args) = &segment.arguments else { return None };
-                let first = args.args.first()?;
-                match first {
-                    syn::GenericArgument::Type(ty) if wrapper => inner(ty),
-                    syn::GenericArgument::Lifetime(_) | syn::GenericArgument::Type(_) | syn::GenericArgument::Const(_)
-                        | syn::GenericArgument::AssocType(_) | syn::GenericArgument::AssocConst(_)
-                        | syn::GenericArgument::Constraint(_) | _ => None,
-                }
+        if let syn::Type::Reference(reference) = ty && reference.mutability.is_some() {
+            Some(last_name(&reference.elem))
+        } else if let syn::Type::Path(path) = ty {
+            let segment = path.path.segments.last()?;
+            let wrapper = segment.ident == "Result" || segment.ident == "Option";
+            let syn::PathArguments::AngleBracketed(args) = &segment.arguments else { return None };
+            let first = args.args.first()?;
+            if let syn::GenericArgument::Type(ty) = first
+                && wrapper
+            {
+                inner(ty)
+            } else {
+                None
             }
-            syn::Type::Array(_) | syn::Type::BareFn(_) | syn::Type::Group(_) | syn::Type::ImplTrait(_) | syn::Type::Infer(_)
-                | syn::Type::Macro(_) | syn::Type::Never(_) | syn::Type::Paren(_) | syn::Type::Ptr(_) | syn::Type::Reference(_)
-                | syn::Type::Slice(_) | syn::Type::TraitObject(_) | syn::Type::Tuple(_) | syn::Type::Verbatim(_) | _ => None,
+        } else {
+            None
         }
     }
     match output {
@@ -256,23 +253,20 @@ impl Collect<'_> {
                     receiver = match (&taken.reference, taken.mutability) {
                         (Some(_), Some(_)) => Receiver::Unique,
                         (Some(_), None) => Receiver::Shared,
-                        (None, _) => match &*taken.ty {
-                            syn::Type::Reference(reference) if reference.mutability.is_some() => Receiver::Unique,
-                            syn::Type::Reference(_) => Receiver::Shared,
-                            syn::Type::Array(_) | syn::Type::BareFn(_) | syn::Type::Group(_) | syn::Type::ImplTrait(_)
-                                | syn::Type::Infer(_) | syn::Type::Macro(_) | syn::Type::Never(_) | syn::Type::Paren(_)
-                                | syn::Type::Path(_) | syn::Type::Ptr(_) | syn::Type::Slice(_) | syn::Type::TraitObject(_)
-                                | syn::Type::Tuple(_) | syn::Type::Verbatim(_) | _ => Receiver::Value,
+                        (None, _) => if let syn::Type::Reference(reference) = &*taken.ty && reference.mutability.is_some() {
+                            Receiver::Unique
+                        } else if let syn::Type::Reference(_) = &*taken.ty {
+                            Receiver::Shared
+                        } else {
+                            Receiver::Value
                         },
                     };
                 }
                 syn::FnArg::Typed(typed) => {
-                    let name = match &*typed.pat {
-                        syn::Pat::Ident(ident) => ident.ident.to_string(),
-                        syn::Pat::Const(_) | syn::Pat::Lit(_) | syn::Pat::Macro(_) | syn::Pat::Or(_) | syn::Pat::Paren(_)
-                            | syn::Pat::Path(_) | syn::Pat::Range(_) | syn::Pat::Reference(_) | syn::Pat::Rest(_)
-                            | syn::Pat::Slice(_) | syn::Pat::Struct(_) | syn::Pat::Tuple(_) | syn::Pat::TupleStruct(_)
-                            | syn::Pat::Type(_) | syn::Pat::Verbatim(_) | syn::Pat::Wild(_) | _ => String::new(),
+                    let name = if let syn::Pat::Ident(ident) = &*typed.pat {
+                        ident.ident.to_string()
+                    } else {
+                        String::new()
                     };
                     // 値で受け取った guard (`mut guard: Guard<'_>`) も、錠の中身を書き換えられる。
                     let unique = matches!(&*typed.ty, syn::Type::Reference(reference) if reference.mutability.is_some())

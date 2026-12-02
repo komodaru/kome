@@ -316,7 +316,7 @@ impl Kernel {
     /// 実行中のスレッドの worker へ中断を要求する。一度の実行につき一度だけ出す。
     ///
     /// # 契約
-    /// - 前: 中断の `Effect` の席は実行権を貸すときに予約してある
+    /// - 前: 中断の `Effect` の席はスレッドを作るときに予約してあり、スレッドが終わるまで持つ @caller
     /// - 拒む: `thread` が無ければ `Broken(RunOnePermit)`
     /// - 後: 実行中でまだ中断を求めていなければ、求めた印を付けて `Interrupt` を一度出す。他の状態なら何もしない @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     /// - 変える: self.threads, self.effects

@@ -177,7 +177,20 @@ impl Object {
     /// - 変える: self.pins
     /// - 失敗: 何も変えない
     pub(crate) fn drop_pin(&mut self) -> Result<bool, Error> {
-        self.pins = self.pins.checked_sub(1).ok_or(Error::Broken(Invariant::ObjectRefs))?;
+        self.drop_pins(1)
+    }
+
+    /// 固定を `count` 個外し、保持も固定も無くなったか (破棄すべきか) を返す ([`Kernel::settle`] が、確定した
+    /// 待機の固定をまとめて外す)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 固定の数が `count` より少なければ `Broken(ObjectRefs)` で、何も変えない
+    /// - 後: 固定が `count` 減る。保持も固定も無くなればちょうど真 @test(a_closed_object_lives_until_its_waiters_leave) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
+    /// - 変える: self.pins
+    /// - 失敗: 何も変えない
+    pub(crate) fn drop_pins(&mut self, count: u32) -> Result<bool, Error> {
+        self.pins = self.pins.checked_sub(count).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         Ok(self.handles == 0 && self.pins == 0)
     }
 }
@@ -412,7 +425,7 @@ impl Kernel {
     /// - 変える: self.objects, self.effects
     /// - 失敗: 何も変えない
     /// - 不変: 使用中の資源を破棄しない @inv(OBJ-1) @inv(FX-1)
-    fn reclaim_object(&mut self, object: ObjectId) -> Result<(), Error> {
+    pub(crate) fn reclaim_object(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         if entry.handles != 0 || entry.pins != 0 {
             return Err(Error::Broken(Invariant::ObjectRefs));

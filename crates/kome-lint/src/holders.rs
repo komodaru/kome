@@ -5,6 +5,14 @@
 //! `can_pin` か `can_notify` (どちらも `holds_object` で保持を確かめる) を通すか、そうした確かめを
 //! 済ませた関数を前提に持つ (`parcel_depart` は `parcel_sendable` の後にだけ呼ぶ)。
 //! 固定を足せるかの判定 `can_pin` と、数を変える `signal` は、保持の一覧の `require` を呼ぶ。
+//!
+//! 確かめの呼び出し (`can_pin`、`can_notify`、`require`) は、その結果を呼んだ側へ伝えるときだけ数える
+//! (レビュー 40582d5 §6)。伝える形は二つ: `?` を付けて呼ぶか、関数の本体の最後の式 (戻り値) として呼ぶ。
+//! `let _ = self.can_notify(..);`、`.ok()`、`.is_ok()` のように結果を捨てる呼び出しは、確かめていないとみなす。
+//!
+//! 見ないもの: 確かめと固定の順序 (固定の後に確かめても通る)、確かめの対象が固定する資源と同じか、
+//! `?` を付けた式の値をさらに捨てる書き方 (`let _ = (|| { self.can_pin(..)?; Ok(()) })();` のような閉包)。
+//! 順序と対象は、試験 (`only_a_holder_may_name_a_resource`)、決定的シミュレーション、TLA+ の ObjectLife が確かめる。
 
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -18,12 +26,17 @@ const PRECHECKED: [(&str, &str); 1] = [("parcel_depart", "parcel_sendable")];
 const HOLDS: &str = "require";
 /// `require` を自分で呼ばなければならない関数 (固定を足せるかの判定と、数の変更)。
 const MUST_HOLD: [&str; 2] = ["can_pin", "signal"];
+/// 確かめを別の確かめに任せる関数と、任せる先。`can_notify` を通った呼び出しを確かめ済みとみなすので、
+/// `can_notify` は `can_pin` の結果を伝えなければならない。
+const DELEGATES: [(&str, &str); 1] = [("can_notify", "can_pin")];
 
-/// 関数の名前、その中で `self.<名前>(..)` として呼んだメソッドの名前、どの受け手でも呼んだメソッドの名前、行。
+/// 関数の名前、その中で `self.<名前>(..)` として呼んだメソッドの名前、どの受け手でも呼んだメソッドの名前、
+/// 結果を呼んだ側へ伝えた (`?` か戻り値) メソッドの名前、行。
 struct Function {
     name: String,
     calls: Vec<String>,
     any: Vec<String>,
+    propagated: Vec<String>,
     line: usize,
 }
 
@@ -31,6 +44,16 @@ struct Function {
 struct Calls {
     names: Vec<String>,
     any: Vec<String>,
+    propagated: Vec<String>,
+}
+
+impl Calls {
+    /// 関数の本体の最後の式 (戻り値) がメソッドの呼び出しなら、その結果は呼んだ側へ伝わる。
+    fn tail(&mut self, block: &syn::Block) {
+        if let Some(syn::Stmt::Expr(syn::Expr::MethodCall(call), None)) = block.stmts.last() {
+            self.propagated.push(call.method.to_string());
+        }
+    }
 }
 
 impl<'a> Visit<'a> for Calls {
@@ -43,6 +66,13 @@ impl<'a> Visit<'a> for Calls {
         }
         syn::visit::visit_expr_method_call(self, call);
     }
+
+    fn visit_expr_try(&mut self, tried: &'a syn::ExprTry) {
+        if let syn::Expr::MethodCall(call) = tried.expr.as_ref() {
+            self.propagated.push(call.method.to_string());
+        }
+        syn::visit::visit_expr_try(self, tried);
+    }
 }
 
 #[derive(Default)]
@@ -54,7 +84,14 @@ impl<'a> Visit<'a> for Functions {
     fn visit_impl_item_fn(&mut self, item: &'a syn::ImplItemFn) {
         let mut calls = Calls::default();
         calls.visit_block(&item.block);
-        self.found.push(Function { name: item.sig.ident.to_string(), calls: calls.names, any: calls.any, line: item.sig.span().start().line });
+        calls.tail(&item.block);
+        self.found.push(Function {
+            name: item.sig.ident.to_string(),
+            calls: calls.names,
+            any: calls.any,
+            propagated: calls.propagated,
+            line: item.sig.span().start().line,
+        });
         syn::visit::visit_impl_item_fn(self, item);
     }
 
@@ -82,7 +119,9 @@ pub(crate) fn check(files: &[(&str, &str)]) -> Vec<Found> {
         }
     }
     let calls = |function: &Function, name: &str| function.calls.iter().any(|call| call == name);
-    let checked = |function: &Function| calls(function, "can_pin") || calls(function, "can_notify");
+    let propagated = |function: &Function, name: &str| function.propagated.iter().any(|call| call == name);
+    // 確かめは、結果を伝えたときだけ数える。`self.` で呼び、かつ `?` か戻り値で結果を伝える。
+    let checked = |function: &Function| ["can_pin", "can_notify"].iter().any(|name| calls(function, name) && propagated(function, name));
     // `Kernel::pin` 自身は、`add_pin` を呼ぶ入口で、前提を呼んだ側が確かめる。
     let pins = |function: &Function| calls(function, "pin") || (function.name != "pin" && function.any.iter().any(|call| call == "add_pin"));
     for (path, function) in &all {
@@ -105,8 +144,17 @@ pub(crate) fn check(files: &[(&str, &str)]) -> Vec<Found> {
     }
     for name in MUST_HOLD {
         match all.iter().find(|(_, function)| function.name == name) {
-            Some((path, function)) if !function.any.iter().any(|call| call == HOLDS) => {
-                found.push((path.clone(), function.line, format!("`{name}` が、名指したプロセスの保持を確かめていない ({HOLDS})")));
+            Some((path, function)) if !propagated(function, HOLDS) => {
+                found.push((path.clone(), function.line, format!("`{name}` が、名指したプロセスの保持を確かめていない ({HOLDS} を呼び、その結果を `?` で伝える)")));
+            }
+            Some(_) => {}
+            None => found.push(("crates/kome/src/object.rs".to_owned(), 1, format!("`{name}` が見つからない"))),
+        }
+    }
+    for (name, delegate) in DELEGATES {
+        match all.iter().find(|(_, function)| function.name == name) {
+            Some((path, function)) if !(calls(function, delegate) && propagated(function, delegate)) => {
+                found.push((path.clone(), function.line, format!("`{name}` が、`{delegate}` の結果を `?` か戻り値で伝えていない (保持を確かめていない)")));
             }
             Some(_) => {}
             None => found.push(("crates/kome/src/object.rs".to_owned(), 1, format!("`{name}` が見つからない"))),

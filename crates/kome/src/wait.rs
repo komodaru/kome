@@ -249,10 +249,24 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 登録は対象・期限と一対一 @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1)
     pub(crate) fn detach_wait(&mut self, thread: ThreadId, wait: &Wait) -> Result<(), Error> {
+        self.detach_wait_except(thread, wait, None)
+    }
+
+    /// [`Kernel::detach_wait`] と同じく外す。ただし `settling` の資源の待機列と固定には触れない (その列は
+    /// [`Kernel::settle`] が一度の走査の後でまとめて詰め、固定もまとめて外す)。
+    ///
+    /// # 契約
+    /// - 前: `wait` は `thread` の登録済みの待機。`settling` があれば、それは `wait` の対象の一つで、呼ぶのは `settle` だけ @caller
+    /// - 拒む: 対象の待機列や期限の列に登録が無ければ `Broken(WaitOnce)` か `Broken(DueList)`、固定が食い違えば `Broken(..)`
+    /// - 後: 待機が `settling` 以外の対象の待機列・期限の列・固定のどこにも残らない。確保しない @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
+    /// - 変える: self.objects, self.due, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 登録は対象・期限と一対一 (`settling` の分は settle が戻す) @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1)
+    fn detach_wait_except(&mut self, thread: ThreadId, wait: &Wait, settling: Option<ObjectId>) -> Result<(), Error> {
         if let Some((at, seq)) = wait.due {
             self.due_remove(at, seq, Due::Wait(thread))?;
         }
-        for target in wait.targets.iter() {
+        for target in wait.targets.iter().filter(|target| Some(**target) != settling) {
             self.leave_wait(*target, thread)?;
         }
         Ok(())
@@ -268,6 +282,20 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 待機の結果は一つだけ確定し、その通知は対象の破棄の通知より先に出る @inv(WAIT-1) @inv(FX-1)
     pub(crate) fn finish_wait(&mut self, thread: ThreadId, outcome: WaitOutcome) -> Result<(), Error> {
+        self.finish_wait_except(thread, outcome, None)
+    }
+
+    /// [`Kernel::finish_wait`] と同じく確定する。ただし `settling` の資源の待機列と固定には触れない
+    /// ([`Kernel::detach_wait_except`])。
+    ///
+    /// # 契約
+    /// - 前: `outcome` は `thread` の待機について成立した結果か時間切れ。`settling` があれば、それは待機の対象の一つで、呼ぶのは `settle` だけ @caller
+    /// - 拒む: `thread` が待機中でなければ `Broken(WaitOnce)`。他は呼んだ関数の `Broken`
+    /// - 後: 対象を消費し、`WaitDone` を予約した席で出し、`settling` 以外の登録を外して、スレッドがサービス中に戻る @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order) @test(waiters_are_woken_in_registration_order)
+    /// - 変える: self.threads, self.objects, self.due, self.effects
+    /// - 失敗: 何も変えない
+    /// - 不変: 待機の結果は一つだけ確定し、その通知は対象の破棄の通知より先に出る @inv(WAIT-1) @inv(FX-1)
+    fn finish_wait_except(&mut self, thread: ThreadId, outcome: WaitOutcome, settling: Option<ObjectId>) -> Result<(), Error> {
         let entry = self.threads.get_mut(thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
         if !matches!(entry.run, Run::Blocked(_)) {
             return Err(Error::Broken(Invariant::WaitOnce));
@@ -278,7 +306,7 @@ impl Kernel {
         self.consume(wait.targets.as_slice(), outcome)?;
         // 結果の通知を、対象の破棄の通知より先に出す。
         self.effects.emit(Effect::WaitDone { thread, outcome })?;
-        self.detach_wait(thread, &wait)?;
+        self.detach_wait_except(thread, &wait, settling)?;
         self.keep_spare(thread, wait)
     }
 
@@ -300,37 +328,58 @@ impl Kernel {
 
     /// 資源の数が変わった後、その資源を待つ待機を登録順に評価して確定する。
     ///
+    /// 待機列を先頭から一度だけ走査する。成立した待機は確定し (他の対象の列からは外す)、成立しない待機は
+    /// 前へ寄せて残し、走査の後で跡をまとめて閉じ、成立した数だけ固定を外す。成立しない待機が先頭に残っても、
+    /// 後ろの待機を起こすたびに先頭から探し直さないので、手数は待機列の長さに比例する (レビュー 40582d5 §4)。
+    /// 確保しない。
+    ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 待機列のスレッドが無いか待機中でなければ `Broken(WaitOnce)`。他は呼んだ関数の `Broken`
-    /// - 後: `object` が残っていれば、その数が 0 になるか待機列の終わりまで、成立した待機を登録順に確定する @test(waiters_are_woken_in_registration_order) @test(a_closed_object_lives_until_its_waiters_leave)
+    /// - 拒む: 待機列のスレッドが無いか待機中でなければ `Broken(WaitOnce)`。固定の数が食い違えば `Broken(ObjectRefs)`。他は呼んだ関数の `Broken`
+    /// - 後: `object` が残っていれば、その数が 0 になるか待機列の終わりまで、成立した待機を登録順に確定する。成立しない待機は登録順のまま待機列に残る。成立した待機の固定を外し、保持も固定も無くなれば資源を破棄して `ObjectReclaimed` を (全ての `WaitDone` の後に) 出す。確保しない @test(waiters_are_woken_in_registration_order) @test(a_closed_object_lives_until_its_waiters_leave) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
     /// - 変える: self.threads, self.objects, self.due, self.effects
     /// - 失敗: 何も変えない
+    /// - 順序: 成立した待機は登録順に確定する。資源の破棄の通知は、確定した待機の通知より後 @test(waiters_are_woken_in_registration_order) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
     /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2) @inv(WAIT-1)
     pub(crate) fn settle(&mut self, object: ObjectId) -> Result<(), Error> {
-        let mut at = 0usize;
-        loop {
-            // 待機が外れると資源が破棄されることがある。そのときは評価する相手がもう無い。
-            let Some(entry) = self.objects.get(object) else { return Ok(()) };
+        let Some(entry) = self.objects.get(object) else { return Ok(()) };
+        let len = entry.waiters.len();
+        // 待つ者が無いか数が 0 なら、確定する待機も詰める跡も無い。通知のたびの手数を増やさない。
+        if len == 0 || entry.count == 0 {
+            return Ok(());
+        }
+        // `kept` より前は残す待機、`kept` から `read` の手前は確定した待機の跡、`read` から後はまだ見ていない待機。
+        let (mut kept, mut read, mut released) = (0usize, 0usize, 0u32);
+        while read < len {
+            let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
             if entry.count == 0 {
-                return Ok(());
+                break;
             }
-            let Some(thread) = entry.waiters.get(at).copied() else { return Ok(()) };
+            let thread = entry.waiters.get(read).copied().ok_or(Error::Broken(Invariant::WaitOnce))?;
             let waiter = self.threads.get(thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
             let Run::Blocked(wait) = &waiter.run else { return Err(Error::Broken(Invariant::WaitOnce)) };
             match self.evaluate(wait.targets.as_slice(), wait.mode)? {
                 Some(outcome) => {
-                    self.finish_wait(thread, outcome)?;
-                    // 確定した待機は待機列から外れている。同じ位置に残っていれば同じ待機を繰り返すので止める。
-                    // 一つの待機は同じ資源に一度しか並ばない (DuplicateTarget) ので、見るのはこの位置だけでよい。
-                    // 列の全体を見ると、一度に起きる待機者の数の二乗の手数になる (レビュー 38ccff8 §P5)。
-                    let listed = self.objects.get(object).is_some_and(|o| o.waiters.get(at) == Some(&thread));
-                    if listed {
-                        return Err(Error::Broken(Invariant::WaitOnce));
-                    }
+                    self.finish_wait_except(thread, outcome, Some(object))?;
+                    released = released.checked_add(1).ok_or(Error::Broken(Invariant::ObjectRefs))?;
                 }
-                None => at = at.saturating_add(1),
+                None => {
+                    if kept != read {
+                        self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.put(kept, thread, Invariant::WaitOnce)?;
+                    }
+                    kept = kept.saturating_add(1);
+                }
             }
+            read = read.saturating_add(1);
         }
+        if released == 0 {
+            return Ok(());
+        }
+        let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
+        entry.waiters.close_gap(kept, read, Invariant::WaitOnce)?;
+        if entry.drop_pins(released)? {
+            self.reclaim_object(object)?;
+        }
+        Ok(())
     }
 }

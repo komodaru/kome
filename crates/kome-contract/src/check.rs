@@ -336,11 +336,13 @@ pub(super) fn check_places(func: &Func, funcs: &Funcs, places: &[Place], line: u
 
 /// 範囲の全ての関数の契約を確かめる。契約の無い関数を咎めない例外 (書き終えていないファイルの一覧) は
 /// 無い: 契約を書き終えたファイルを、契約を外して例外へ戻すことはできない。
+///
+/// 呼び先の契約は、範囲のファイルと [`Setting::library`] の両方から読む。確かめるのは範囲の関数だけ。
 pub fn check_all(repo: &Repo, files: &[(&str, &str)], setting: &Setting<'_>, report: &mut Report) {
-    let funcs = Funcs::read(files.iter().copied(), report);
+    let funcs = Funcs::read(files.iter().chain(setting.library).copied(), report);
     let evidence = Evidence::gather(repo, setting.ledger, setting.verus, report);
     let unique = funcs.unique_methods();
-    for func in &funcs.funcs {
+    for func in funcs.funcs.iter().filter(|func| files.iter().any(|(path, _)| *path == func.path)) {
         check_func(&funcs, func, &evidence, setting, &unique, report);
     }
 }

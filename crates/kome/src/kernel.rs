@@ -396,9 +396,9 @@ impl Kernel {
     /// # 契約
     /// - 前: なし
     /// - 拒む: 取り出していない `Effect` が無ければ `None` で、何も変えない
-    /// - 後: 出した順で最も古い `Effect` を返し、キューから除き、席を一つ空ける @test(apply_is_the_same_as_calling_the_method)
+    /// - 後: 出した順で最も古い `Effect` を返し、キューから除く。`Effect::Interrupt` 以外なら席を一つ空ける。`Effect::Interrupt` の席はスレッドの予約に残り (スレッドが終わるまで持つ)、空かない @test(apply_is_the_same_as_calling_the_method) @test(an_interrupt_left_in_the_queue_is_dropped_when_its_run_ends)
     /// - 変える: self.effects
-    /// - 順序: `Effect` は出した順にちょうど一度ずつ返る @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: `Effect::Interrupt` 以外の `Effect` は、出した順にちょうど一度ずつ返る。`Effect::Interrupt` は出した順の位置で一度だけ返るか、取り出す前にその実行が終われば (返す、取り戻す、手放す) キューから外れて返らない @test(every_property_holds_for_any_operation_sequence) @test(a_peeked_interrupt_is_withdrawn_when_its_run_ends)
     /// - 不変: 取り出しは予約した席を減らさない @inv(FX-1)
     pub fn poll_effect(&mut self) -> Option<Effect> {
         self.effects.poll()

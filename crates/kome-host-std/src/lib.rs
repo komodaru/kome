@@ -31,7 +31,7 @@
 //! それ以外の頼まれた仕事 (外の I/O の開始と取り消し、実体・資源の回収の知らせ、待機の結果、
 //! 終了の知らせ) は、Personality にもホストにも処理されないまま、kome が出した順に
 //! [`State::unhandled`] に残る。外の I/O を始めた者や実体の中身を持つ者 (ホストの持ち主) は、
-//! [`State::take_unhandled`] で取り出して自分の資源を片付ける。最初の失敗は [`Phase::Failed`] に残る。
+//! [`Host::take_unhandled`] で取り出して自分の資源を片付ける。最初の失敗は [`Phase::Failed`] に残る。
 
 mod stage;
 mod store;
@@ -148,17 +148,27 @@ impl From<Error> for HostFault {
 /// ```compile_fail
 /// fn advance(hand: &kome_host_std::Hand) {}
 /// ```
-#[derive(Clone, Debug)]
+///
+/// 時計は一つのホストが持ち、複製できない。手で進める時計を二つのホストで共有すると、片方の
+/// [`Host::advance_clock`] は共有した時刻を進めても、もう片方のホストで期限を待って眠る worker を起こさない
+/// (起こす仕組みはホストごとにある。レビュー 40582d5 §3)。同じ時計を複数の所から使うときは、ホストを複製する
+/// (ホストの複製は、状態と起こす仕組みも共有する):
+///
+/// ```compile_fail
+/// let clock = kome_host_std::Clock::manual(kome::Instant::ZERO);
+/// let shared = clock.clone();
+/// ```
+#[derive(Debug)]
 pub struct Clock {
     source: Source,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Source {
     /// この時からの経過時間。
     Elapsed(std::time::Instant),
-    /// [`Host::advance_clock`] が進める時刻 (ナノ秒)。
-    Manual(Arc<AtomicU64>),
+    /// [`Host::advance_clock`] が進める時刻 (ナノ秒)。時計を持つホストだけが進める。
+    Manual(AtomicU64),
 }
 
 impl Clock {
@@ -179,7 +189,7 @@ impl Clock {
     /// - 後: 今の時刻が `start` の、ホストが手で進める時計 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)
     #[must_use]
     pub fn manual(start: Instant) -> Clock {
-        Clock { source: Source::Manual(Arc::new(AtomicU64::new(start.nanos()))) }
+        Clock { source: Source::Manual(AtomicU64::new(start.nanos())) }
     }
 
     /// 今の時刻。
@@ -245,14 +255,15 @@ impl<C, P: Personality<C>> State<C, P> {
         &self.unhandled
     }
 
-    /// `Failed` の後に Personality に渡さなかった頼まれた仕事を、出た順に取り出す。外の I/O や実体の
-    /// 中身を持つ者が、自分の資源を片付けるために使う。
+    /// `Failed` の後に Personality に渡さなかった頼まれた仕事を、出た順に取り出す。外から取り出す口は
+    /// [`Host::take_unhandled`] だけで、それが同じ錠の中で先に頼まれた仕事を `unhandled` へ移してから呼ぶ
+    /// (錠の中の順序を呼び出し側に知らせない。レビュー 40582d5 §5)。
     ///
     /// # 契約
-    /// - 前: なし
+    /// - 前: 錠の中で、[`Host::settle`] の後に呼ぶ @caller
     /// - 後: 取り出していなかった頼まれた仕事を出た順に返し、残りは空になる @test(a_failed_personality_is_never_called_again)
     /// - 変える: self.unhandled
-    pub fn take_unhandled(&mut self) -> Vec<Effect> {
+    fn take_unhandled(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.unhandled)
     }
 
@@ -692,7 +703,7 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// プロセスやスレッドを作る、I/O の完了を伝える、といった外からの操作は全てここを通る。
     /// 頼まれた仕事の処理が失敗したら、worker が失敗したときと同じく、同じ錠の中で `Failed` に確定する
     /// ([`Personality`] の契約: ホストは失敗を返して閉じ、続けない)。`Failed` のホストでも `act` は呼ぶ
-    /// (監査、[`State::take_unhandled`] による後始末、割り込みの求め) が、Personality は呼ばない。
+    /// (監査、割り込みの求め。後始末の取り出しは [`Host::take_unhandled`]) が、Personality は呼ばない。
     ///
     /// # 契約
     /// - 前: なし
@@ -711,6 +722,36 @@ impl<C, P: Personality<C>> Host<C, P> {
         self.wake(&guard, before);
         drop(guard);
         settled.map(|_| result)
+    }
+
+    /// `Failed` の後に Personality に渡さなかった頼まれた仕事を、出た順に取り出す。外の I/O を始めた者や実体の
+    /// 中身を持つ者 (ホストの持ち主) が、自分の資源を片付けるために使う。
+    ///
+    /// 同じ錠の中で、先に kome が出している頼まれた仕事を処理してから取り出す。`Failed` のホストでは、それは
+    /// ホストの内側の後始末 (割り込みを届ける、終了したスレッドの文脈を捨てる) と `unhandled` への移送だけで、
+    /// Personality を呼ばず、時計も進めない。取り出せるのは、この呼び出しの時点で kome が出している仕事までで
+    /// ある: この後に戻る worker や、後で完了を伝える I/O が出す仕事は、次の呼び出しで取り出す。
+    /// `Failed` でないホストでは、頼まれた仕事は Personality が処理するので、空を返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 錠が壊れていれば `Poisoned`。頼まれた仕事の処理の失敗は [`Host::with`] と同じ (同じ錠の中で `Failed` に確定し、何も取り出さない。残りは次の呼び出しで取り出せる) @test(a_failed_host_hands_back_pending_effects_in_one_call)
+    /// - 後: 呼び出しの時点で kome が出していた頼まれた仕事を処理し、Personality に渡さなかったものを出た順に返し、`unhandled` は空になる。`Failed` でなければ空を返す @test(a_failed_host_hands_back_pending_effects_in_one_call) @test(a_failed_personality_is_never_called_again)
+    /// - 順序: 処理と取り出しは同じ錠の中で起こり、間に別の操作は入らない。後で戻る worker や I/O の仕事は含まない @test(a_failed_host_hands_back_pending_effects_in_one_call)
+    /// - 変える: self.inner
+    /// - 失敗: 変えうる self.inner — 途中まで処理した仕事は残り、段階は `Failed` に確定している。錠が壊れていれば何も変えない @test(a_failing_callback_closes_the_host_through_every_entry)
+    pub fn take_unhandled(&self) -> Result<Vec<Effect>, HostFault> {
+        let _waker = WakeOnUnwind { host: self };
+        let mut guard = self.lock()?;
+        let before = guard.kernel.next_deadline();
+        let settled = self.settle(&mut guard);
+        let taken = match settled {
+            Ok(_) => Ok(guard.take_unhandled()),
+            Err(fault) => Err(fault),
+        };
+        self.wake(&guard, before);
+        drop(guard);
+        taken
     }
 
     /// `done` が真を返すまで待つ。`done` は錠の中で、状態が変わるたびに呼ばれる。

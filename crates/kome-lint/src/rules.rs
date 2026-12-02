@@ -5,6 +5,10 @@ use std::collections::BTreeSet;
 use crate::scan::{Scan, scan};
 use crate::{Keep, Repo, Report, Rule, contract, cover, dup};
 
+/// holders-name の自己試験が書き換える確かめの行 (タイマの通知先、運ぶ資源、数の変更)。
+const TIMER_NOTIFIES: &str = "        self.can_notify(process, object, 1)?;\n";
+const IPC_PINS: &str = "                self.can_pin(process, object, 1)?;\n";
+const SIGNAL_REQUIRES: &str = "        self.processes.find(process, &self.lineage)?.objects.require(object)?;\n        entry.pins";
 const KOME_SRC: &str = "crates/kome/src/";
 const KOME_MANIFEST: &str = "crates/kome/Cargo.toml";
 const KERNEL_RS: &str = "crates/kome/src/kernel.rs";
@@ -18,6 +22,7 @@ const CI: &str = ".github/workflows/ci.yml";
 const EXPECT: &str = "tla/expect.tsv";
 const COMPILE_FAIL: &str = "docs/compile-fail.tsv";
 const TESTS_RS: &str = "crates/kome/src/tests.rs";
+const CONTRACTS_MD: &str = "docs/contracts.md";
 const PAGES_RS: &str = "crates/kome-testkit/src/pages.rs";
 const PIPES_RS: &str = "crates/kome-testkit/src/pipes.rs";
 const IPC_RS: &str = "crates/kome/src/ipc.rs";
@@ -449,7 +454,7 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "holders-name",
-        about: "資源を名指す操作 (待機、数の変更、タイマと I/O の通知先・対象、マッピング、運ぶ) は、名指したプロセスの保持を確かめてから行う。固定を足す関数は can_pin か can_notify を通す (レビュー 38ccff8 §7.3)",
+        about: "資源を名指す操作 (待機、数の変更、タイマと I/O の通知先・対象、マッピング、運ぶ) は、名指したプロセスの保持を確かめてから行う。固定を足す関数は can_pin か can_notify を通し、確かめの結果を `?` か戻り値で伝える (捨てた結果は確かめていないとみなす、レビュー 40582d5 §6)。確かめと固定の順序と対象の一致は見ない (試験・シミュレーション・TLA+ が見る)",
         check: holders_name,
         keeps: &[
             Keep { path: TESTS_RS, needle: "fn only_a_holder_may_name_a_resource() {", why: "保持していない資源を名指す操作の試験が無い", broken: "fn only_holders() {" },
@@ -459,12 +464,42 @@ pub const RULES: &[Rule] = &[
             Keep { path: EXPECT, needle: "ObjectLifeNameUnheld.cfg\tObjectLife\tOnlyHoldersName", why: "保持の確かめを外した変種で反例が出ることを確かめていない", broken: "" },
         ],
         breaks: &[
-            |repo| repo.edit(OBJECT_RS, |text| text.replacen("        self.processes.find(process, &self.lineage)?.objects.require(object)?;\n        entry.pins", "        entry.pins", 1)),
+            |repo| repo.edit(OBJECT_RS, |text| text.replacen(SIGNAL_REQUIRES, "        entry.pins", 1)),
             |repo| repo.edit(OBJECT_RS, |text| text.replacen("        self.processes.find(process, &self.lineage)?.objects.require(object)?;\n        if entry.driven {", "        self.processes.find(process, &self.lineage)?;\n        if entry.driven {", 1)),
-            |repo| repo.edit(TIMER_RS, |text| text.replacen("        self.can_notify(process, object, 1)?;\n", "", 1)),
-            |repo| repo.edit(IPC_RS, |text| text.replacen("                self.can_pin(process, object, 1)?;\n", "", 1)),
+            |repo| repo.edit(TIMER_RS, |text| text.replacen(TIMER_NOTIFIES, "", 1)),
+            |repo| repo.edit(TIMER_RS, |text| text.replacen(TIMER_NOTIFIES, "        let _ = self.can_notify(process, object, 1);\n", 1)),
+            |repo| repo.edit(IPC_RS, |text| text.replacen(IPC_PINS, "                let _checked = self.can_pin(process, object, 1).is_ok();\n", 1)),
+            |repo| repo.edit(OBJECT_RS, |text| text.replacen(SIGNAL_REQUIRES, "        let _ = self.processes.find(process, &self.lineage)?.objects.require(object);\n        entry.pins", 1)),
+            |repo| repo.edit(OBJECT_RS, |text| text.replacen("        self.can_pin(process, object, extra)\n    }", "        let _ = self.can_pin(process, object, extra);\n        Ok(())\n    }", 1)),
+            |repo| repo.edit(IPC_RS, |text| text.replacen(IPC_PINS, "", 1)),
             |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_for_host(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.pin(object)\n    }\n}"),
             |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_quietly(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?.add_pin()\n    }\n}"),
+        ],
+    },
+    Rule {
+        id: "contract-texts",
+        about: "契約の文を実装に合わせる: 検査が知る証拠の印は全て docs/contracts.md の表にある。直した古い言い方 (中断の席を貸すときに予約、使わなかった席を返す、容量 0 を拒む、全ての Effect をちょうど一度返す、@test・@kani で戻しを示す) を戻さない (レビュー 40582d5 §7)",
+        check: contract_texts,
+        keeps: &[
+            Keep { path: TESTS_RS, needle: "fn a_channel_of_empty_messages_holds_only_their_count() {", why: "長さの上限が 0 のメッセージの列を受け付けることの試験が無い", broken: "fn empty_messages() {" },
+            Keep { path: KERNEL_RS, needle: "`Effect::Interrupt` は出した順の位置で一度だけ返るか、取り出す前にその実行が終われば (返す、取り戻す、手放す) キューから外れて返らない", why: "poll_effect の契約が、取り下げられうる中断の要求を区別していない", broken: "`Effect` は出した順にちょうど一度ずつ返る" },
+        ],
+        breaks: &[
+            |repo| repo.edit("crates/kome/src/sched.rs", |text| text.replacen("中断の席はスレッドを作るときに予約してあり、スレッドが終わるまで持つ (貸すときには確保しない)", "中断の席は貸すときに予約してある", 1)),
+            |repo| repo.edit("crates/kome/src/thread.rs", |text| text.replacen("中断の `Effect` の席はスレッドを作るときに予約してあり、スレッドが終わるまで持つ @caller", "中断の `Effect` の席は実行権を貸すときに予約してある @caller", 1)),
+            |repo| repo.edit(IPC_RS, |text| text.replacen("メッセージの数が 0 か、流れのバイト数が 0 なら `Refused(BadChannelSpec)`", "形の数か容量が 0 なら `Refused(BadChannelSpec)`", 1)),
+            |repo| repo.edit(CONTRACTS_MD, |text| text.replacen("| `@rollback(名前)` |", "| `@rolled(名前)` |", 1)),
+            |repo| repo.append(CONTRACTS_MD, "書き込んだ後で戻す作りなら、戻すことを確かめる試験 (`@test`)・証明 (`@kani`) を添える。\n"),
+        ],
+    },
+    Rule {
+        id: "foreign-match",
+        about: "外の crate の列挙 (syn) への `match` で、区別する形が三つ以下なのに残りの形を全て並べない。`if let` で書く (並べても `| _` が新しい形を受けるので網羅の保証は増えない、レビュー 40582d5 §8)",
+        check: foreign_match,
+        keeps: &[],
+        breaks: &[
+            |repo| repo.append("crates/kome-contract/src/expr.rs", "pub(super) fn is_try(expr: &syn::Expr) -> bool {\n    match expr {\n        syn::Expr::Try(_) => true,\n        syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)\n            | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | _ => false,\n    }\n}\n"),
+            |repo| repo.append("crates/kome-lint/src/holders.rs", "fn is_ref(ty: &syn::Type) -> bool {\n    match ty {\n        syn::Type::Reference(_) | syn::Type::Ptr(_) => true,\n        syn::Type::Array(_) | syn::Type::BareFn(_) | syn::Type::Group(_) | syn::Type::ImplTrait(_) | syn::Type::Infer(_)\n            | syn::Type::Macro(_) | syn::Type::Never(_) | syn::Type::Paren(_) | syn::Type::Path(_) | _ => false,\n    }\n}\n"),
         ],
     },
     Rule {
@@ -479,18 +514,23 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "hot-paths",
-        about: "よく通る道の手数を、大きさに比例させない・要素ごとに回さない: 待機列は両端キューで先頭から外し、起こした待機の残りは一箇所だけ見る。通信路の中身は切れ目ごとに一括で写す。割り当ての確認はプロセスの記録で行う (レビュー 38ccff8 §P3-§P6)",
+        about: "よく通る道の手数を、大きさに比例させない・要素ごとに回さない: 待機列は両端キューで先頭から外し、待機の確定は待機列を一度だけ走査して跡をまとめて閉じる (レビュー 40582d5 §4)。通信路の中身は切れ目ごとに一括で写す。割り当ての確認はプロセスの記録で行う (レビュー 38ccff8 §P3-§P6)",
         check: hot_paths,
         keeps: &[
             Keep { path: "crates/kome/src/store.rs", needle: "        if self.items.front().is_some_and(&matches) {\n            return self.items.pop_front();\n        }", why: "両端キューの先頭を外す安い道が無い", broken: "" },
-            Keep { path: "crates/kome/src/wait.rs", needle: "let listed = self.objects.get(object).is_some_and(|o| o.waiters.get(at) == Some(&thread));", why: "起こした待機が残っていないかを、列の全体を見て確かめている (二乗の手数)", broken: "let listed = self.objects.get(object).is_some_and(|o| o.waiters.iter().any(|w| *w == thread));" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "self.finish_wait_except(thread, outcome, Some(object))?;", why: "待機を確定する道が、確定した待機を走査中の待機列から一本ずつ外している (成立しない待機が先頭に残ると二乗の手数、レビュー 40582d5 §4)", broken: "self.finish_wait(thread, outcome)?;" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "entry.waiters.close_gap(kept, read, Invariant::WaitOnce)?;", why: "確定した待機の跡を、走査の後でまとめて閉じていない", broken: "" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.put(kept, thread, Invariant::WaitOnce)?;", why: "成立しない待機を、登録順のまま前へ寄せていない", broken: "" },
             Keep { path: "crates/kome/src/store.rs", needle: "        self.items.extend(values);\n", why: "通信路へ足す中身を、要素ごとの反復で写している", broken: "        self.items.extend(values.iter().copied());\n" },
             Keep { path: "crates/kome/src/store.rs", needle: "    fn draining_copies_the_front_in_order_even_across_the_wrap() {", why: "環状の端をまたぐ取り出しの試験が無い", broken: "    fn drain_wrap() {" },
             Keep { path: BENCH_RS, needle: "\"待機者 1024 本を通知一回で起こす\"", why: "多くの待機者を一度に起こす手数を測り、二乗に戻る退行を判定で捕まえる", broken: "\"待機者を起こす\"" },
+            Keep { path: BENCH_RS, needle: "\"待機者 2048 本の前半が成立しないまま後半を通知一回で起こす\"", why: "成立しない WaitAll が先頭に残る待機列で後ろの WaitAny を起こす手数を測り、二乗に戻る退行を判定で捕まえる (レビュー 40582d5 §4)", broken: "\"混ざった待機\"" },
         ],
         breaks: &[
             |repo| repo.edit("crates/kome/src/store.rs", |text| text.replacen("        let moved = out.len().min(self.items.len());\n", "        let moved = out.len().min(self.items.len());\n        out.iter_mut().zip(self.items.iter()).for_each(|(to, from)| *to = *from);\n", 1)),
             |repo| repo.edit("crates/kome/src/wait.rs", |text| text.replacen("                Some(outcome) => {\n", "                Some(outcome) => {\n                    let _seen = self.objects.get(object).is_some_and(|o| o.waiters.iter().any(|w| *w == thread));\n", 1)),
+            |repo| repo.edit("crates/kome/src/wait.rs", |text| text.replacen("                Some(outcome) => {\n", "                Some(outcome) => {\n                    let _gone = self.objects.get_mut(object).and_then(|o| o.waiters.remove_first(|w| *w == thread));\n", 1)),
+            |repo| repo.edit("crates/kome/src/wait.rs", |text| text.replacen("                    released = released.checked_add(1)", "                    self.leave_wait(object, thread)?;\n                    released = released.checked_add(1)", 1)),
         ],
     },
     Rule {
@@ -1245,7 +1285,7 @@ pub(crate) fn contract_files(repo: &Repo) -> Vec<(&str, &str)> {
 fn contracts(repo: &Repo, report: &mut Report) {
     let demands = contract::Demands { invariant_owners: &["Kernel"], ordered_owners: &["Kernel"] };
     let frames = crate::frames::framed_ops(repo);
-    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, demands, frames: contract::Frames { owner: "Kernel", methods: &frames } };
+    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, demands, frames: contract::Frames { owner: "Kernel", methods: &frames }, library: &[] };
     contract::check_all(repo, &contract_files(repo), &setting, report);
 }
 
@@ -2924,6 +2964,9 @@ fn hot_paths(repo: &Repo, report: &mut Report) {
     // 待機を確定する道 (settle) と通信路の取り出し (drain_into) は、列の全体や要素ごとの反復をしない。
     for (path, function, banned, why) in [
         ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", ".waiters.iter()", "待機を確定する道が待機列の全体を見ている (一度に起きる待機者の数の二乗になる)"),
+        ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", ".remove_first(", "待機を確定する道が、待機列から一本ずつ探して外している (成立しない待機が先頭に残ると二乗になる)"),
+        ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", "self.leave_wait(", "待機を確定する道が、走査中の待機列から一本ずつ外している (成立しない待機が先頭に残ると二乗になる)"),
+        ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", "self.finish_wait(", "待機を確定する道が、走査中の待機列からも外す finish_wait を呼んでいる (finish_wait_except で走査中の列を除く)"),
         ("crates/kome/src/store.rs", "    pub(crate) fn drain_into(", "self.items.iter()", "通信路の中身を、両端キューを一つずつたどって写している (要素ごとの分岐になる)"),
     ] {
         let text = repo.text(path);
@@ -2935,6 +2978,54 @@ fn hot_paths(repo: &Repo, report: &mut Report) {
         if body.contains(banned) {
             report.add_at(repo, path, function, why);
         }
+    }
+}
+
+const SEATS_AT_CREATE: &str = "中断の席はスレッドを作るときに予約し、スレッドが終わるまで持つ";
+const EMPTY_MESSAGES: &str = "メッセージの長さの上限が 0 の列は受け付ける。拒むのはメッセージの数が 0 か、流れのバイト数が 0";
+/// 直した契約の言い方のうち、戻してはならないもの (レビュー 40582d5 §7)。
+const STALE_CONTRACT_TEXTS: [(&str, &str); 6] = [
+    ("中断の席は貸すときに予約", SEATS_AT_CREATE),
+    ("実行権を貸すときに予約してある", SEATS_AT_CREATE),
+    ("使わなかった中断の席を返し", "実行の終わりに外すのはキューに残った中断の要求で、席はスレッドの予約に残る"),
+    ("形の数か容量が 0 なら", EMPTY_MESSAGES),
+    ("数か容量が 0 か、", EMPTY_MESSAGES),
+    ("試験 (`@test`)・証明 (`@kani`) を添える", "書き込みの後の失敗を許すのは @rollback だけ"),
+];
+
+fn contract_texts(repo: &Repo, report: &mut Report) {
+    let files = kernel_files(repo).chain(std::iter::once((CONTRACTS_MD, repo.text(CONTRACTS_MD))));
+    for (path, text) in files {
+        for (at, line) in text.lines().enumerate() {
+            for (stale, now) in STALE_CONTRACT_TEXTS {
+                if line.contains(stale) {
+                    report.add(path, at.saturating_add(1), format!("実装に合わない古い契約の言い方 `{stale}`。今の実装: {now}"));
+                }
+            }
+        }
+    }
+    // 契約の検査 (kome-contract の check.rs) が受け付ける印は、全て docs/contracts.md の印の表にある。
+    let check = repo.text("crates/kome-contract/src/check.rs");
+    let docs = repo.text(CONTRACTS_MD);
+    let Some(start) = check.find("    pub(super) fn check(&self, kind: &str") else {
+        report.add("crates/kome-contract/src/check.rs", 1, "証拠の印を確かめる `check` が見つからない");
+        return;
+    };
+    let body = check.get(start..).and_then(|rest| rest.find("\n    }\n").and_then(|end| rest.get(..end))).unwrap_or("");
+    let kinds = body.lines().filter_map(|line| line.trim_start().strip_prefix('"')?.split('"').next()).filter(|kind| kind.chars().all(|c| c.is_ascii_lowercase()));
+    for kind in kinds {
+        let row = format!("| `@{kind}");
+        let shared = format!("/ `@{kind}`");
+        if !docs.contains(&row) && !docs.contains(&shared) {
+            report.add(CONTRACTS_MD, 1, format!("契約の検査が受け付ける印 `@{kind}` が、印の表に無い"));
+        }
+    }
+}
+
+fn foreign_match(repo: &Repo, report: &mut Report) {
+    let files: Vec<(&str, &str)> = ["crates/kome-contract/src/", "crates/kome-lint/src/"].into_iter().flat_map(|src| repo.under(src, ".rs")).collect();
+    for (path, line, message) in crate::foreign_match::check(&files) {
+        report.add(&path, line, message);
     }
 }
 

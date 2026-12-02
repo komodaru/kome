@@ -93,6 +93,12 @@ kome は、複数の OS Personality に共通する状態管理だけを持つ�
   席を取らないので、資源を作って席が尽きても `grant` は失敗しない。実行が終われば、取り出されていない
   中断の要求はキューから外れ、席はスレッドの予約に戻る (レビュー e1a4c2c §2.5)。検査: lint
   `interrupt-seats`、`Kernel::audit`、Kani `interrupts_stay_within_the_promised_seats`。
+- 資源の数が変わったときの待機の確定 (`Kernel::settle`) は、待機列を先頭から一度だけ走査する。成立した待機は
+  確定して他の資源の待機列から外し、成立しない待機は登録順のまま前へ寄せ、走査の後で跡をまとめて閉じて、
+  成立した数だけ固定を外す。成立しない「すべて」の待機が先頭に残っても、手数は待機列の長さに比例し、確保しない
+  (レビュー 40582d5 §4)。検査: 試験 `a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order`、
+  測定「待機者 2048 本の前半が成立しないまま後半を通知一回で起こす」(命令の数の判定)、lint `hot-paths`、
+  TLA+ `WaitRace` (Settle は残す待機を登録順のまま返す)。
 - 同じ初期状態と同じ入力列からは、同じ返答、同じ `Effect` の列、同じ状態になる。走査は ID の
   スロット順か登録順で行う。検査: `kome-testkit` の `the_same_inputs_give_the_same_state_and_effects`。
 
@@ -242,7 +248,13 @@ worker と待っている者を全て起こす。錠の中の panic では錠が
   時計は進めない。
 - それ以外の頼まれた仕事 (I/O の開始と取り消し、実体や資源の回収、待機の結果、終了の知らせ) は、誰にも
   処理されないまま出た順に `State::unhandled` に残る。外の I/O を始めた者や実体の中身を持つ者 (ホストの
-  持ち主) が `State::take_unhandled` で取り出して、自分の資源を片付ける。
+  持ち主) が `Host::take_unhandled` で取り出して、自分の資源を片付ける。`Host::take_unhandled` は同じ錠の中で
+  先に頼まれた仕事を処理してから取り出す (`with` の中の取り出しは、`with` の後の処理より前なので、失敗の直後は
+  空になっていた。レビュー 40582d5 §5)。取り出せるのはその時点で出ている仕事までで、後で戻る worker や I/O の
+  仕事は次の呼び出しで取り出す。
+- 時計 (`Clock`) は一つのホストが持ち、複製できない。手で進める時計を二つのホストで共有すると、片方の
+  `advance_clock` がもう片方の眠る worker を起こさない (レビュー 40582d5 §3)。同じホストを複数の所から使う
+  ときはホストを複製する。
 
 失敗した Personality を呼び直さないことは、実スレッドの試験 (眠っていた worker の起床、`with` の後、
 失敗する前から実行中だった worker の返却、`stopped` の失敗)、Loom (worker 二つ、全ての進み方)、Shuttle

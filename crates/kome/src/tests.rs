@@ -575,6 +575,138 @@ fn waiters_are_woken_in_registration_order() {
     assert_eq!(k.signal(p, sem, SignalOp::Set(11)), Err(Error::Refused(Refusal::SignalOverflow)));
 }
 
+/// 一度の走査で待機列を詰める settle (レビュー 40582d5 §4) を、独立の模型と比べる。資源 3 つ (数を保つか
+/// 消費するかは無作為) に、無作為な対象と「どれか」/「すべて」の待機を登録し、無作為な通知のたびに、起きた
+/// 順、残った待機列の順、数、固定の数が模型と同じで、検査を通る。成立しない「すべて」の待機が先頭に残る形
+/// (先頭が `WaitAll([x, y])`、後ろが `WaitAny([x])`) も必ず含める。資源を閉じて、最後の待機者が去ったときに
+/// 破棄されること (`ObjectReclaimed` が全ての `WaitDone` の後) も確かめる。
+#[test]
+fn a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order() {
+    /// 模型の一つの待機。
+    #[derive(Clone)]
+    struct Waiting {
+        all: bool,
+        targets: Vec<usize>,
+    }
+    let mut seed = 0x5eed_u64;
+    let mut next = |bound: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % bound
+    };
+    for round in 0..rounds(200) {
+        let mut k = kernel_with(Limits::DEFAULT.with_threads(64).with_workers(2));
+        let (p, _) = process(&mut k);
+        let consume: Vec<bool> = (0..3).map(|_| next(2) == 0).collect();
+        let objects: Vec<ObjectId> = consume
+            .iter()
+            .map(|consume| {
+                let mode = if *consume { SignalMode::Consume } else { SignalMode::Keep };
+                let made = k.create_object(p, SignalSpec::new(mode, 4));
+                ok!(k, made)
+            })
+            .collect();
+        let mut counts = [0u64; 3];
+        let mut queues: Vec<Vec<usize>> = vec![Vec::new(); 3];
+        let mut waits: Vec<Option<Waiting>> = Vec::new();
+        let mut threads: Vec<ThreadId> = Vec::new();
+        // 先頭に成立しない「すべて」(0 と 1)、後ろに「どれか」(0) を並べる形と、無作為な形。
+        let shape: Vec<Waiting> = if round % 4 == 0 {
+            let half = 1 + usize::try_from(next(6)).unwrap();
+            (0..half).map(|_| Waiting { all: true, targets: vec![0, 1] }).chain((0..half).map(|_| Waiting { all: false, targets: vec![0] })).collect()
+        } else {
+            (0..1 + next(12))
+                .map(|_| {
+                    let first = usize::try_from(next(3)).unwrap();
+                    let mut targets = vec![first];
+                    if next(2) == 0 {
+                        targets.push((first + 1 + usize::try_from(next(2)).unwrap()) % 3);
+                    }
+                    Waiting { all: targets.len() > 1 && next(2) == 0, targets }
+                })
+                .collect()
+        };
+        for want in shape {
+            let (t, _) = thread(&mut k, p);
+            assert_eq!(trap(&mut k, W0), t);
+            let mode = if want.all { WaitMode::All } else { WaitMode::Any };
+            let targets: Vec<ObjectId> = want.targets.iter().map(|at| objects[*at]).collect();
+            let started = k.wait(t, &targets, mode, Deadline::Never, Interruptible::No);
+            assert_eq!(ok!(k, started), WaitStart::Blocked);
+            for at in &want.targets {
+                queues[*at].push(threads.len());
+            }
+            threads.push(t);
+            waits.push(Some(want));
+        }
+        assert!(drain(&mut k).is_empty());
+        for _ in 0..6 {
+            let at = usize::try_from(next(3)).unwrap();
+            let value = 1 + next(4);
+            ok!(k, k.signal(p, objects[at], SignalOp::Set(value)));
+            counts[at] = value;
+            // 模型: 待機列を登録順に見て、数が 0 になるまで、成立した待機を確定する。
+            let mut expected = Vec::new();
+            let mut pos = 0;
+            while pos < queues[at].len() && counts[at] > 0 {
+                let who = queues[at][pos];
+                let wait = waits[who].clone().unwrap();
+                let outcome = if wait.all {
+                    wait.targets.iter().all(|target| counts[*target] > 0).then_some(WaitOutcome::AllSignaled)
+                } else {
+                    wait.targets.iter().position(|target| counts[*target] > 0).map(|index| WaitOutcome::Signaled { index: u32::try_from(index).unwrap() })
+                };
+                match outcome {
+                    Some(outcome) => {
+                        let taken: Vec<usize> = match outcome {
+                            WaitOutcome::Signaled { index } => vec![wait.targets[usize::try_from(index).unwrap()]],
+                            WaitOutcome::AllSignaled | WaitOutcome::TimedOut | WaitOutcome::Interrupted => wait.targets.clone(),
+                        };
+                        for target in taken {
+                            if consume[target] {
+                                counts[target] -= 1;
+                            }
+                        }
+                        for target in &wait.targets {
+                            queues[*target].retain(|other| *other != who);
+                        }
+                        waits[who] = None;
+                        expected.push(Effect::WaitDone { thread: threads[who], outcome });
+                    }
+                    None => pos += 1,
+                }
+            }
+            assert_eq!(drain(&mut k), expected, "round {round}");
+            for (object, queue) in objects.iter().zip(&queues) {
+                let listed: Vec<ThreadId> = k.objects.get(*object).unwrap().waiters.iter().copied().collect();
+                let model: Vec<ThreadId> = queue.iter().map(|who| threads[*who]).collect();
+                assert_eq!(listed, model, "round {round}: 待機列の順");
+                assert_eq!(k.objects.get(*object).unwrap().pins, u32::try_from(queue.len()).unwrap(), "round {round}: 固定の数");
+            }
+            for (object, count) in objects.iter().zip(counts) {
+                assert_eq!(k.signal_count(*object), Ok(count), "round {round}: 数");
+            }
+        }
+        // 閉じた資源は、最後の待機者が去ったとき、その WaitDone の後に破棄される (他の資源の通知で去る待機者も含む)。
+        let last = objects[0];
+        ok!(k, k.release_object(p, last));
+        for other in [objects[1], objects[2]] {
+            ok!(k, k.signal(p, other, SignalOp::Set(4)));
+            let effects = drain(&mut k);
+            match k.objects.get(last) {
+                Some(alive) => assert!(!alive.waiters.is_empty() && !effects.contains(&Effect::ObjectReclaimed { object: last }), "round {round}: 待機者が去ったのに破棄しない"),
+                None => {
+                    let reclaimed = effects.iter().position(|effect| *effect == Effect::ObjectReclaimed { object: last });
+                    let on_last: Vec<ThreadId> = queues[0].iter().map(|who| threads[*who]).collect();
+                    if let Some(reclaimed) = reclaimed {
+                        let late = effects[reclaimed..].iter().any(|effect| matches!(effect, Effect::WaitDone { thread, .. } if on_last.contains(thread)));
+                        assert!(!late, "round {round}: 破棄の通知が、その資源を待っていた待機の通知より前: {effects:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn wait_all_takes_everything_at_once_or_nothing() {
     let mut k = kernel();
@@ -2363,6 +2495,30 @@ fn messages_keep_their_boundaries_and_order() {
         assert_eq!(take(&mut k, p, c, 8), Ok((vec![round; 8], None)));
         assert_eq!(take(&mut k, p, c, 8), Ok((vec![round, 1, 2], None)));
     }
+}
+
+/// 長さの上限が 0 のメッセージの列は受け付ける (レビュー 40582d5 §7)。容量は 0 バイトで、数だけを持つ。
+/// 数が 0 の列と、0 バイトの流れは拒む。
+#[test]
+fn a_channel_of_empty_messages_holds_only_their_count() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    assert_eq!(k.create_channel(p, ChannelSpec::messages(0).each_up_to(8)).map(|made| made.channel()), Err(Error::Refused(Refusal::BadChannelSpec)));
+    assert_eq!(k.create_channel(p, ChannelSpec::stream(0)).map(|made| made.channel()), Err(Error::Refused(Refusal::BadChannelSpec)));
+    let made = ok!(k, k.create_channel(p, ChannelSpec::messages(8).each_up_to(0)));
+    let c = made.channel();
+    assert_eq!(k.send(p, c, b"a", None), Err(Error::Refused(Refusal::MessageTooLong)));
+    for _ in 0..8 {
+        assert_eq!(ok!(k, k.send(p, c, b"", None)), Sent::Accepted(0));
+    }
+    assert_eq!(ok!(k, k.send(p, c, b"", None)), Sent::Full);
+    assert_eq!((k.signal_count(made.readable()), k.signal_count(made.writable())), (Ok(1), Ok(0)));
+    for _ in 0..8 {
+        assert_eq!(take(&mut k, p, c, 0), Ok((Vec::new(), None)));
+    }
+    assert_eq!(take(&mut k, p, c, 0), Err(Received::Empty));
+    assert_eq!((k.signal_count(made.readable()), k.signal_count(made.writable())), (Ok(0), Ok(1)));
+    k.audit().unwrap();
 }
 
 #[test]

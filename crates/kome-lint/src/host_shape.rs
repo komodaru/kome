@@ -22,12 +22,10 @@ const LOOP_TRIES: [&str; 4] = ["lock", "sleep", "settle", "checked"];
 fn personality_methods(file: &syn::File) -> Vec<String> {
     file.items
         .iter()
-        .filter_map(|item| match item {
-            syn::Item::Trait(item) if item.ident == "Personality" => Some(item),
-            syn::Item::Const(_) | syn::Item::Enum(_) | syn::Item::ExternCrate(_) | syn::Item::Fn(_) | syn::Item::ForeignMod(_)
-                | syn::Item::Impl(_) | syn::Item::Macro(_) | syn::Item::Mod(_) | syn::Item::Static(_) | syn::Item::Struct(_)
-                | syn::Item::Trait(_) | syn::Item::TraitAlias(_) | syn::Item::Type(_) | syn::Item::Union(_) | syn::Item::Use(_)
-                | syn::Item::Verbatim(_) | _ => None,
+        .filter_map(|item| if let syn::Item::Trait(item) = item && item.ident == "Personality" {
+            Some(item)
+        } else {
+            None
         })
         .flat_map(|item| item.items.iter())
         .filter_map(|item| match item {
@@ -39,11 +37,10 @@ fn personality_methods(file: &syn::File) -> Vec<String> {
 
 /// 型の最後の名前 (`Live<'_, C, P>` なら `Live`)。
 fn type_name(ty: &syn::Type) -> String {
-    match ty {
-        syn::Type::Path(path) => path.path.segments.last().map(|segment| segment.ident.to_string()).unwrap_or_default(),
-        syn::Type::Array(_) | syn::Type::BareFn(_) | syn::Type::Group(_) | syn::Type::ImplTrait(_) | syn::Type::Infer(_)
-            | syn::Type::Macro(_) | syn::Type::Never(_) | syn::Type::Paren(_) | syn::Type::Ptr(_) | syn::Type::Reference(_)
-            | syn::Type::Slice(_) | syn::Type::TraitObject(_) | syn::Type::Tuple(_) | syn::Type::Verbatim(_) | _ => String::new(),
+    if let syn::Type::Path(path) = ty {
+        path.path.segments.last().map(|segment| segment.ident.to_string()).unwrap_or_default()
+    } else {
+        String::new()
     }
 }
 
@@ -168,39 +165,32 @@ fn stage_shape(path: &str, file: &syn::File, found: &mut Vec<Found>) {
     let mut seen_struct = false;
     let mut seen_live = false;
     for item in &file.items {
-        match item {
-            syn::Item::Struct(item) if item.ident == "Stage" => {
-                seen_struct = true;
-                for field in &item.fields {
-                    if !matches!(field.vis, syn::Visibility::Inherited) {
-                        add(field.ident.as_ref().map_or(1, |ident| ident.span().start().line), "Stage の欄が外から見える (Failed を確かめずに Personality に届く)");
-                    }
-                    if type_name(&field.ty) == "bool" {
-                        add(field.ident.as_ref().map_or(1, |ident| ident.span().start().line), "Stage が終わりを真偽値で持っている。Phase (Open / Closing / Failed) で持つ");
+        if let syn::Item::Struct(item) = item && item.ident == "Stage" {
+            seen_struct = true;
+            for field in &item.fields {
+                if !matches!(field.vis, syn::Visibility::Inherited) {
+                    add(field.ident.as_ref().map_or(1, |ident| ident.span().start().line), "Stage の欄が外から見える (Failed を確かめずに Personality に届く)");
+                }
+                if type_name(&field.ty) == "bool" {
+                    add(field.ident.as_ref().map_or(1, |ident| ident.span().start().line), "Stage が終わりを真偽値で持っている。Phase (Open / Closing / Failed) で持つ");
+                }
+            }
+        } else if let syn::Item::Impl(item) = item && type_name(&item.self_ty) == "Stage" {
+            for member in &item.items {
+                let syn::ImplItem::Fn(func) = member else { continue };
+                let output = quote::ToTokens::to_token_stream(&func.sig.output).to_string();
+                let lends = output.contains("& mut P") || output.contains("&mut P");
+                let line = func.sig.ident.span().start().line;
+                if lends && func.sig.ident != "live" {
+                    add(line, "Personality への書き換えられる参照を live の他の関数が返している");
+                }
+                if func.sig.ident == "live" {
+                    seen_live = true;
+                    if !refuses_failed(&func.block) {
+                        add(line, "Stage::live が段階 Failed で None を返していない");
                     }
                 }
             }
-            syn::Item::Impl(item) if type_name(&item.self_ty) == "Stage" => {
-                for member in &item.items {
-                    let syn::ImplItem::Fn(func) = member else { continue };
-                    let output = quote::ToTokens::to_token_stream(&func.sig.output).to_string();
-                    let lends = output.contains("& mut P") || output.contains("&mut P");
-                    let line = func.sig.ident.span().start().line;
-                    if lends && func.sig.ident != "live" {
-                        add(line, "Personality への書き換えられる参照を live の他の関数が返している");
-                    }
-                    if func.sig.ident == "live" {
-                        seen_live = true;
-                        if !refuses_failed(&func.block) {
-                            add(line, "Stage::live が段階 Failed で None を返していない");
-                        }
-                    }
-                }
-            }
-            syn::Item::Const(_) | syn::Item::Enum(_) | syn::Item::ExternCrate(_) | syn::Item::Fn(_) | syn::Item::ForeignMod(_)
-                | syn::Item::Impl(_) | syn::Item::Macro(_) | syn::Item::Mod(_) | syn::Item::Static(_) | syn::Item::Struct(_)
-                | syn::Item::Trait(_) | syn::Item::TraitAlias(_) | syn::Item::Type(_) | syn::Item::Union(_) | syn::Item::Use(_)
-                | syn::Item::Verbatim(_) | _ => {}
         }
     }
     if !seen_struct || !seen_live {
@@ -216,11 +206,10 @@ fn refuses_failed(block: &syn::Block) -> bool {
     }
     impl<'ast> Visit<'ast> for Arms {
         fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-            let failed = match &arm.pat {
-                syn::Pat::TupleStruct(pat) => pat.path.segments.last().is_some_and(|last| last.ident == "Failed"),
-                syn::Pat::Const(_) | syn::Pat::Ident(_) | syn::Pat::Lit(_) | syn::Pat::Macro(_) | syn::Pat::Or(_) | syn::Pat::Paren(_)
-                    | syn::Pat::Path(_) | syn::Pat::Range(_) | syn::Pat::Reference(_) | syn::Pat::Rest(_) | syn::Pat::Slice(_)
-                    | syn::Pat::Struct(_) | syn::Pat::Tuple(_) | syn::Pat::Type(_) | syn::Pat::Verbatim(_) | syn::Pat::Wild(_) | _ => false,
+            let failed = if let syn::Pat::TupleStruct(pat) = &arm.pat {
+                pat.path.segments.last().is_some_and(|last| last.ident == "Failed")
+            } else {
+                false
             };
             let mentions = quote::ToTokens::to_token_stream(&arm.pat).to_string().contains("Failed");
             let none = matches!(&*arm.body, syn::Expr::Path(path) if path.path.is_ident("None"));

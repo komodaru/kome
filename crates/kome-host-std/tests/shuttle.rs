@@ -558,7 +558,8 @@ impl Executor for Countdown {
 /// 筋書き: worker 3 個がスレッド 4 本を実行する間に、外から譲らせる・終了させる操作が割り込み、
 /// Personality が種から決まる回の呼び出しで失敗する (失敗しない回もある)。どの進み方でも、失敗した
 /// Personality は二度と呼ばれず、worker は全て戻り (失敗を返すのは見つけた一つだけ)、実行権は全て
-/// 返り、割り込みは unhandled に残らず、検査を通る (レビュー d39ef85 §1.1)。
+/// 返り、割り込みは unhandled に残らず、検査を通る (レビュー d39ef85 §1.1)。外から後始末の取り出し
+/// (Host::take_unhandled) も割り込み、worker が全て戻った後の一度の取り出しで残りが全て出る (レビュー 40582d5 §5)。
 fn brittle() -> &'static str {
     let mut rng = thread_rng();
     let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(WORKERS)).unwrap();
@@ -578,15 +579,25 @@ fn brittle() -> &'static str {
     let meddler = {
         let (host, threads) = (host.clone(), threads.clone());
         thread::spawn(move || {
+            // 失敗の後の後始末の取り出し (Host::take_unhandled) も、worker の間に割り込む。
+            let mut taken = Vec::new();
             for (kill, at) in plan {
                 let _ = host.with(|state| if kill { state.kernel.terminate_thread(threads[at], ExitCode::new(9)) } else { state.kernel.preempt_thread(threads[at]) });
+                if let Ok(effects) = host.take_unhandled() {
+                    taken.extend(effects);
+                }
             }
+            taken
         })
     };
     host.wait_until(|state| state.personality().process_exited).unwrap();
-    meddler.join().unwrap();
+    let mut taken = meddler.join().unwrap();
     let results: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+    // worker が全て戻った後の一度の取り出しで、残りが全て出る (kome の列にも unhandled にも残らない)。
+    taken.extend(host.take_unhandled().unwrap_or_default());
+    assert!(taken.iter().all(|effect| !matches!(effect, Effect::Interrupt { .. })), "割り込みを届けずに取り出させた");
     host.with(|state| {
+        assert_eq!((state.unhandled().len(), state.kernel.pending_effects()), (0, 0), "取り出した後に頼まれた仕事が残った");
         state.kernel.audit().unwrap();
         assert_eq!(state.personality().after, 0, "失敗した Personality を呼び直した");
         assert_eq!(state.kernel.running_count(), 0, "返していない実行権がある");

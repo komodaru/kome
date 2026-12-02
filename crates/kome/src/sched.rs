@@ -423,7 +423,7 @@ impl Kernel {
     /// - 変える: self.threads, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 一度の実行につき中断の要求は一度だけ @tla(RunPermits:InterruptOnce)
-    /// - 不変: 中断の席は貸すときに予約してある @inv(FX-1) @inv(RUN-1)
+    /// - 不変: 中断の席はスレッドを作るときに予約してあり、スレッドが終わるまで持つ (貸すときには確保しない) @inv(FX-1) @inv(RUN-1)
     pub fn preempt_thread(&mut self, thread: ThreadId) -> Result<(), Error> {
         match self.threads.find(thread, &self.lineage)?.run {
             Run::Running { .. } => self.interrupt(thread),
@@ -635,7 +635,7 @@ impl Kernel {
     /// # 契約
     /// - 前: 実行権は `admit` と `stop_allowed` を通った
     /// - 拒む: 記録が食い違えば `Broken(..)`
-    /// - 後: 実行した量を足し、実行中の記録を外し、使わなかった中断の席を返し、行き先へ進める。古い世代の最後の実行なら保留を手放してプロセスを列へ戻す @test(each_stop_reason_decides_where_the_thread_goes)
+    /// - 後: 実行した量を足し、実行中の記録を外し、この実行への中断の要求がキューに残っていれば外し (席はスレッドの予約に残る)、行き先へ進める。古い世代の最後の実行なら保留を手放してプロセスを列へ戻す @test(each_stop_reason_decides_where_the_thread_goes)
     /// - 変える: self.threads, self.running, self.ready, self.seq, self.processes, self.objects, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
     /// - 失敗: 何も変えない
     /// - 不変: 実行権の数は実行中のスレッドと一致する @inv(RUN-1) @inv(MEM-3) @inv(FX-1)

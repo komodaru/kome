@@ -145,11 +145,7 @@ fn a_failed_personality_is_never_called_again() {
         };
         // 貸せるスレッドが無いので worker は眠る。眠ったことを錠の中で確かめてから失敗させる。
         until_idle(&host, 1).unwrap();
-        let failed = host.with(|state| {
-            state.kernel.terminate_thread(made[0], ExitCode::new(1)).unwrap();
-            state.kernel.terminate_thread(made[1], ExitCode::new(2)).unwrap();
-        });
-        assert_eq!(failed, Err(HostFault::Kernel(REFUSED)));
+        assert_eq!(end_two(&host, &made), Err(HostFault::Kernel(REFUSED)));
         // 眠っていた worker は起きて、残りの仕事を Personality に渡さずに戻る。
         assert_eq!(worker.join().unwrap(), Ok(()));
     });
@@ -163,23 +159,56 @@ fn a_failed_personality_is_never_called_again() {
         // 終了した二本の文脈は捨てた。生きている一本の文脈は残る。
         assert_eq!((state.contexts.len(), state.contexts.remove(made[2])), (1, Ok(Some(0))));
         state.contexts.insert(&state.kernel, made[2], 0).unwrap();
-        // 渡したのは失敗した一つだけで、残り (二本の終了を含む) は出た順に残る。
-        let left = state.take_unhandled();
-        let exited: Vec<ThreadId> = left.iter().filter_map(|effect| if let Effect::ThreadExited { thread, .. } = effect { Some(*thread) } else { None }).collect();
-        assert_eq!((state.personality().seen.len(), exited), (1, vec![made[0], made[1]]), "{left:?}");
-        assert!(state.unhandled().is_empty());
+        assert_eq!(state.personality().seen.len(), 1);
     })
     .unwrap();
+    // 渡したのは失敗した一つだけで、残り (二本の終了を含む) は出た順に残る。
+    let left = host.take_unhandled().unwrap();
+    assert_eq!(exited(&left), vec![made[0], made[1]], "{left:?}");
+    assert!(host.with(|state| state.unhandled().is_empty()).unwrap());
     // 失敗した後に出た仕事も Personality には渡さない。
     host.with(|state| state.kernel.terminate_thread(made[2], ExitCode::new(3)).unwrap()).unwrap();
+    let left = host.take_unhandled().unwrap();
+    assert!(left.iter().any(|effect| matches!(effect, Effect::ThreadExited { thread, .. } if *thread == made[2])), "{left:?}");
+    assert!(left.iter().any(|effect| matches!(effect, Effect::ProcessExited { .. })), "{left:?}");
     host.with(|state| {
         assert_eq!((state.personality().effects, state.personality().after.len(), state.contexts.len()), (1, 0, 0));
-        let left = state.take_unhandled();
-        assert!(left.iter().any(|effect| matches!(effect, Effect::ThreadExited { thread, .. } if *thread == made[2])), "{left:?}");
-        assert!(left.iter().any(|effect| matches!(effect, Effect::ProcessExited { .. })), "{left:?}");
         state.kernel.audit().unwrap();
     })
     .unwrap();
+}
+
+/// 最初の二本を終わらせる。その通知を渡された Personality が失敗する (`FailOnce { fail_effect: 1, .. }`) なら、
+/// ホストの失敗が返る。
+fn end_two(host: &Host<u32, FailOnce>, made: &[ThreadId]) -> Result<Result<(), Error>, HostFault> {
+    host.with(|state| made.iter().zip([1, 2]).try_for_each(|(thread, code)| state.kernel.terminate_thread(*thread, ExitCode::new(code)).map(drop)))
+}
+
+/// 仕事の列の中で終わったスレッドを、出た順に並べる。
+fn exited(effects: &[Effect]) -> Vec<ThreadId> {
+    effects.iter().filter_map(|effect| if let Effect::ThreadExited { thread, .. } = effect { Some(*thread) } else { None }).collect()
+}
+
+/// 失敗の直後の一度の取り出しで、処理待ちだった仕事が全て出る (レビュー 40582d5 §5)。`with` の中で取り出すと
+/// `with` の後の処理より前になり、失敗の直後は空だった。`Host::take_unhandled` は同じ錠の中で先に処理する。
+/// Personality は呼び直さず、時計も進めない。失敗していないホストでは空を返す。
+#[test]
+fn a_failed_host_hands_back_pending_effects_in_one_call() {
+    let (host, made) = failing_host(2, FailOnce { fail_effect: 1, ..FailOnce::default() }, Clock::manual(Instant::from_nanos(0))).unwrap();
+    assert_eq!(end_two(&host, &made), Err(HostFault::Kernel(REFUSED)));
+    let left = host.take_unhandled().unwrap();
+    assert_eq!(exited(&left), vec![made[0], made[1]], "{left:?}");
+    assert!(left.iter().any(|effect| matches!(effect, Effect::ProcessExited { .. })), "{left:?}");
+    assert_eq!(host.take_unhandled(), Ok(Vec::new()), "二度目は空");
+    host.with(|state| {
+        assert_eq!((state.personality().effects, state.kernel.now()), (1, Instant::from_nanos(0)));
+        assert!(state.unhandled().is_empty());
+        state.kernel.audit().unwrap();
+    })
+    .unwrap();
+    let (open, _) = failing_host(0, FailOnce::default(), Clock::manual(Instant::from_nanos(0))).unwrap();
+    assert_eq!(open.take_unhandled(), Ok(Vec::new()));
+    assert_eq!(open.with(|state| state.phase()), Ok(Phase::Open));
 }
 
 /// 失敗した後に起きた失敗も、`close` も、最初の失敗を消さない。

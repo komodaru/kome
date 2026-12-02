@@ -245,55 +245,41 @@ impl<'a> Flow<'a> {
     /// 呼んだ関数で、それは呼び出しの書き込み (`call_effects`) が「変える」から数える。ここで数えると、
     /// 失敗しても何も変えない関数 (`insert_sorted(&mut self.pages, ..)`) の失敗が書き込みの後の失敗に見える。
     fn argument(&mut self, arg: &syn::Expr, wrote: bool, contracted: bool) -> bool {
-        match arg {
-            syn::Expr::Reference(reference) if contracted && reference.mutability.is_some() => self.expr(&reference.expr, wrote, false),
-            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
-                | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_)
-                | syn::Expr::If(_) | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_)
-                | syn::Expr::Loop(_) | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::MethodCall(_) | syn::Expr::Paren(_)
-                | syn::Expr::Path(_) | syn::Expr::Range(_) | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_)
-                | syn::Expr::Return(_) | syn::Expr::Struct(_) | syn::Expr::Try(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_)
-                | syn::Expr::Unary(_) | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_)
-                | _ => self.expr(arg, wrote, false),
+        if let syn::Expr::Reference(reference) = arg
+            && contracted
+            && reference.mutability.is_some()
+        {
+            return self.expr(&reference.expr, wrote, false);
         }
+        self.expr(arg, wrote, false)
     }
 
     /// 呼び出しの受け手と引数を評価する (呼び出しそのものの書き込みは数えない)。
     pub(super) fn args_of(&mut self, expr: &syn::Expr, wrote: bool) -> bool {
-        match expr {
-            syn::Expr::MethodCall(call) => {
-                let receiver = if self.passes_through(call) {
-                    self.args_of(&call.receiver, wrote)
-                } else {
-                    self.expr(&call.receiver, wrote, false)
-                };
-                // 受け手が貸すもの (`self.bytes.get_mut(at)`) を閉包が受け取るなら、閉包の引数はその別名
-                // (`.is_some_and(|bytes| bytes.fill(0))` は `self.bytes` を変える)。
-                let lent = self.lent_source(&call.receiver);
-                let contracted = self.callee_of(expr).is_some_and(|callee| callee.contract.is_some());
-                call.args.iter().fold(receiver, |now, arg| {
-                    if let (Some(source), syn::Expr::Closure(closure)) = (&lent, arg)
-                        && let Some(first) = closure.inputs.first()
-                    {
-                        self.alias(first, source);
-                    }
-                    self.argument(arg, now, contracted)
-                })
-            }
-            syn::Expr::Call(call) => {
-                let func = self.expr(&call.func, wrote, false);
-                let contracted = self.callee_of(expr).is_some_and(|callee| callee.contract.is_some());
-                call.args.iter().fold(func, |now, arg| self.argument(arg, now, contracted))
-            }
-            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_) | syn::Expr::Const(_)
-                | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_) | syn::Expr::If(_)
-                | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_) | syn::Expr::Loop(_)
-                | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::Paren(_) | syn::Expr::Path(_) | syn::Expr::Range(_)
-                | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_)
-                | syn::Expr::Struct(_) | syn::Expr::Try(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_)
-                | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => self.expr(expr, wrote, false),
+        if let syn::Expr::MethodCall(call) = expr {
+            let receiver = if self.passes_through(call) {
+                self.args_of(&call.receiver, wrote)
+            } else {
+                self.expr(&call.receiver, wrote, false)
+            };
+            // 受け手が貸すもの (`self.bytes.get_mut(at)`) を閉包が受け取るなら、閉包の引数はその別名
+            // (`.is_some_and(|bytes| bytes.fill(0))` は `self.bytes` を変える)。
+            let lent = self.lent_source(&call.receiver);
+            let contracted = self.callee_of(expr).is_some_and(|callee| callee.contract.is_some());
+            call.args.iter().fold(receiver, |now, arg| {
+                if let (Some(source), syn::Expr::Closure(closure)) = (&lent, arg)
+                    && let Some(first) = closure.inputs.first()
+                {
+                    self.alias(first, source);
+                }
+                self.argument(arg, now, contracted)
+            })
+        } else if let syn::Expr::Call(call) = expr {
+            let func = self.expr(&call.func, wrote, false);
+            let contracted = self.callee_of(expr).is_some_and(|callee| callee.contract.is_some());
+            call.args.iter().fold(func, |now, arg| self.argument(arg, now, contracted))
+        } else {
+            self.expr(expr, wrote, false)
         }
     }
 
@@ -311,76 +297,77 @@ impl<'a> Flow<'a> {
     /// [`Flow::call_effects`] の中身: 呼び出しそのものが書き込む場所を数え、書き込んだかを返す。
     fn call_effects_inner(&mut self, expr: &syn::Expr) -> bool {
         let before = self.writes.len();
-        match expr {
-            syn::Expr::MethodCall(call) if self.passes_through(call) => {
+        if let syn::Expr::MethodCall(call) = expr {
+            if self.passes_through(call) {
                 let inner = self.call_effects(&call.receiver);
                 return inner || self.passed(call.args.iter());
             }
             // 貸すだけの呼び出しは、貸す関数の中でだけ書き込みとして数える (呼んだ側へ貸し続ける)。
-            syn::Expr::MethodCall(call) if self.lending_call(expr) && !self.func.lends && !STD_FILLS.contains(&call.method.to_string().as_str()) => {
+            if self.lending_call(expr) && !self.func.lends && !STD_FILLS.contains(&call.method.to_string().as_str()) {
                 return self.passed(call.args.iter());
             }
-            syn::Expr::MethodCall(call) => {
-                let method = call.method.to_string();
-                // 空きなら入れる (`get_or_insert`) のは、貸す関数の外では書き込みである。
-                self.lending_now = self.lending_call(expr) && (self.func.lends || !STD_FILLS.contains(&method.as_str()));
-                // 開いたファイルへの書き込みと、開き方の `open` (作る・切り詰める) は、ホストのファイルを変える。
-                let kind = self.file_kind(&call.receiver);
-                if (kind == Some(FileLocal::Handle) && FILE_WRITES.contains(&method.as_str())) || (kind == Some(FileLocal::Opener) && method == "open") {
-                    self.write_interior(Place::whole(OUTSIDE_FILES));
+            let method = call.method.to_string();
+            // 空きなら入れる (`get_or_insert`) のは、貸す関数の外では書き込みである。
+            self.lending_now = self.lending_call(expr) && (self.func.lends || !STD_FILLS.contains(&method.as_str()));
+            // 開いたファイルへの書き込みと、開き方の `open` (作る・切り詰める) は、ホストのファイルを変える。
+            let kind = self.file_kind(&call.receiver);
+            if (kind == Some(FileLocal::Handle) && FILE_WRITES.contains(&method.as_str())) || (kind == Some(FileLocal::Opener) && method == "open") {
+                self.write_interior(Place::whole(OUTSIDE_FILES));
+            }
+            let on_self = matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("self"));
+            let receiver = if on_self { self.tracked("self") } else { self.passed_root(&call.receiver) };
+            match self.callee_of(expr) {
+                Some(callee) if self.frame_places_of(callee).is_some() => {
+                    let args: Vec<(String, Option<Place>)> =
+                        callee.params.iter().zip(call.args.iter()).map(|((name, _, _), arg)| (name.clone(), self.passed_root(arg))).collect();
+                    self.callee_writes(callee, receiver, &args);
                 }
-                let on_self = matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("self"));
-                let receiver = if on_self { self.tracked("self") } else { self.passed_root(&call.receiver) };
-                match self.callee_of(expr) {
-                    Some(callee) if self.frame_places_of(callee).is_some() => {
-                        let args: Vec<(String, Option<Place>)> =
-                            callee.params.iter().zip(call.args.iter()).map(|((name, _, _), arg)| (name.clone(), self.passed_root(arg))).collect();
-                        self.callee_writes(callee, receiver, &args);
+                Some(callee) => {
+                    if let (Receiver::Unique, Some(place)) = (callee.receiver, receiver) {
+                        self.write(place);
                     }
-                    Some(callee) => {
-                        if let (Receiver::Unique, Some(place)) = (callee.receiver, receiver) {
-                            self.write(place);
+                    self.passed_to(callee, call.args.iter());
+                }
+                None => {
+                    if let Some(place) = receiver {
+                        let shared = !self.unique_base(&place.base);
+                        // 別名 (`let due = self.timers.iter_mut().min_by_key(..)?`) は場所の中の要素を指しうるので、
+                        // 場所の型ではなく、分かっていれば別名の型で読む。
+                        let alias = if let syn::Expr::Path(path) = &*call.receiver {
+                            path.path.get_ident().map(ToString::to_string).filter(|name| self.aliases.contains_key(name))
+                        } else {
+                            None
+                        };
+                        let ty = match &alias {
+                            Some(name) => self.alias_types.get(name).cloned(),
+                            None => self.expr_type(&call.receiver).or_else(|| self.type_of(&place)),
+                        };
+                        // 共有の参照の欄 (`kernel: &'a Kernel`) の上のメソッドは、内側の可変性でしか変えない。
+                        let shared = shared || (alias.is_none() && self.type_of_expr(&call.receiver).is_some_and(|ty| shared_reference(&ty)));
+                        if self.changes_receiver(ty.as_deref(), &method, shared) {
+                            if shared { self.write_interior(place) } else { self.write(place); }
                         }
-                        self.passed_to(callee, call.args.iter());
                     }
-                    None => {
-                        if let Some(place) = receiver {
-                            let shared = !self.unique_base(&place.base);
-                            // 別名 (`let due = self.timers.iter_mut().min_by_key(..)?`) は場所の中の要素を指しうるので、
-                            // 場所の型ではなく、分かっていれば別名の型で読む。
-                            let alias = if let syn::Expr::Path(path) = &*call.receiver {
-                                path.path.get_ident().map(ToString::to_string).filter(|name| self.aliases.contains_key(name))
-                            } else {
-                                None
-                            };
-                            let ty = match &alias {
-                                Some(name) => self.alias_types.get(name).cloned(),
-                                None => self.expr_type(&call.receiver).or_else(|| self.type_of(&place)),
-                            };
-                            // 共有の参照の欄 (`kernel: &'a Kernel`) の上のメソッドは、内側の可変性でしか変えない。
-                            let shared = shared || (alias.is_none() && self.type_of_expr(&call.receiver).is_some_and(|ty| shared_reference(&ty)));
-                            if self.changes_receiver(ty.as_deref(), &method, shared) {
-                                if shared { self.write_interior(place) } else { self.write(place); }
-                            }
-                        }
-                        // `.and_then(Option::take)` のように、受け手を変えるメソッドを関数として渡す。
-                        let changes = call.args.iter().any(|arg| {
-                            matches!(arg, syn::Expr::Path(path) if path.path.segments.len() > 1 && path.path.segments.last().is_some_and(|last| {
-                                let name = last.ident.to_string();
-                                STD_UNIQUE.contains(&name.as_str()) && !STD_LENDS.contains(&name.as_str())
-                            }))
-                        });
-                        if changes && let Some(place) = self.lent_source(&call.receiver).or_else(|| self.root(&call.receiver)) {
-                            self.write(place);
-                        }
-                        self.passed(call.args.iter());
+                    // `.and_then(Option::take)` のように、受け手を変えるメソッドを関数として渡す。
+                    let changes = call.args.iter().any(|arg| {
+                        matches!(arg, syn::Expr::Path(path) if path.path.segments.len() > 1 && path.path.segments.last().is_some_and(|last| {
+                            let name = last.ident.to_string();
+                            STD_UNIQUE.contains(&name.as_str()) && !STD_LENDS.contains(&name.as_str())
+                        }))
+                    });
+                    if changes && let Some(place) = self.lent_source(&call.receiver).or_else(|| self.root(&call.receiver)) {
+                        self.write(place);
                     }
+                    self.passed(call.args.iter());
                 }
             }
+        } else if let syn::Expr::Call(call) = expr {
             // 貸すだけの関数の呼び出しは、それ自身では書かない (貸す関数は自ら書かないと確かめてある)。
             // 書き込みは、貸した参照を通した代入などで根へ数える。
-            syn::Expr::Call(_) if self.lending_call(expr) && !self.func.lends => return false,
-            syn::Expr::Call(call) => match self.callee_of(expr) {
+            if self.lending_call(expr) && !self.func.lends {
+                return false;
+            }
+            match self.callee_of(expr) {
                 Some(callee) if self.frame_places_of(callee).is_some() => {
                     self.lending_now = callee.lends;
                     let roots: Vec<Option<Place>> = call.args.iter().map(|arg| self.passed_root(arg)).collect();
@@ -403,15 +390,7 @@ impl<'a> Flow<'a> {
                         self.write_interior(Place::whole(OUTSIDE_FILES));
                     }
                 }
-            },
-            syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-                | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_) | syn::Expr::Const(_)
-                | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_) | syn::Expr::If(_)
-                | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_) | syn::Expr::Loop(_)
-                | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::Paren(_) | syn::Expr::Path(_) | syn::Expr::Range(_)
-                | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_)
-                | syn::Expr::Struct(_) | syn::Expr::Try(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_)
-                | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => {}
+            }
         }
         // 貸すだけの呼び出しは、失敗の経路では書き込みとしない。
         let lent = core::mem::replace(&mut self.lending_now, false);
@@ -463,19 +442,18 @@ pub(super) fn returns(block: &syn::Block) -> bool {
 
 /// 式が必ず `return` で関数から抜けるか ([`returns`] と同じ見方)。
 pub(super) fn returns_expr(expr: &syn::Expr) -> bool {
-    match expr {
-        syn::Expr::Return(_) => true,
-        syn::Expr::Block(block) => returns(&block.block),
-        syn::Expr::Paren(inner) => returns_expr(&inner.expr),
-        syn::Expr::Macro(mac) => mac.mac.path.segments.last().is_some_and(|last| matches!(last.ident.to_string().as_str(), "panic" | "unreachable")),
-        syn::Expr::If(node) => returns(&node.then_branch) && node.else_branch.as_ref().is_some_and(|(_, other)| returns_expr(other)),
-        syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-            | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_) | syn::Expr::Const(_)
-            | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_) | syn::Expr::Index(_)
-            | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_) | syn::Expr::Loop(_) | syn::Expr::Match(_)
-            | syn::Expr::MethodCall(_) | syn::Expr::Path(_) | syn::Expr::Range(_) | syn::Expr::RawAddr(_) | syn::Expr::Reference(_)
-            | syn::Expr::Repeat(_) | syn::Expr::Struct(_) | syn::Expr::Try(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_)
-            | syn::Expr::Unary(_) | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => false,
+    if let syn::Expr::Return(_) = expr {
+        true
+    } else if let syn::Expr::Block(block) = expr {
+        returns(&block.block)
+    } else if let syn::Expr::Paren(inner) = expr {
+        returns_expr(&inner.expr)
+    } else if let syn::Expr::Macro(mac) = expr {
+        mac.mac.path.segments.last().is_some_and(|last| matches!(last.ident.to_string().as_str(), "panic" | "unreachable"))
+    } else if let syn::Expr::If(node) = expr {
+        returns(&node.then_branch) && node.else_branch.as_ref().is_some_and(|(_, other)| returns_expr(other))
+    } else {
+        false
     }
 }
 
@@ -509,18 +487,14 @@ pub(super) fn frame_of(func: &Func) -> Option<&Clause> {
 }
 
 pub(super) fn is_base(expr: &syn::Expr) -> bool {
-    match expr {
-        syn::Expr::Path(path) => path.path.get_ident().is_some(),
-        syn::Expr::Paren(inner) => is_base(&inner.expr),
-        syn::Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => is_base(&unary.expr),
-        syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
-            | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
-            | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::Field(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_)
-            | syn::Expr::If(_) | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_)
-            | syn::Expr::Loop(_) | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::MethodCall(_) | syn::Expr::Range(_)
-            | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_)
-            | syn::Expr::Struct(_) | syn::Expr::Try(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_)
-            | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => false,
+    if let syn::Expr::Path(path) = expr {
+        path.path.get_ident().is_some()
+    } else if let syn::Expr::Paren(inner) = expr {
+        is_base(&inner.expr)
+    } else if let syn::Expr::Unary(unary) = expr {
+        matches!(unary.op, syn::UnOp::Deref(_)) && is_base(&unary.expr)
+    } else {
+        false
     }
 }
 

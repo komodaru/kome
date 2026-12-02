@@ -612,7 +612,14 @@ pub struct Setting<'a> {
     pub demands: Demands<'a>,
     /// 操作ごとの変える範囲の検査が見るメソッド (`@frame`)。
     pub frames: Frames<'a>,
+    /// 範囲の外の、呼び先として契約を読むだけのファイル (パスと中身)。ここの関数は確かめない。範囲の関数が
+    /// それを呼んだときの「拒む」「失敗」「変える」を、その契約から読む (sake が kome の操作を呼ぶ所)。
+    pub library: &'a [(&'a str, &'a str)],
 }
+
+/// kome の本体の全てのソース (`crates/kome/src/*.rs`)。kome を呼ぶ側 (sake) が [`Setting::library`] に渡す。
+/// build.rs がディレクトリから作る (ファイルを足しても一覧を手で直さない)。
+pub const KOME_LIBRARY: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/kome_library.rs"));
 
 /// 操作ごとの変える範囲の検査 (`@frame`) が見る型と、そのメソッド。
 #[derive(Debug, Clone, Copy)]
