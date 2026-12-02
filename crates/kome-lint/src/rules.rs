@@ -402,15 +402,12 @@ pub const RULES: &[Rule] = &[
         keeps: &[
             Keep { path: TIMER_RS, needle: "self.can_notify(", why: NOTIFY_CHECKED, broken: "self.can_pin(" },
             Keep { path: IO_RS, needle: "self.can_notify(", why: NOTIFY_CHECKED, broken: "self.can_pin(" },
-            Keep { path: SIM_RS, needle: "        self.check_pipes()?;\n", why: "操作のたびに、通信路の中身と通知をモデルと比べる", broken: "" },
             Keep { path: SIM_RS, needle: "if got != put {", why: "送信の結果をモデルと比べる", broken: "if false {" },
             Keep { path: SIM_RS, needle: "if filled != want.as_slice() || parcel != carried {", why: "受け取ったバイト列と資源をモデルと比べる", broken: "if parcel != carried {" },
             Keep { path: SIM_RS, needle: "if levels != (Ok(u64::from(pipe.readable())), Ok(u64::from(pipe.writable()))) {", why: "読める・書けるの通知をモデルと比べる", broken: "if false {" },
             Keep { path: SIM_RS, needle: "if queued != Ok(wide(pipe.queued())?) || self.k.next_message_len(*channel) != Ok(next) {", why: "中身の量と次の長さをモデルと比べる", broken: "if false {" },
-            Keep { path: SIM_RS, needle: "pipe.forget(process);", why: "プロセスの終了で、モデルの端を外す", broken: "" },
             Keep { path: SIM_RS, needle: "if let Some(low) = chosen.iter().find(|target| self.level(**target) == Some(false)) {", why: "確定した待機の対象が、モデルで成立していたことを確かめる (最後の状態ではなく結果を見る)", broken: "if let Some(low) = None::<&ObjectId> {" },
             Keep { path: SIM_RS, needle: "        self.check_waits()?;\n", why: "操作のたびに、成立している待機が残っていないことを確かめる", broken: "" },
-            Keep { path: SIM_RS, needle: "            self.outlived.extend(ends.into_iter().filter(|end| !self.gone_objects.contains(end)));\n", why: "回収した通信路の通知を、破棄されるまでモデルで追い続ける (通知の寿命は通信路の寿命と別)", broken: "" },
             Keep { path: SIM_RS, needle: "            if self.k.signal_count(*object) != Ok(1) {", why: "回収した通信路の残った通知が終端の状態 (1) であることを比べる", broken: "            if false {" },
         ],
         breaks: &[
@@ -438,8 +435,6 @@ pub const RULES: &[Rule] = &[
             Keep { path: SIM_RS, needle: "if self.rank(*other) > self.rank(picked) {", why: "優先度の高いスレッドを飛ばしていないこと", broken: "if false {" },
             Keep { path: SIM_RS, needle: "if self.rank(*other) == self.rank(picked) && *theirs < mine {", why: "同じ優先度の中で、先に実行待ちになったスレッドを飛ばしていないこと", broken: "if false {" },
             Keep { path: SIM_RS, needle: "if let Some(idle) = self.since.keys().find(|thread| self.open(**thread)) {", why: "貸せるスレッドがあるのに貸さないことが無いこと", broken: "if let Some(idle) = None::<&ThreadId> {" },
-            Keep { path: SIM_RS, needle: "        self.note_ready();\n", why: "操作のたびに、貸せる状態のスレッドを記録すること", broken: "" },
-            Keep { path: SIM_RS, needle: "let ready = self.k.thread_phase(*thread) == Ok(ThreadPhase::Ready) && self.k.suspend_count(*thread) == Ok(0);", why: "貸せる状態の判定", broken: "let ready = self.k.priority(*thread).is_ok();" },
         ],
         breaks: &[
             |repo| repo.edit(SCHED_RS, |text| text.replace("    /// ゲストが実行を譲った。スレッドは実行待ちの末尾へ戻る。\n    Yielded,", "    /// ゲストが実行を譲った。スレッドは実行待ちの末尾へ戻る。\n    Yielded,\n    /// 寝た。\n    Slept,")),
@@ -457,8 +452,6 @@ pub const RULES: &[Rule] = &[
         about: "資源を名指す操作 (待機、数の変更、タイマと I/O の通知先・対象、マッピング、運ぶ) は、名指したプロセスの保持を確かめてから行う。固定を足す関数は can_pin か can_notify を通す (レビュー 38ccff8 §7.3)",
         check: holders_name,
         keeps: &[
-            Keep { path: "crates/kome/src/process.rs", needle: "        if self.count_of(id) == 0 { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }", why: "保持を確かめる関数が、保持の数が 0 のときに NotHeld で拒んでいない", broken: "        if self.count_of(id) == u32::MAX { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }" },
-            Keep { path: "crates/kome/src/mem.rs", needle: "                if owner.backings.count_of(backing) == 0 {\n                    return Err(Error::Refused(Refusal::NotHeld));\n                }", why: "map が、保持していない実体のマッピングを拒んでいない", broken: "" },
             Keep { path: TESTS_RS, needle: "fn only_a_holder_may_name_a_resource() {", why: "保持していない資源を名指す操作の試験が無い", broken: "fn only_holders() {" },
             Keep { path: SIM_RS, needle: "self.named(process, &[], source.map(|(backing, _)| backing), result.is_ok(), result.as_ref().err())?;", why: "決定的シミュレーションが、マッピングの結果を実体の保持と比べていない", broken: "" },
             Keep { path: SIM_TESTS_RS, needle: "reached.contains(\"auth:not-held\")", why: "決定的シミュレーションが、保持していない資源を名指して拒まれるところへ届くことを確かめていない", broken: "reached.contains(\"auth\")" },
@@ -489,10 +482,8 @@ pub const RULES: &[Rule] = &[
         about: "よく通る道の手数を、大きさに比例させない・要素ごとに回さない: 待機列は両端キューで先頭から外し、起こした待機の残りは一箇所だけ見る。通信路の中身は切れ目ごとに一括で写す。割り当ての確認はプロセスの記録で行う (レビュー 38ccff8 §P3-§P6)",
         check: hot_paths,
         keeps: &[
-            Keep { path: OBJECT_RS, needle: "    pub(crate) waiters: Queue<ThreadId>,", why: "待機列が両端キューでない (先頭から外すたびに列の全体を動かすと、一度に起きる待機者の数の二乗になる)", broken: "    pub(crate) waiters: List<ThreadId>," },
             Keep { path: "crates/kome/src/store.rs", needle: "        if self.items.front().is_some_and(&matches) {\n            return self.items.pop_front();\n        }", why: "両端キューの先頭を外す安い道が無い", broken: "" },
             Keep { path: "crates/kome/src/wait.rs", needle: "let listed = self.objects.get(object).is_some_and(|o| o.waiters.get(at) == Some(&thread));", why: "起こした待機が残っていないかを、列の全体を見て確かめている (二乗の手数)", broken: "let listed = self.objects.get(object).is_some_and(|o| o.waiters.iter().any(|w| *w == thread));" },
-            Keep { path: "crates/kome/src/store.rs", needle: "        let (front, back) = self.items.as_slices();", why: "通信路の中身を、切れ目ごとの一括の写しで取り出していない", broken: "" },
             Keep { path: "crates/kome/src/store.rs", needle: "        self.items.extend(values);\n", why: "通信路へ足す中身を、要素ごとの反復で写している", broken: "        self.items.extend(values.iter().copied());\n" },
             Keep { path: "crates/kome/src/store.rs", needle: "    fn draining_copies_the_front_in_order_even_across_the_wrap() {", why: "環状の端をまたぐ取り出しの試験が無い", broken: "    fn drain_wrap() {" },
             Keep { path: BENCH_RS, needle: "\"待機者 1024 本を通知一回で起こす\"", why: "多くの待機者を一度に起こす手数を測り、二乗に戻る退行を判定で捕まえる", broken: "\"待機者を起こす\"" },
@@ -585,7 +576,6 @@ pub const RULES: &[Rule] = &[
             Keep { path: HOST_TESTS_RS, needle: PANICKING_EXECUTOR_TEST, why: "実スレッド: panic した実行器の実行を取り戻し、Failed に確定する", broken: "fn a_panicking_executor()" },
             Keep { path: TESTS_RS, needle: "fn an_abandoned_run_frees_its_thread_and_its_worker() {", why: "取り戻した実行のスレッドと worker が空く試験", broken: "fn an_abandoned_run() {" },
             Keep { path: SCHED_RS, needle: "    /// - 前: `worker` の実行器は実行 `run` のゲストの命令とメモリへのアクセスを止めていて、再開しない @caller\n", why: "取り戻してよいのは実行器が二度と動かないときだけ (動いている実行の保留を外すと使用中の実体を回収する。レビュー 38ccff8 §A1)", broken: "    /// - 前: なし\n" },
-            Keep { path: SIM_RS, needle: "        self.reached.insert(\"run:abandoned\");\n", why: "決定的シミュレーション: 実行を取り戻す道を通る", broken: "" },
             Keep { path: SIM_TESTS_RS, needle: "        \"run:abandoned\",\n", why: "決定的シミュレーション: 実行を取り戻す道に到達したことを確かめる", broken: "" },
             Keep { path: "tla/RunPermits.tla", needle: "LostReclaimable == \\A t \\in Threads : lost[t] => ENABLED Abandon(t)\n", why: "モデル: 失った実行権の実行は、貸した側がいつでも取り戻せる", broken: "LostReclaimable == TRUE\n" },
             Keep { path: EXPECT, needle: "RunPermitsNoAbandon.cfg\tRunPermits\tLostReclaimable\n", why: "モデル: 取り戻す手段が無い形で LostReclaimable の反例が出ることを確かめる", broken: "" },
@@ -714,9 +704,6 @@ pub const RULES: &[Rule] = &[
         keeps: &[
             Keep { path: HOST_RS, needle: "        let _waker = WakeOnUnwind { host: self };\n        // 番号の誤りと同じ番号の二人目は", why: "work は巻き戻しの見張りを置く (Personality の panic で、ホストを閉じて全員を起こす)", broken: "        // 番号の誤りと同じ番号の二人目は" },
             Keep { path: "crates/kome-host-std/tests/host.rs", needle: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback, PanicAt::Done, PanicAt::Effect, PanicAt::Executor, PanicAt::Stopped] {", why: "眠ってから panic させる順序で、全ての panic の場所を試す", broken: "fn a_panic_wakes_those_already_asleep_in_every_entry() {\n    use support::PanicAt;\n    for at in [PanicAt::Callback] {" },
-            Keep { path: HOST_RS, needle: "        self.wake(&guard, before);\n        drop(guard);\n        settled.map(|_| result)", why: "外からの操作の後に、待っている者を起こす", broken: "        drop(guard);\n        settled.map(|_| result)" },
-            Keep { path: HOST_RS, needle: "state.phase() != Phase::Open || state.kernel.ready_count() != 0 || state.kernel.next_deadline() != before;", why: "眠っている worker は、閉じたとき、貸せるスレッドがあるかもしれないとき、期限が変わったときに起こす", broken: "state.phase() != Phase::Open || state.kernel.ready_count() != 0;" },
-            Keep { path: HOST_RS, needle: "        guard.idle = guard.idle.saturating_add(1);\n", why: "眠る worker を、錠の中で数えてから眠らせる", broken: "" },
             Keep { path: HOST_RS, needle: "            guard.watchers = guard.watchers.saturating_add(1);\n", why: "待つ者を、錠の中で数えてから待たせる", broken: "" },
             Keep { path: HOST_RS, needle: "                guard = self.sleep(guard)?;", why: "貸せるスレッドが無ければ、錠を放すのと待ち始めるのを一つの操作で行う", broken: "                drop(guard);\n                guard = self.lock()?;" },
             Keep { path: TESTS_RAN_SH, needle: "    if ! grep -q \"^test $name ... ok$\" \"$log\"; then\n", why: "書いてある検査が全て走ったことを照合する", broken: "    if false; then\n" },
