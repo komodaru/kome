@@ -12,4 +12,4 @@ ready	create_thread (スレッドの数ぶん)	continue_thread、unsuspend_threa
 free	資源を作る全ての操作 (表のスロットの数ぶん)	資源を取り除く全ての操作 (解放、終了、回収)	表が、取り除いた番号を戻すための容量を持っていない
 limbo	unmap (外す実体つきマッピングの数ぶん)	unmap	同じ操作
 bytes	create_channel (通信路の容量ぶん)	send	通信路が、容量ぶんの記憶域を持っていない
-frames	create_channel (メッセージの数の上限ぶん)	send	通信路が、容量ぶんの記憶域を持っていない
+frames	create_channel (メッセージの数の上限ぶん、一つにつき FRAME_BYTES を通信路のバイト数に数える)	send	通信路が、容量ぶんの記憶域を持っていない

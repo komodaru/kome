@@ -9,7 +9,7 @@ use crate::effect::Effect;
 use crate::error::Invariant;
 use crate::id::{BackingId, ObjectId, ProcessId};
 use crate::io::IoState;
-use crate::ipc::Parcel;
+use crate::ipc::{ChannelSpec, Parcel};
 use crate::kernel::{Due, Kernel};
 use crate::mem::MapSource;
 use crate::addr::Prot;
@@ -242,7 +242,7 @@ impl Kernel {
             }
             for (_, channel) in self.channels.iter() {
                 if channel.owner == id {
-                    recount.channel_bytes = recount.channel_bytes.saturating_add(channel.capacity);
+                    recount.channel_bytes = recount.channel_bytes.saturating_add(channel.footprint);
                 }
             }
             ensure(process.charged == recount, Invariant::ProcessTree, "プロセスが作った資源の量の記録が、表から数え直した値と合わない")?;
@@ -609,7 +609,9 @@ impl Kernel {
                 Invariant::ChannelKept,
                 "通信路の通知の数が中身と一致しない",
             )?;
-            bytes = bytes.saturating_add(channel.capacity);
+            let records = u64::try_from(channel.frame_limit()).unwrap_or(u64::MAX).saturating_mul(ChannelSpec::FRAME_BYTES);
+            ensure(channel.footprint == channel.capacity.saturating_add(records), Invariant::ChannelKept, "通信路の記憶域のバイト数が、中身とメッセージの記録の合計と一致しない")?;
+            bytes = bytes.saturating_add(channel.footprint);
         }
         ensure(
             bytes == self.channel_bytes && bytes <= self.limits.channel_bytes(),

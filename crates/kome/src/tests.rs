@@ -2428,6 +2428,7 @@ fn audit_names_every_violation_it_can_report() {
                     k.objects.get_mut(writable).unwrap().driven = false;
                 }),
             ),
+            ("通信路の記憶域のバイト数が、中身とメッセージの記録の合計と一致しない", piped(|k, _, c| k.channels.get_mut(c).unwrap().footprint -= 1)),
             ("通信路が持てるバイト数の合計が一致しない", piped(|k, _, _| k.channel_bytes += 1)),
             ("通信路が持てるバイト数の合計が一致しない", piped(|k, _, _| k.limits = k.limits.with_channel_bytes(1))),
             ("通信路が、容量ぶんの記憶域を持っていない", piped(|k, _, c| k.channels.get_mut(c).unwrap().frames.corrupt_capacity())),
@@ -2839,23 +2840,53 @@ fn process_exit_wakes_those_waiting_on_retained_notifications() {
 
 #[test]
 fn channels_are_bounded_by_the_limits() {
-    let mut k = kernel_with(Limits::DEFAULT.with_channels(2).with_channel_bytes(24));
+    // メッセージの列 2 通 × 8 バイトは、中身 16 バイトと記録 2 × 32 バイトで 80 バイト。流れの 8 バイトと合わせて上限ちょうど。
+    let mut k = kernel_with(Limits::DEFAULT.with_channels(2).with_channel_bytes(88));
     let (p, _) = process(&mut k);
     for bad in [ChannelSpec::messages(0).each_up_to(8), ChannelSpec::stream(0)] {
         assert_eq!(k.create_channel(p, bad), Err(Error::Refused(Refusal::BadChannelSpec)));
     }
     let before = k.snapshot().unwrap();
-    assert_eq!(k.create_channel(p, ChannelSpec::stream(25)), Err(Error::Exhausted(Resource::ChannelBytes)));
-    assert_eq!(k.create_channel(p, ChannelSpec::messages(5).each_up_to(5)), Err(Error::Exhausted(Resource::ChannelBytes)));
+    assert_eq!(k.create_channel(p, ChannelSpec::stream(89)), Err(Error::Exhausted(Resource::ChannelBytes)));
+    assert_eq!(k.create_channel(p, ChannelSpec::messages(3).each_up_to(0)), Err(Error::Exhausted(Resource::ChannelBytes)));
     assert_eq!(k, before);
     let first = ok!(k, k.create_channel(p, ChannelSpec::messages(2).each_up_to(8))).channel();
     ok!(k, k.create_channel(p, ChannelSpec::stream(8)));
     assert_eq!(k.create_channel(p, ChannelSpec::stream(1)), Err(Error::Exhausted(Resource::ChannelBytes)));
-    assert_eq!(k.create_channel(p, ChannelSpec::messages(1).each_up_to(0)), Err(Error::Exhausted(Resource::Channels)));
     // 回収すると、数もバイト数も戻る。
     ok!(k, k.release_channel(p, first, End::Send));
     ok!(k, k.release_channel(p, first, End::Receive));
-    ok!(k, k.create_channel(p, ChannelSpec::stream(16)));
+    ok!(k, k.create_channel(p, ChannelSpec::stream(40)));
+    assert_eq!(k.create_channel(p, ChannelSpec::messages(1).each_up_to(0)), Err(Error::Exhausted(Resource::Channels)));
+}
+
+/// レビュー 538391c §S1: 長さ 0 のメッセージの列も、一通ごとの記録を上限と割り当てに数える。
+#[test]
+fn the_frame_records_of_a_channel_count_against_its_limits() {
+    let frame = ChannelSpec::FRAME_BYTES;
+    let mut k = kernel_with(Limits::DEFAULT.with_channel_bytes(8 * frame + 4));
+    let (p, _) = process(&mut k);
+    ok!(k, k.set_quota(p, Quota::UNLIMITED.with_channel_bytes(0)));
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.create_channel(p, ChannelSpec::messages(1).each_up_to(0)).map(|made| made.channel()), Err(Error::Exhausted(Resource::ChannelBytes)));
+    assert_eq!(k.create_channel(p, ChannelSpec::messages(u32::MAX).each_up_to(0)).map(|made| made.channel()), Err(Error::Exhausted(Resource::ChannelBytes)));
+    assert_eq!(k, before);
+    ok!(k, k.set_quota(p, Quota::UNLIMITED.with_channel_bytes(4 * frame + 4)));
+    assert_eq!(k.create_channel(p, ChannelSpec::messages(5).each_up_to(0)).map(|made| made.channel()), Err(Error::Exhausted(Resource::ChannelBytes)));
+    let made = ok!(k, k.create_channel(p, ChannelSpec::messages(4).each_up_to(1)));
+    k.audit().unwrap();
+    // 割り当ては使い切った。全体の上限の残り (4 通ぶん) も、別のプロセスが記録だけで使い切れる。
+    let (q, _) = process(&mut k);
+    assert_eq!(k.create_channel(q, ChannelSpec::messages(4).each_up_to(1)).map(|made| made.channel()), Err(Error::Exhausted(Resource::ChannelBytes)));
+    let other = ok!(k, k.create_channel(q, ChannelSpec::messages(4).each_up_to(0)));
+    k.audit().unwrap();
+    // 回収すると記録の分も戻る。
+    ok!(k, k.release_channel(p, made.channel(), End::Send));
+    ok!(k, k.release_channel(p, made.channel(), End::Receive));
+    ok!(k, k.release_channel(q, other.channel(), End::Send));
+    ok!(k, k.release_channel(q, other.channel(), End::Receive));
+    assert_eq!(k.channel_bytes, 0);
+    k.audit().unwrap();
 }
 
 #[test]

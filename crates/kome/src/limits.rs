@@ -132,7 +132,7 @@ limits! {
     ios / with_ios: u32 = 1024;
     /// 通信路の数。
     channels / with_channels: u32 = 1024;
-    /// 通信路が持てるバイト数の合計。
+    /// 通信路が持つ記憶域のバイト数の合計 (中身のバイトと、メッセージ一通ごとの記録 [`crate::ChannelSpec::FRAME_BYTES`])。
     channel_bytes / with_channel_bytes: u64 = 1 << 26;
     /// 同時に実行権を持てる worker の数。
     workers / with_workers: u32 = 1;

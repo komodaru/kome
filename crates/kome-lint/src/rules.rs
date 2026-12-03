@@ -26,6 +26,7 @@ const CONTRACTS_MD: &str = "docs/contracts.md";
 const PAGES_RS: &str = "crates/kome-testkit/src/pages.rs";
 const PIPES_RS: &str = "crates/kome-testkit/src/pipes.rs";
 const IPC_RS: &str = "crates/kome/src/ipc.rs";
+const AUDIT_RS: &str = "crates/kome/src/audit.rs";
 const OBJECT_RS: &str = "crates/kome/src/object.rs";
 const BACKEND_RS: &str = "crates/kome/src/backend.rs";
 const HOST_RS: &str = "crates/kome-host-std/src/lib.rs";
@@ -430,6 +431,22 @@ pub const RULES: &[Rule] = &[
             |repo| repo.append(PIPES_RS, "fn sized(spec: kome::ChannelSpec) -> kome::ChannelSpec { spec }"),
             |repo| repo.edit(OBJECT_RS, |text| text.replacen("        if entry.driven {\n            return Err(Error::Refused(Refusal::DrivenObject));\n        }\n", "", 1)),
             |repo| repo.append(KERNEL_RS, "fn forced(kernel: &mut Kernel, object: crate::id::ObjectId) {\n    if let Some(entry) = kernel.objects.get_mut(object) {\n        entry.driven = false;\n    }\n}"),
+        ],
+    },
+    Rule {
+        id: "channel-footprint",
+        about: "通信路の上限と割り当ては、中身のバイトだけでなくメッセージ一通ごとの記録も数える (レビュー 538391c §S1)",
+        check: channel_footprint,
+        keeps: &[
+            Keep { path: IPC_RS, needle: "let records = u64::from(count).checked_mul(ChannelSpec::FRAME_BYTES)?;", why: "メッセージの列の記憶域に、数の上限ぶんの記録を足す", broken: "let records = 0u64;" },
+            Keep { path: IPC_RS, needle: "const _: () = assert!(core::mem::size_of::<Frame>() == 32 && ChannelSpec::FRAME_BYTES == 32);", why: "数える記録の大きさが、実際の記録の型の大きさと一致する", broken: "" },
+            Keep { path: AUDIT_RS, needle: "ensure(channel.footprint == channel.capacity.saturating_add(records), Invariant::ChannelKept,", why: "監査が、通信路の記憶域を中身と記録から数え直す", broken: "ensure(true, Invariant::ChannelKept," },
+            Keep { path: TESTS_RS, needle: "fn the_frame_records_of_a_channel_count_against_its_limits() {", why: "長さ 0 のメッセージの列が、割り当て 0 のプロセスで作れない", broken: "fn frame_records() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(IPC_RS, |text| text.replacen(".checked_add(footprint)", ".checked_add(capacity)", 1)),
+            |repo| repo.edit(IPC_RS, |text| text.replace("owner.charged.channel_bytes.checked_add(footprint)", "owner.charged.channel_bytes.checked_add(capacity)")),
+            |repo| repo.edit(AUDIT_RS, |text| text.replace("bytes.saturating_add(channel.footprint)", "bytes.saturating_add(channel.capacity)")),
         ],
     },
     Rule {
@@ -1337,6 +1354,19 @@ fn no_build_artifacts(repo: &Repo, report: &mut Report) {
         let generated = path.ends_with(".d") && (path.contains("/out/") || path.contains("/deps/"));
         if top.starts_with("target") || BUILD_MARKS.iter().any(|mark| path.contains(mark)) || generated {
             report.add(path, 1, "ビルドの成果物はリポジトリに置かない (消して、.gitignore の /target*/ で外す)");
+        }
+    }
+}
+
+/// 通信路の上限と割り当てに、中身のバイト数 (`capacity`) だけを足し引きしている箇所。
+fn channel_footprint(repo: &Repo, report: &mut Report) {
+    for (path, wrong) in [
+        (IPC_RS, ".checked_add(capacity)"),
+        (IPC_RS, ".checked_sub(capacity)"),
+        (AUDIT_RS, ".saturating_add(channel.capacity)"),
+    ] {
+        if repo.text(path).contains(wrong) {
+            report.add_at(repo, path, wrong, "通信路の上限と割り当てには、中身とメッセージの記録を合わせた記憶域 (footprint) を数える");
         }
     }
 }
@@ -3096,10 +3126,10 @@ fn process_quota(repo: &Repo, report: &mut Report) {
         ("crates/kome/src/mem.rs", "total <= owner.quota.mapped_bytes()", "map が、実体つきのバイト数の割り当てを見ていない"),
         (TIMER_RS, "let charged = owner.charged.timers.checked_add(1).filter(|charged| *charged <= owner.quota.timers());", "create_timer が、タイマの数の割り当てを見ていない (レビュー 38ccff8 §S1)"),
         ("crates/kome/src/mem.rs", "let charged = owner.charged.backing_bytes.checked_add(len).filter(|charged| *charged <= owner.quota.backing_bytes());", "create_backing が、作った実体の長さの割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
-        (IPC_RS, "let charged = owner.charged.channel_bytes.checked_add(capacity).filter(|charged| *charged <= owner.quota.channel_bytes());", "create_channel が、作った通信路の容量の割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
+        (IPC_RS, "let charged = owner.charged.channel_bytes.checked_add(footprint).filter(|charged| *charged <= owner.quota.channel_bytes());", "create_channel が、作った通信路の容量の割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
         (TIMER_RS, "maker.charged.timers = maker.charged.timers.checked_sub(1)", "タイマを消すときに、作ったプロセスの記録から引いていない"),
         ("crates/kome/src/mem.rs", BACKING_UNCHARGED, "実体を回収するときに、作ったプロセスの記録から引いていない"),
-        (IPC_RS, "maker.charged.channel_bytes = maker.charged.channel_bytes.checked_sub(capacity)", "通信路を回収するときに、作ったプロセスの記録から引いていない"),
+        (IPC_RS, "maker.charged.channel_bytes = maker.charged.channel_bytes.checked_sub(footprint)", "通信路を回収するときに、作ったプロセスの記録から引いていない"),
         ("crates/kome/src/audit.rs", CHARGED_AUDITED, "監査が、プロセスが作った資源の量の記録を、表から数え直した値と比べていない"),
         (TESTS_RS, "fn a_quota_bounds_the_timers_and_bytes_a_process_creates() {", "タイマ・実体の長さ・通信路の容量の割り当ての試験が無い"),
         ("crates/kome/src/audit.rs", "space.backed == space.count_mapped_bytes()", "監査が、空間の持つ実体つきのバイト数を、表から数え直した値と比べていない"),

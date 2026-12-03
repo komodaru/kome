@@ -48,7 +48,8 @@ pub fn limits() -> Limits {
         .with_wait_targets(3)
         .with_holdings(8)
         .with_channels(3)
-        .with_channel_bytes(16)
+        // メッセージ一通の記録 (ChannelSpec::FRAME_BYTES) も数えるので、メッセージの列が二つほど入る大きさ。
+        .with_channel_bytes(80)
         .with_quantum(Budget::new(10))
         // advance が途中で区切って返る経路を通すため、目安を小さくする。
         .with_advance_batch(NonZeroU32::MIN.saturating_add(1))
@@ -1767,7 +1768,8 @@ impl Sim {
                 };
                 let capacity = match shape {
                     Some(Shape::Stream(bytes)) => wide(bytes)?,
-                    Some(Shape::Messages(count, max_len)) => wide(count)?.saturating_mul(wide(max_len)?),
+                    // メッセージの列は、中身に加えて一通ごとの記録を数える (レビュー 538391c §S1)。
+                    Some(Shape::Messages(count, max_len)) => wide(count)?.saturating_mul(wide(max_len)?.saturating_add(ChannelSpec::FRAME_BYTES)),
                     None => 0,
                 };
                 let mine = self.channel_owner.values().filter(|(owner, _)| *owner == process).fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
@@ -1972,7 +1974,7 @@ impl Sim {
                 };
                 let channel_bytes = match r.below(3) {
                     0 => 4,
-                    1 => 8,
+                    1 => 40,
                     _ => u64::MAX,
                 };
                 let quota = Quota::UNLIMITED

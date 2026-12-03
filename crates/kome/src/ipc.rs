@@ -124,18 +124,26 @@ impl ChannelSpec {
         }
     }
 
-    /// 持てるメッセージの数と、持てるバイト数。
+    /// メッセージ一通ごとに通信路が持つ記録 (長さと運ぶ資源) のバイト数。メッセージの列は、中身のバイトに
+    /// 加えて、数の上限ぶんのこの記録を作るときに確保する。上限 ([`crate::Limits::channel_bytes`]) と
+    /// 割り当て ([`crate::Quota::channel_bytes`]) はこの分も数える (レビュー 538391c §S1)。
+    pub const FRAME_BYTES: u64 = 32;
+
+    /// 持てるメッセージの数、持てる中身のバイト数、上限と割り当てに数える記憶域のバイト数
+    /// (中身のバイト数に、メッセージの数 × [`ChannelSpec::FRAME_BYTES`] を足したもの)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: メッセージの数が 0 か、流れのバイト数が 0 か、合計が `u64` を超えれば `None`。メッセージの長さの上限が 0 (容量 0 バイト) なら拒まない @test(a_channel_of_empty_messages_holds_only_their_count)
-    /// - 後: 持てるメッセージの数と、持てるバイト数 @test(channels_are_bounded_by_the_limits)
-    pub(crate) fn sizes(self) -> Option<(u32, u64)> {
+    /// - 拒む: メッセージの数が 0 か、流れのバイト数が 0 か、合計が `u64` を超えれば `None`。メッセージの長さの上限が 0 (中身 0 バイト) なら拒まない @test(a_channel_of_empty_messages_holds_only_their_count)
+    /// - 後: 持てるメッセージの数、持てる中身のバイト数、記憶域のバイト数。記憶域はメッセージの記録を含むので、長さ 0 のメッセージでも数の分だけ増える @test(channels_are_bounded_by_the_limits) @test(the_frame_records_of_a_channel_count_against_its_limits)
+    pub(crate) fn sizes(self) -> Option<(u32, u64, u64)> {
         match self.framing {
             Framing::Messages { count, max_len } if count != 0 => {
-                Some((count, u64::from(count).checked_mul(u64::from(max_len))?))
+                let capacity = u64::from(count).checked_mul(u64::from(max_len))?;
+                let records = u64::from(count).checked_mul(ChannelSpec::FRAME_BYTES)?;
+                Some((count, capacity, capacity.checked_add(records)?))
             }
-            Framing::Stream { bytes } if bytes != 0 => Some((0, u64::from(bytes))),
+            Framing::Stream { bytes } if bytes != 0 => Some((0, u64::from(bytes), u64::from(bytes))),
             Framing::Messages { .. } | Framing::Stream { .. } => None,
         }
     }
@@ -223,6 +231,9 @@ pub(crate) struct Frame {
     pub(crate) parcel: Option<Parcel>,
 }
 
+// 一通の記録の大きさを、上限に数える値と一致させる (型を変えたら数える値も見直す)。
+const _: () = assert!(core::mem::size_of::<Frame>() == 32 && ChannelSpec::FRAME_BYTES == 32);
+
 plain_try_clone!(Frame, u8);
 
 impl TryClone for Channel {
@@ -231,11 +242,12 @@ impl TryClone for Channel {
     /// - 拒む: 中身を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 等しい写し @test(a_restored_state_carries_the_channel_content)
     fn try_clone(&self) -> Result<Channel, Error> {
-        let Channel { spec, owner, capacity, bytes, frames, senders, receivers, readable, writable } = self;
+        let Channel { spec, owner, capacity, footprint, bytes, frames, senders, receivers, readable, writable } = self;
         Ok(Channel {
             spec: *spec,
             owner: *owner,
             capacity: *capacity,
+            footprint: *footprint,
             bytes: bytes.try_clone()?,
             frames: frames.try_clone()?,
             senders: *senders,
@@ -251,8 +263,10 @@ pub(crate) struct Channel {
     spec: ChannelSpec,
     /// 作ったプロセス。容量は、回収されるまでこのプロセスの割り当て ([`crate::Quota::channel_bytes`]) に数える。
     pub(crate) owner: ProcessId,
-    /// 持てるバイト数。
+    /// 持てる中身のバイト数。
     pub(crate) capacity: u64,
+    /// 上限と割り当てに数える記憶域のバイト数 (中身とメッセージの記録。[`ChannelSpec::sizes`])。
+    pub(crate) footprint: u64,
     pub(crate) bytes: Queue<u8>,
     /// メッセージの列でだけ使う。メッセージごとの長さと、運んでいる資源。
     pub(crate) frames: Queue<Frame>,
@@ -353,22 +367,22 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: メッセージの数が 0 か、流れのバイト数が 0 なら `Refused(BadChannelSpec)` (メッセージの長さの上限が 0 の列は受け付ける @test(a_channel_of_empty_messages_holds_only_their_count))。容量の合計が上限を超えれば `Exhausted(ChannelBytes)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` が作った回収されていない通信路の容量の合計が割り当てを超えれば `Exhausted(ChannelBytes)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
+    /// - 拒む: メッセージの数が 0 か、流れのバイト数が 0 なら `Refused(BadChannelSpec)` (メッセージの長さの上限が 0 の列は受け付ける @test(a_channel_of_empty_messages_holds_only_their_count))。記憶域 (中身とメッセージの記録、[`ChannelSpec::sizes`]) の合計が上限を超えれば `Exhausted(ChannelBytes)` @test(the_frame_records_of_a_channel_count_against_its_limits)。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` が作った回収されていない通信路の記憶域の合計が割り当てを超えれば `Exhausted(ChannelBytes)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
     /// - 後: 空の通信路と、読めない・書ける状態の通知の資源を返す。`process` が両端を一つずつ保持する。容量はここで全て確保する @test(messages_keep_their_boundaries_and_order) @test(readers_and_writers_wait_on_the_channel)
     /// - 変える: self.channels, self.channel_bytes, self.objects, self.processes, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 両端の保持が無くなるまで通信路と通知の資源は残る @test(a_closed_end_is_seen_by_the_other_side)
     /// - 不変: 中身は容量に収まり、端の保持と通知は中身と一致する @inv(IPC-1) @inv(OBJ-1) @inv(FX-1)
     pub fn create_channel(&mut self, process: ProcessId, spec: ChannelSpec) -> Result<ChannelCreated, Error> {
-        let (count, capacity) = spec.sizes().ok_or(Error::Refused(Refusal::BadChannelSpec))?;
+        let (count, capacity, footprint) = spec.sizes().ok_or(Error::Refused(Refusal::BadChannelSpec))?;
         let total = self
             .channel_bytes
-            .checked_add(capacity)
+            .checked_add(footprint)
             .filter(|total| *total <= self.limits.channel_bytes())
             .ok_or(Error::Exhausted(Resource::ChannelBytes))?;
         let limit = self.holdings_limit(process);
         let owner = self.alive(process)?;
-        let charged = owner.charged.channel_bytes.checked_add(capacity).filter(|charged| *charged <= owner.quota.channel_bytes());
+        let charged = owner.charged.channel_bytes.checked_add(footprint).filter(|charged| *charged <= owner.quota.channel_bytes());
         let charged = charged.ok_or(Error::Exhausted(Resource::ChannelBytes))?;
         let owner = self.alive_mut(process)?;
         owner.senders.room_for_new(limit)?;
@@ -387,6 +401,7 @@ impl Kernel {
             spec,
             owner: process,
             capacity,
+            footprint,
             bytes,
             frames,
             senders: 1,
@@ -607,11 +622,11 @@ impl Kernel {
         if entry.senders != 0 || entry.receivers != 0 {
             return Ok(());
         }
-        let (readable, writable, capacity, maker) = (entry.readable, entry.writable, entry.capacity, entry.owner);
+        let (readable, writable, footprint, maker) = (entry.readable, entry.writable, entry.footprint, entry.owner);
         self.channels.remove(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;
-        self.channel_bytes = self.channel_bytes.checked_sub(capacity).ok_or(Error::Broken(Invariant::ChannelKept))?;
+        self.channel_bytes = self.channel_bytes.checked_sub(footprint).ok_or(Error::Broken(Invariant::ChannelKept))?;
         if let Some(maker) = self.processes.get_mut(maker) {
-            maker.charged.channel_bytes = maker.charged.channel_bytes.checked_sub(capacity).ok_or(Error::Broken(Invariant::ChannelKept))?;
+            maker.charged.channel_bytes = maker.charged.channel_bytes.checked_sub(footprint).ok_or(Error::Broken(Invariant::ChannelKept))?;
         }
         self.unpin(readable)?;
         self.unpin(writable)
