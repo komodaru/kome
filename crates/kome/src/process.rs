@@ -793,6 +793,10 @@ mod tests {
         held.landed().unwrap();
         held.relaunch().unwrap();
         assert_eq!(held.carried(), u32::MAX);
+        // 持っていない資源は送り出せない (送る前に確かめる)。
+        let mut arena = Arena::<kind::Object, ()>::new(crate::InstanceId::new(1), 8);
+        let absent = arena.insert(()).unwrap();
+        assert_eq!(held.can_depart(absent, u32::MAX), Err(Error::Refused(Refusal::NotHeld)));
     }
 
     #[test]

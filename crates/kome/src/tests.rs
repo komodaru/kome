@@ -3122,6 +3122,72 @@ fn the_deadline_heap_keeps_every_booking_at_its_place() {
 }
 
 #[test]
+fn the_deadline_heap_refuses_an_owner_that_disagrees_while_it_moves_entries() {
+    // 列を並べ直すとき、動かした項目の持ち主の記録に位置を書く。持ち主が待機していない (記録が無い) か、
+    // 記録の時刻と登録順が項目と違えば、内部の障害として拒む。world の列は [待機 (100), タイマ (200)] で、
+    // 50 に仕掛けたタイマは先頭まで上り、待機の項目と入れ替わる。
+    let mut w = world();
+    let early = ok!(w.k, w.k.create_timer(w.p, w.event));
+    thread_mut(&mut w.k, w.blocked).run = Run::Servicing;
+    assert_eq!(w.k.arm_timer(early, at(50), None), Err(Error::Broken(Invariant::TimeOrder)));
+    let mut w = world();
+    let early = ok!(w.k, w.k.create_timer(w.p, w.event));
+    let wait = wait_mut(&mut w.k, w.blocked);
+    wait.due = wait.due.map(|booking| crate::due::Booking { at: at(101), ..booking });
+    assert_eq!(w.k.arm_timer(early, at(50), None), Err(Error::Broken(Invariant::TimeOrder)));
+    // 空の列から先頭を外しても何も返らない。
+    let mut k = kernel();
+    assert_eq!(k.due_pop(), Ok(None));
+    assert_eq!(k.due_first(), None);
+}
+
+#[test]
+fn audit_detects_a_deadline_of_a_thread_that_does_not_wait() {
+    // 実行待ちのスレッドの期限が列にある (待機していないので、持ち主の記録が無い)。
+    let mut w = world();
+    let stray = crate::kernel::DueEntry { at: at(1000), seq: 999, what: crate::kernel::Due::Wait(w.ready) };
+    w.k.due.push(stray).unwrap();
+    assert_eq!(broken(&w.k), Invariant::TimeOrder);
+}
+
+#[test]
+fn a_parcel_that_cannot_land_stays_carried_by_its_sender() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (q, _) = process(&mut k);
+    let c = ok!(k, k.create_channel(p, ChannelSpec::messages(4).each_up_to(0))).channel();
+    ok!(k, k.retain_channel(q, c, End::Receive));
+    // 受け手の実体の一覧が上限なら、届いた実体を受け取れず、送り手の運ばれている数も戻して何も変えない。
+    let b = ok!(k, k.create_backing(p, PAGE));
+    assert_eq!(ok!(k, k.send(p, c, &[], Some(Parcel::Backing(b)))), Sent::Accepted(0));
+    let _own = ok!(k, k.create_backing(q, PAGE));
+    ok!(k, k.set_quota(q, Quota::UNLIMITED.with_holdings(1)));
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.receive(q, c, &mut []), Err(Error::Exhausted(Resource::Holdings)));
+    assert_eq!(k, before);
+    k.audit().unwrap();
+    ok!(k, k.set_quota(q, Quota::UNLIMITED));
+    // 受け手で保持の数が溢れるなら HoldOverflow で拒み、何も変えない (実体と待機可能な資源のそれぞれ)。
+    let holds = k.backings.get(b).unwrap().holds;
+    k.backings.get_mut(b).unwrap().holds = u32::MAX;
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.receive(q, c, &mut []), Err(Error::Refused(Refusal::HoldOverflow)));
+    assert_eq!(k, before);
+    k.backings.get_mut(b).unwrap().holds = holds;
+    assert_eq!(take(&mut k, q, c, 0), Ok((Vec::new(), Some(Parcel::Backing(b)))));
+    let o = event(&mut k, p);
+    assert_eq!(ok!(k, k.send(p, c, &[], Some(Parcel::Object(o)))), Sent::Accepted(0));
+    let handles = k.objects.get(o).unwrap().handles;
+    k.objects.get_mut(o).unwrap().handles = u32::MAX;
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.receive(q, c, &mut []), Err(Error::Refused(Refusal::HoldOverflow)));
+    assert_eq!(k, before);
+    k.objects.get_mut(o).unwrap().handles = handles;
+    assert_eq!(take(&mut k, q, c, 0), Ok((Vec::new(), Some(Parcel::Object(o)))));
+    k.audit().unwrap();
+}
+
+#[test]
 fn a_deadline_record_that_disagrees_is_an_internal_fault() {
     // 待機の側の期限の記録が、期限の列と食い違っている。
     let mut w = world();
@@ -4871,9 +4937,15 @@ fn a_write_through_another_view_drops_the_code_of_every_executable_view() {
     code.dropped.clear();
     assert_eq!(guest_write_watched(&k, &mut bytes, &mut code, p, GuestAddr::new(0x1ffe), b"over"), Ok(()));
     assert_eq!(code.dropped, vec![(p, range(0x8ffe, 4)), (q, range(0x4000, 2))]);
+    // 実行できる見せ方があっても、長さ 0 の範囲には渡すものが無い。
+    let mut empty = 0;
+    assert_eq!(k.executable_views(b, BackingOffset::new(0), 0, |_, _| empty += 1), Ok(()));
+    assert_eq!(empty, 0);
     // 実行できる見せ方が無くなれば、捨てるものも無い。
     ok!(k, k.unmap(p, range(0x8000, 2 * PAGE)));
     ok!(k, k.unmap(q, range(0x4000, PAGE)));
+    // 実行できる写しの数が 0 になり、見せ方を探さずに返る (自前レビュー 538391c P3)。
+    assert_eq!(k.backings.get(b).unwrap().executable, 0);
     code.dropped.clear();
     assert_eq!(guest_write_watched(&k, &mut bytes, &mut code, p, GuestAddr::new(0x1ffe), b"over"), Ok(()));
     assert_eq!(code.dropped, vec![]);
