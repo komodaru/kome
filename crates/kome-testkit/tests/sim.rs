@@ -277,3 +277,15 @@ fn the_frame_check_rejects_a_field_outside_the_contract() {
     assert!(check("no_such_operation", false, &before, &k).is_err());
     assert!(FRAMES.windows(2).all(|pair| pair[0].op < pair[1].op), "FRAMES は名前の順");
 }
+
+/// 割り当てと上限の検査 (レビュー 538391c §T2) が空回りしていないこと: 保持の種類数が上限に届き、送った資源を
+/// 運んでいる間に届き、状態全体の通信路の容量が上限に届く。超えないことは操作のたびに確かめている。
+#[test]
+fn the_generator_reaches_every_bound() {
+    let mut reached = BTreeSet::new();
+    for seed in 0..200 {
+        reached.extend(drive(&noise(seed, 3000)).unwrap().reached.into_iter().filter(|tag| tag.starts_with("bound:")));
+    }
+    let all = ["bound:channel-bytes-full", "bound:holdings-carried", "bound:holdings-full"];
+    assert_eq!(reached, BTreeSet::from(all));
+}

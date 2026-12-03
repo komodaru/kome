@@ -368,7 +368,9 @@ lint `foreign-ids-tested` (ID を受け取る全ての引数に、別インス�
 | 新しい遷移の検証が抜けない | lint `ledger`、`operations-covered`、`tla-listed`、`tla-conform` |
 | 走らなかった試験が合格に混ざらない | `scripts/ci/test.sh` の照合、lint `no-skipped-tests` |
 | 確保しないと約束した操作が確保しない | `checks/noalloc` (`docs/memory.md`) |
-| 確保の失敗は `Exhausted(HostMemory)` を返して何も変えない | `checks/noalloc/tests/failing.rs` (`docs/memory.md`) |
+| 確保の失敗は `Exhausted(HostMemory)` を返して何も変えない | `checks/noalloc/tests/failing.rs` (`docs/memory.md`)、lint `alloc-failure-sweep` |
+| 割り当てと上限が効く (保持の種類数に運んでいる資源を数える、状態全体の量が上限以下) | 決定的シミュレーションが操作のたびにモデルから数えて確かめる (`check_bounds`)、lint `sim-bounds` |
+| 大きさに比例して遅くなる退行を見つける | 上限の近くまで使ったときの測定 (`docs/bench.md`)、lint `bench-at-scale` |
 | 値の範囲で決まる性質を全ての値について確かめる | Flux の篩型 (`docs/flux.md`)、lint `refinements-kept` |
 | 長さに上限の無い表についての性質を証明する | Verus (`docs/verus.md`)、lint `verus-kept` |
 | 操作の列の長さに上限の無い性質を証明し、モデルを実装と比べる | Lean (`docs/lean.md`、`docs/lean.tsv`)、lint `lean-kept` |

@@ -46,10 +46,12 @@ pub fn limits() -> Limits {
         .with_effects(48)
         .with_mappings(6)
         .with_wait_targets(3)
-        .with_holdings(8)
+        // 送った資源を運んでいる間に種類数が上限に届くよう、小さくする (レビュー 538391c §T2)。
+        .with_holdings(4)
         .with_channels(3)
-        // メッセージ一通の記録 (ChannelSpec::FRAME_BYTES) も数えるので、メッセージの列が二つほど入る大きさ。
-        .with_channel_bytes(80)
+        // メッセージ一通の記録 (ChannelSpec::FRAME_BYTES) も数える。小さなメッセージの列が三つほど入り、
+        // 状態全体の上限にも届く大きさ。
+        .with_channel_bytes(160)
         .with_quantum(Budget::new(10))
         // advance が途中で区切って返る経路を通すため、目安を小さくする。
         .with_advance_batch(NonZeroU32::MIN.saturating_add(1))
@@ -206,7 +208,8 @@ struct Sim {
     ios: Vec<IoId>,
     channels: Vec<ChannelId>,
     /// 生きている通信路の独立したモデルと、その通知の資源 (読める、書ける)。
-    pipes: BTreeMap<ChannelId, (Pipe<ProcessId, Parcel>, ObjectId, ObjectId)>,
+    /// 運んでいる資源は、送ったプロセスと組で持つ (送り手の保持の上限に数える。レビュー 538391c §S2)。
+    pipes: BTreeMap<ChannelId, (Pipe<ProcessId, SentParcel>, ObjectId, ObjectId)>,
     /// 回収した通信路の通知の資源で、まだ破棄されていないもの。通知の寿命は通信路の寿命と別に
     /// 持つ。両端が無いので、どれも終端の状態 (読める・書ける) を表し続けなければならない。
     outlived: BTreeSet<ObjectId>,
@@ -279,6 +282,17 @@ fn done(result: Result<(), Error>) -> Outcome {
 }
 
 /// モデルの権限を、カーネルへ渡す値にする。
+/// 運ばれている資源と、それを送ったプロセス。
+type SentParcel = (Parcel, ProcessId);
+
+/// 縛られる量: プロセスと量の名前ごとの、使っている量とその縛り ([`Sim::bounded`])。
+type Bounded = BTreeMap<(ProcessId, &'static str), (u64, u64)>;
+
+/// 作ったプロセスと長さの組のうち、`owner` が作ったもの (`None` なら全て) の長さの和。
+fn bytes_of<'a>(owners: impl Iterator<Item = &'a (ProcessId, u64)>, owner: Option<ProcessId>) -> u64 {
+    owners.filter(|(made_by, _)| owner.is_none_or(|owner| owner == *made_by)).fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes))
+}
+
 fn prot_of(perm: Perm) -> Prot {
     Prot::NONE.with_if(Access::Read, perm.read).with_if(Access::Write, perm.write).with_if(Access::Execute, perm.execute)
 }
@@ -571,7 +585,7 @@ impl Sim {
                 self.outlived.remove(&object);
                 // 両端の保持が無くなった通信路は回収され、その通知の資源はここで破棄される。
                 for (channel, (pipe, readable, writable)) in self.pipes.iter().filter(|(_, (pipe, ..))| !pipe.gone()) {
-                    if *readable == object || *writable == object || pipe.parcels().any(|parcel| parcel == Parcel::Object(object)) {
+                    if *readable == object || *writable == object || pipe.parcels().any(|(parcel, _)| parcel == Parcel::Object(object)) {
                         return Err(format!("IPC-1: 通信路 {channel:?} が使っている資源を破棄した: {object:?}"));
                     }
                 }
@@ -588,7 +602,7 @@ impl Sim {
                 retire(&mut self.gone_backings, backing)?;
                 self.backing_owner.remove(&backing).ok_or(format!("作っていない実体の回収を通知した: {backing:?}"))?;
                 self.fast.backing_reclaimed(backing)?;
-                if self.pipes.values().any(|(pipe, ..)| pipe.parcels().any(|parcel| parcel == Parcel::Backing(backing))) {
+                if self.pipes.values().any(|(pipe, ..)| pipe.parcels().any(|(parcel, _)| parcel == Parcel::Backing(backing))) {
                     return Err(format!("IPC-1: 通信路が運んでいる実体を解放した: {backing:?}"));
                 }
                 if self.held.iter().any(|held| held.stale && held.backings.contains(&backing)) {
@@ -780,6 +794,71 @@ impl Sim {
             }
             Ok(()) | Err(_) => Ok(()),
         }
+    }
+
+    /// 割り当てと上限で縛られる量の、モデルから数えた今の値 (レビュー 538391c §T2)。鍵はプロセスと
+    /// 量の名前、値は使っている量とその縛り。保持の種類数には、送ってまだ届いていない資源も数える。
+    fn bounded(&self) -> Result<Bounded, String> {
+        let mut usage = BTreeMap::new();
+        for process in self.processes.iter().copied().filter(self.alive()) {
+            let share = self.share(process);
+            let quota = self.k.quota(process).map_err(|error| format!("{error:?}"))?;
+            let holds = u64::from(limits().holdings().min(quota.holdings()));
+            let carried = |kind: fn(&Parcel) -> bool| {
+                self.pipes.values().flat_map(|(pipe, ..)| pipe.parcels()).filter(|(parcel, sender)| *sender == process && kind(parcel)).count()
+            };
+            let objects = self.objects.iter().filter(|object| self.k.object_holds(process, **object).is_ok_and(|held| held > 0)).count();
+            let backings = self.backings.iter().filter(|backing| self.k.backing_holds(process, **backing).is_ok_and(|held| held > 0)).count();
+            let ends = |sending: bool| self.pipes.values().filter(|(pipe, ..)| pipe.holds(process, sending)).count();
+            let held_objects = wide(objects)?.saturating_add(wide(carried(|parcel| matches!(parcel, Parcel::Object(_))))?);
+            let held_backings = wide(backings)?.saturating_add(wide(carried(|parcel| matches!(parcel, Parcel::Backing(_))))?);
+            usage.insert((process, "holdings:objects"), (held_objects, holds));
+            usage.insert((process, "holdings:backings"), (held_backings, holds));
+            usage.insert((process, "holdings:senders"), (wide(ends(true))?, holds));
+            usage.insert((process, "holdings:receivers"), (wide(ends(false))?, holds));
+            let timers = self.timer_owner.values().filter(|owner| **owner == process).count();
+            usage.insert((process, "timers"), (wide(timers)?, u64::from(share.timers)));
+            let ios = self.io_owner.iter().filter(|(io, owner)| **owner == process && self.k.io_phase(**io).is_ok()).count();
+            usage.insert((process, "ios"), (wide(ios)?, u64::from(share.ios)));
+            usage.insert((process, "backing-bytes"), (bytes_of(self.backing_owner.values(), Some(process)), share.backing_bytes));
+            usage.insert((process, "channel-bytes"), (bytes_of(self.channel_owner.values(), Some(process)), share.channel_bytes));
+        }
+        Ok(usage)
+    }
+
+    /// 割り当てと上限が効いていること (レビュー 538391c §T2)。状態全体の量は上限を超えない。プロセスの量は、
+    /// 割り当てを超えているなら操作の前より増えていない (割り当てを今の量より下げられるので、超えていること
+    /// そのものは誤りでない)。
+    fn check_bounds(&mut self, before: &Bounded) -> Result<(), String> {
+        let after = self.bounded()?;
+        for ((process, what), (used, bound)) in &after {
+            let had = before.get(&(*process, *what)).map_or(0, |(used, _)| *used);
+            if used > bound && *used > had {
+                return Err(format!("{process:?} の {what} が縛り {bound} を超えて {had} から {used} に増えた"));
+            }
+            if used == bound && what.starts_with("holdings:") {
+                self.reached.insert("bound:holdings-full");
+            }
+            if used == bound && *what == "holdings:objects" && self.pipes.values().any(|(pipe, ..)| pipe.parcels().any(|(_, sender)| sender == *process)) {
+                self.reached.insert("bound:holdings-carried");
+            }
+        }
+        let limits = limits();
+        let totals = [
+            ("timers", wide(self.timer_owner.len())?, u64::from(limits.timers())),
+            ("ios", wide(self.io_owner.keys().filter(|io| self.k.io_phase(**io).is_ok()).count())?, u64::from(limits.ios())),
+            ("backing-bytes", bytes_of(self.backing_owner.values(), None), limits.backing_bytes()),
+            ("channel-bytes", bytes_of(self.channel_owner.values(), None), limits.channel_bytes()),
+        ];
+        for (what, used, limit) in totals {
+            if used > limit {
+                return Err(format!("状態全体の {what} が上限 {limit} を超えて {used}"));
+            }
+            if used == limit && what == "channel-bytes" {
+                self.reached.insert("bound:channel-bytes-full");
+            }
+        }
+        Ok(())
     }
 
     fn rank(&self, thread: ThreadId) -> u8 {
@@ -1829,7 +1908,7 @@ impl Sim {
                     Ok(()) if !held => return Err(format!("IPC-1: 保持していない端 {end:?} を手放せた: {process:?} {channel:?}")),
                     Ok(()) => {
                         let (pipe, ..) = self.pipes.get_mut(&channel).ok_or("モデルに無い通信路の解放を受理した")?;
-                        if pipe.release(process, sending).iter().any(|parcel| matches!(parcel, Parcel::Object(_) | Parcel::Backing(_))) {
+                        if pipe.release(process, sending).iter().any(|(parcel, _)| matches!(parcel, Parcel::Object(_) | Parcel::Backing(_))) {
                             self.reached.insert("dropped-parcel");
                         }
                         Outcome::Accepted
@@ -1843,9 +1922,15 @@ impl Sim {
                 let holder = |process: &ProcessId| self.pipes.get(&channel).is_some_and(|(pipe, ..)| pipe.holds(*process, true));
                 let Some(process) = r.prefer(&self.processes, holder) else { return Ok(Outcome::Skipped) };
                 let data: Vec<u8> = (0..r.below(6)).map(|_| r.byte()).collect();
+                // 送り手が保持している資源を選ぶことが多い (保持の上限に運ばれている資源が数えられる所へ届かせる。
+                // レビュー 538391c §T2)。保持していない資源も選ぶ (NotHeld の道)。
+                let held_object = |object: &ObjectId| self.k.object_holds(process, *object).is_ok_and(|held| held > 0);
+                let held_backing = |backing: &BackingId| self.k.backing_holds(process, *backing).is_ok_and(|held| held > 0);
                 let parcel = match r.below(6) {
                     0 => r.prefer(&self.objects, self.exists()).map(Parcel::Object),
                     1 => r.prefer(&self.backings, self.backed()).map(Parcel::Backing),
+                    2 => r.prefer(&self.objects, held_object).map(Parcel::Object),
+                    3 => r.prefer(&self.backings, held_backing).map(Parcel::Backing),
                     _ => None,
                 };
                 // モデルが受け付ける形の送信なら、その結果。長すぎる、流れに資源を載せる、端を持たない送信は拒否。
@@ -1853,7 +1938,7 @@ impl Sim {
                     if parcel.is_some() && !pipe.carries() {
                         return None;
                     }
-                    match pipe.clone().put(&data, parcel) {
+                    match pipe.clone().put(&data, parcel.map(|parcel| (parcel, process))) {
                         Put::TooLong => None,
                         put @ (Put::Accepted(_) | Put::Full | Put::NoReceiver) => Some(put),
                     }
@@ -1869,7 +1954,7 @@ impl Sim {
                             return Err(format!("IPC-1: 送信の結果が {got:?}、モデルは {put:?}"));
                         }
                         let (pipe, ..) = self.pipes.get_mut(&channel).ok_or("モデルに無い通信路への送信を受理した")?;
-                        pipe.put(&data, parcel);
+                        pipe.put(&data, parcel.map(|parcel| (parcel, process)));
                         self.reached.insert(match (put, parcel) {
                             (Put::Accepted(taken), None) if taken < data.len() => "sent-part",
                             (Put::Accepted(_), None) => "sent",
@@ -1906,7 +1991,7 @@ impl Sim {
                     (Ok(Received::Data { bytes, parcel }), Some(Got::Data(want, carried))) => {
                         let len = usize::try_from(bytes).map_err(|error| error.to_string())?;
                         let (filled, rest) = buffer.split_at_checked(len).ok_or("IPC-1: 受け取ったバイト数がバッファより長い")?;
-                        if filled != want.as_slice() || parcel != carried {
+                        if filled != want.as_slice() || parcel != carried.map(|(parcel, _)| parcel) {
                             return Err(format!("IPC-1: 受け取ったもの {filled:?} {parcel:?}、モデルは {want:?} {carried:?}"));
                         }
                         if rest.iter().any(|byte| *byte != UNTOUCHED) {
@@ -2070,6 +2155,7 @@ impl Sim {
     fn step(&mut self, r: &mut Reader<'_>) -> Result<(), String> {
         let code = r.byte();
         let before = self.k.snapshot().map_err(|error| format!("写しを取れない: {error:?}"))?;
+        let bounded = self.bounded()?;
         let seen = self.pending();
         match self.op(code & 0x3f, r)? {
             Outcome::Accepted => self.accepted = self.accepted.saturating_add(1),
@@ -2094,6 +2180,7 @@ impl Sim {
         self.steps = self.steps.saturating_add(1);
         // 実行権を返したスレッドの古い世代の印は、Held ごと消えている。
         self.check_counts()?;
+        self.check_bounds(&bounded)?;
         if code & 0x40 != 0 {
             while self.quiet("poll_effect", |k| k.poll_effect()).is_some() {}
         }
