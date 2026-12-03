@@ -171,23 +171,26 @@ pub fn guest_write_watched<C: Contents + ?Sized, K: CodeCache + ?Sized>(
     addr: GuestAddr,
     data: &[u8],
 ) -> Result<(), AccessError> {
+    // 一度目は範囲の全体が書けることを確かめる (書けなければ何も書かない)。二度目に、区間ごとにコードを
+    // 捨てさせてから書く。backend が途中で失敗しても、残りの区間のコードは捨てさせる (書いた内容が
+    // どこまで変わったかは分からない)。範囲を歩くのは二度だけである (自前レビュー 538391c P3)。
     walk(kernel, process, addr, data.len(), Access::Write, |_, _, _| Ok(()))?;
-    let written = walk(kernel, process, addr, data.len(), Access::Write, |span, done, take| {
-        match data.get(done..done.saturating_add(take)) {
-            Some(part) => contents.write(span.backing(), span.offset(), part),
-            None => Ok(()),
-        }
-    });
     let mut failed = None;
-    walk(kernel, process, addr, data.len(), Access::Write, |span, _, take| {
+    let mut written = Ok(());
+    walk(kernel, process, addr, data.len(), Access::Write, |span, done, take| {
         let len = u64::try_from(take).unwrap_or(u64::MAX);
         let seen = kernel.executable_views(span.backing(), span.offset(), len, |shown_in, range| code.invalidate(shown_in, range));
         if let Err(error) = seen {
             failed.get_or_insert(error);
         }
+        if written.is_ok()
+            && let Some(part) = data.get(done..done.saturating_add(take))
+        {
+            written = contents.write(span.backing(), span.offset(), part);
+        }
         Ok(())
     })?;
-    written?;
+    written.map_err(AccessError::Host)?;
     failed.map_or(Ok(()), |error| Err(AccessError::Kernel(error)))
 }
 

@@ -516,6 +516,20 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "watched-write-cost",
+        about: "監視つきの書き込みは範囲を二度だけ歩き、実行できる写しの無い実体ではマッピングを見ない (自前レビュー 538391c §P3)",
+        check: watched_write_cost,
+        keeps: &[
+            Keep { path: MEM_RS, needle: "        if self.backings.find(backing, &self.lineage)?.executable == 0 {\n            return Ok(());\n        }", why: "実行できる写しの無い実体では、全てのプロセスのマッピングを見ない", broken: "        self.backings.find(backing, &self.lineage)?;" },
+            Keep { path: AUDIT_RS, needle: "ensure(u64::from(backing.executable) == executable, Invariant::MemBackingAlive,", why: "監査が、実行できる写しの数をマッピングから数え直す", broken: "ensure(true, Invariant::MemBackingAlive," },
+            Keep { path: TESTS_RS, needle: "fn a_backing_counts_the_mappings_that_may_run_it() {", why: "分割・まとめ・権限の変更・外す・終了で、実行できる写しの数が合う", broken: "fn backing_counts() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(BACKEND_RS, |text| text.replace("    let mut failed = None;\n    let mut written = Ok(());\n", "    walk(kernel, process, addr, data.len(), Access::Write, |_, _, _| Ok(()))?;\n    let mut failed = None;\n    let mut written = Ok(());\n")),
+            |repo| repo.edit(MEM_RS, |text| text.replace("            one_map_reprotected(&mut self.backings, backing, mapping.prot, prot)?;\n", "")),
+        ],
+    },
+    Rule {
         id: "executor-contract",
         about: "止まった理由は一か所で判定し、文書の表と一致する。貸し出しは一つの入口を通り、決定的シミュレーションが貸す順序を自分の記録と比べる。実行器は、貸されている実行権でだけ実行を始め、拒否した実行権を呼び出した側へ返す",
         check: executor_contract,
@@ -1014,7 +1028,7 @@ pub const RULES: &[Rule] = &[
         breaks: &[
             |repo| repo.append(BACKEND_RS, "fn peek(kernel: &Kernel) -> u64 { kernel.backing_bytes }"),
             |repo| repo.edit(BACKEND_RS, |text| text.replace("|shown_in, range| code.invalidate(shown_in, range));", "|shown_in, range| if shown_in == process { code.invalidate(shown_in, range) });")),
-            |repo| repo.edit(BACKEND_RS, |text| text.replace("    let mut failed = None;\n    walk(", "    written?;\n    let written: Result<(), AccessError> = Ok(());\n    let mut failed = None;\n    walk(")),
+            |repo| repo.edit(BACKEND_RS, |text| text.replace("    let mut written = Ok(());\n    walk(", "    let mut written = Ok(());\n    written.map_err(AccessError::Host)?;\n    walk(")),
             |repo| repo.edit(SIM_TESTS_RS, |text| text.replace("\"code:dropped-alias\", ", "")),
             |repo| repo.edit(SIM_RS, |text| text.replacen("self.space_changed(process, false)?;", "self.check_space(process)?;", 1)),
         ],
@@ -1487,6 +1501,21 @@ fn clock_follows_kernel(repo: &Repo, report: &mut Report) {
     let fire = text.split("fn fire_due(").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or_default();
     if fire.contains("state.kernel.now()") {
         report.add_at(repo, HOST_RS, "fn fire_due(", "期限の処理は、時計が Kernel より遅れているかで分けない (時計は Clock::at_least で追いついている)");
+    }
+}
+
+fn watched_write_cost(repo: &Repo, report: &mut Report) {
+    let text = repo.text(BACKEND_RS);
+    let watched = text.split("pub fn guest_write_watched<").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap_or_default();
+    let walks = watched.matches("walk(kernel, process, addr, data.len(), Access::Write,").count();
+    if walks != 2 {
+        report.add_at(repo, BACKEND_RS, "pub fn guest_write_watched<", format!("監視つきの書き込みは範囲を二度だけ歩く (確かめる一度と、捨てさせて書く一度)。今は {walks} 度"));
+    }
+    // 権限を変える所は、実行できる写しの数も合わせる。
+    let mem = repo.text(MEM_RS);
+    let protect = mem.split("pub fn protect(&mut self, process: ProcessId").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or_default();
+    if protect.contains("mapping.prot = prot;") && !protect.contains("one_map_reprotected(") {
+        report.add_at(repo, MEM_RS, "pub fn protect(&mut self, process: ProcessId", "権限を変えるときは one_map_reprotected で実行できる写しの数を合わせる");
     }
 }
 
@@ -3106,8 +3135,8 @@ fn backend_boundary(repo: &Repo, report: &mut Report) {
         ("        let seen = kernel.executable_views(span.backing(), span.offset(), len, |shown_in, range| code.invalidate(shown_in, range));", "監視つきの書き込みは、書いた実体を実行できる権限で見せている全ての場所 (別名) のコードを捨てさせる"),
     ];
     // backend が途中で失敗しても、失敗を返す前にコードを捨てさせる。
-    let after_write = backend.split_once("    let written = walk(").map_or("", |(_, rest)| rest);
-    if !after_write.split_once("    written?;\n").is_some_and(|(before, _)| before.contains("kernel.executable_views(")) {
+    let after_write = backend.split_once("    let mut written = Ok(());\n").map_or("", |(_, rest)| rest);
+    if !after_write.split_once("    written.map_err(AccessError::Host)?;\n").is_some_and(|(before, _)| before.contains("kernel.executable_views(")) {
         report.add_at(repo, BACKEND_RS, "pub fn guest_write_watched", "監視つきの書き込みが、backend の失敗を返す前にコードを捨てさせていない");
     }
     for (needed, what) in kept {

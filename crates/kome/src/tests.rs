@@ -2348,6 +2348,7 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             ("実体の参照の数が一致しない", bent(|w| w.k.backings.get_mut(w.backing).unwrap().maps = 1)),
+            ("実体を実行できる権限で見せているマッピングの数が一致しない", bent(|w| w.k.backings.get_mut(w.backing).unwrap().executable += 1)),
             ("実体の参照の数が一致しない", bent(|w| w.k.backings.get_mut(w.backing).unwrap().holds = 2)),
             ("実体の参照の数が一致しない", bent(|w| w.k.backings.get_mut(w.backing).unwrap().limbo = 1)),
             (
@@ -4806,6 +4807,46 @@ impl Contents for Flaky {
         self.bytes.write(backing, offset, &data[..done])?;
         if done < data.len() { Err(HostError::new(9)) } else { Ok(()) }
     }
+}
+
+#[test]
+fn a_backing_counts_the_mappings_that_may_run_it() {
+    // 自前レビュー 538391c P3: 実体ごとに、実行できる権限で見せているマッピングの数を持つ。0 の実体への
+    // 監視つきの書き込みは、全てのプロセスのマッピングを見ない。数は分割・まとめ・権限の変更・外す・終了で合う。
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (q, _) = process(&mut k);
+    let b = ok!(k, k.create_backing(p, 4 * PAGE));
+    ok!(k, k.retain_backing(q, b));
+    let executable = |k: &Kernel| k.backings.get(b).unwrap().executable;
+    ok!(k, k.map(p, range(0x1000, 4 * PAGE), backed(b, 0), Prot::READ_WRITE));
+    assert_eq!(executable(&k), 0);
+    // 真ん中の 2 頁だけを実行できるようにすると、三つに分かれ、実行できるのは一つ。
+    ok!(k, k.protect(p, range(0x2000, 2 * PAGE), Prot::READ_EXECUTE));
+    assert_eq!((k.backings.get(b).unwrap().maps, executable(&k)), (3, 1));
+    k.audit().unwrap();
+    // 実行できる範囲の真ん中を外すと、実行できるマッピングが二つになる。
+    ok!(k, k.unmap(p, range(0x2000, PAGE)));
+    assert_eq!(executable(&k), 1);
+    ok!(k, k.map(p, range(0x2000, PAGE), backed(b, PAGE), Prot::READ_EXECUTE));
+    assert_eq!(executable(&k), 2);
+    // 権限を戻すと、続いている項目は一つにまとまり、実行できるものは無くなる。
+    ok!(k, k.protect(p, range(0x1000, 4 * PAGE), Prot::READ_WRITE));
+    assert_eq!((k.backings.get(b).unwrap().maps, executable(&k)), (1, 0));
+    k.audit().unwrap();
+    // 実行できる写しが無い実体は、見せ方を一つも渡さない。
+    let mut seen = 0;
+    assert_eq!(k.executable_views(b, BackingOffset::new(0), 4 * PAGE, |_, _| seen += 1), Ok(()));
+    assert_eq!(seen, 0);
+    // 別のプロセスが実行できる権限で見せ、そのプロセスが終わると数は戻る。
+    ok!(k, k.map(q, range(0x8000, PAGE), backed(b, 0), Prot::READ_EXECUTE));
+    assert_eq!(executable(&k), 1);
+    assert_eq!(k.executable_views(b, BackingOffset::new(0), 4 * PAGE, |_, _| seen += 1), Ok(()));
+    assert_eq!(seen, 1);
+    ok!(k, k.exit_process(q, ExitCode::new(0)));
+    let _ = drain(&mut k);
+    assert_eq!(executable(&k), 0);
+    k.audit().unwrap();
 }
 
 #[test]

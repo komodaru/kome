@@ -416,23 +416,66 @@ pub(crate) struct Backing {
     pub(crate) holds: u32,
     /// この実体を見せているマッピングの数。
     pub(crate) maps: u32,
+    /// そのうち、実行できる権限で見せているマッピングの数。0 なら、書いてもどの変換済みのコードも
+    /// 変わらないので、[`Kernel::executable_views`] は全てのプロセスのマッピングを見ない (自前レビュー 538391c P3)。
+    pub(crate) executable: u32,
     /// 保留しているアドレス空間の数 (一つの空間は一つの実体を一度だけ保留する)。
     pub(crate) limbo: u32,
     /// 通信路のメッセージが運んでいる保持の数。
     pub(crate) transit: u32,
 }
 
-/// `backing` を写すマッピングが一つ減ったことを記録する。
+/// `backing` を権限 `prot` で写すマッピングが一つ減ったことを記録する。
 ///
 /// # 契約
 /// - 前: なし
 /// - 拒む: 実体が無いか見せているマッピングが 0 なら `Broken(MemBackingAlive)`
-/// - 後: 実体を見せているマッピングの数が一つ減る
+/// - 後: 実体を見せているマッピングの数が一つ減り、`prot` が実行を許すなら実行できる写しの数も一つ減る
 /// - 変える: backings
 /// - 失敗: 何も変えない
-fn one_map_less(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId) -> Result<(), Error> {
+fn one_map_less(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId, prot: Prot) -> Result<(), Error> {
     let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-    entry.maps = entry.maps.checked_sub(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    let maps = entry.maps.checked_sub(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    let executable = entry.executable.checked_sub(u32::from(prot.allows(Access::Execute))).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    entry.maps = maps;
+    entry.executable = executable;
+    Ok(())
+}
+
+/// `backing` を権限 `prot` で写すマッピングが一つ増えたことを記録する。
+///
+/// # 契約
+/// - 前: 増やせることは確かめてある (マッピングの数が溢れない) @caller
+/// - 拒む: 実体が無いか数が溢れれば `Broken(MemBackingAlive)`
+/// - 後: 実体を見せているマッピングの数が一つ増え、`prot` が実行を許すなら実行できる写しの数も一つ増える
+/// - 変える: backings
+/// - 失敗: 何も変えない
+fn one_map_more(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId, prot: Prot) -> Result<(), Error> {
+    let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    let maps = entry.maps.checked_add(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    let executable = entry.executable.checked_add(u32::from(prot.allows(Access::Execute))).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    entry.maps = maps;
+    entry.executable = executable;
+    Ok(())
+}
+
+/// `backing` を写すマッピング一つの権限が `old` から `new` に変わったことを記録する。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 実体が無いか数が食い違えば `Broken(MemBackingAlive)`
+/// - 後: 実行の許可が変わったなら、実行できる写しの数がその向きに一つ変わる
+/// - 変える: backings
+/// - 失敗: 何も変えない
+fn one_map_reprotected(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId, old: Prot, new: Prot) -> Result<(), Error> {
+    let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    entry.executable = match (old.allows(Access::Execute), new.allows(Access::Execute)) {
+        (false, true) => entry.executable.checked_add(1),
+        (true, false) => entry.executable.checked_sub(1),
+        (true, true) | (false, false) => Some(entry.executable),
+    }
+    .filter(|executable| *executable <= entry.maps)
+    .ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     Ok(())
 }
 
@@ -477,7 +520,7 @@ impl Kernel {
         owner.backings.room_for_new(limit)?;
         self.backings.reserve()?;
         self.effects.promise(1)?;
-        let backing = self.backings.insert_reserved(Backing { len, owner: process, holds: 1, maps: 0, limbo: 0, transit: 0 })?;
+        let backing = self.backings.insert_reserved(Backing { len, owner: process, holds: 1, maps: 0, executable: 0, limbo: 0, transit: 0 })?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.backings.add_new(backing)?;
         owner.charged.backing_bytes = charged;
@@ -588,22 +631,22 @@ impl Kernel {
                 if !offset.get().checked_add(span).is_some_and(|end| end < entry.len) {
                     return Err(Error::Refused(Refusal::BeyondBacking));
                 }
-                let maps = entry.maps.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
+                entry.maps.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
                 let total = space
                     .mapped_bytes()
                     .checked_add(span)
                     .and_then(|total| total.checked_add(1))
                     .filter(|total| *total <= owner.quota.mapped_bytes())
                     .ok_or(Error::Exhausted(Resource::MappedBytes))?;
-                (prot, Some((backing, maps, total)))
+                (prot, Some((backing, total)))
             }
         };
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.space.maps.insert(place, Mapping { start, last, prot, source }, Invariant::MemLayout)?;
         owner.space.generation = generation;
-        if let Some((backing, maps, total)) = mapped {
+        if let Some((backing, total)) = mapped {
             owner.space.backed = total;
-            self.backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?.maps = maps;
+            one_map_more(&mut self.backings, backing, prot)?;
         }
         Ok(MapGen(generation))
     }
@@ -709,9 +752,9 @@ impl Kernel {
                 entry.limbo = entry.limbo.checked_add(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
             }
             if more_maps {
-                entry.maps = entry.maps.checked_add(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+                one_map_more(&mut self.backings, backing, mapping.prot)?;
             } else if !keep_left && mapping.last <= last {
-                entry.maps = entry.maps.checked_sub(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+                one_map_less(&mut self.backings, backing, mapping.prot)?;
             }
             self.reclaim_backing_if_unused(backing)?;
         }
@@ -769,11 +812,11 @@ impl Kernel {
         let middle = if head.start < start { head.tail_from(start) } else { None };
         let right = last.checked_add(1).and_then(|from| tail.tail_from(from));
         let extra = usize::from(middle.is_some()).saturating_add(usize::from(right.is_some()));
-        // 分割で増えるマッピングの数を、実体ごとに先に確かめる。
-        let grown = [middle.and_then(Mapping::backing), right.and_then(Mapping::backing)];
-        for (at, backing) in grown.iter().enumerate() {
-            let Some(backing) = backing else { continue };
-            let earlier = u32::from(grown.iter().take(at).any(|other| other == &Some(*backing)));
+        // 分割で増えるマッピングの数を、実体ごとに先に確かめる。分けた直後の権限は元のマッピングのもの。
+        let grown = [middle.and_then(|middle| middle.backing().map(|backing| (backing, head.prot))), right.and_then(|right| right.backing().map(|backing| (backing, tail.prot)))];
+        for (at, grew) in grown.iter().enumerate() {
+            let Some((backing, _)) = grew else { continue };
+            let earlier = u32::from(grown.iter().take(at).any(|other| other.is_some_and(|(other, _)| other == *backing)));
             let entry = self.backings.get(*backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
             if entry.maps.checked_add(earlier).and_then(|maps| maps.checked_add(1)).is_none() {
                 return Err(Error::Exhausted(Resource::Pins));
@@ -819,14 +862,15 @@ impl Kernel {
             from = first.saturating_add(1);
             maps.insert_within(from, middle, Invariant::MemLayout)?;
         }
+        for (backing, grew_with) in grown.into_iter().flatten() {
+            one_map_more(&mut self.backings, backing, grew_with)?;
+        }
         for mapping in maps.iter_mut().skip(from).take_while(|mapping| mapping.start <= last) {
+            let backing = mapping.backing().ok_or(Error::Broken(Invariant::MemLayout))?;
+            one_map_reprotected(&mut self.backings, backing, mapping.prot, prot)?;
             mapping.prot = prot;
         }
         owner.space.generation = generation;
-        for backing in grown.into_iter().flatten() {
-            let entry = self.backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-            entry.maps = entry.maps.checked_add(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-        }
         // 続いている項目をまとめる。範囲の一つ手前から始め、範囲を過ぎたら終える。
         let mut at = from.saturating_sub(1);
         loop {
@@ -844,7 +888,7 @@ impl Kernel {
             maps.get_mut(at).ok_or(Error::Broken(Invariant::MemLayout))?.last = next.last;
             maps.remove(following).ok_or(Error::Broken(Invariant::MemLayout))?;
             let backing = next.backing().ok_or(Error::Broken(Invariant::MemLayout))?;
-            one_map_less(&mut self.backings, backing)?;
+            one_map_less(&mut self.backings, backing, next.prot)?;
         }
         if reduces {
             self.reduce(process)?;
@@ -939,7 +983,8 @@ impl Kernel {
     ///
     /// 同じ実体は、複数の範囲と複数のプロセスへ見せられる (別名)。書き込んだ側の範囲に実行の権限が
     /// 無くても、別の範囲から実行されるコードが変わる。変換済みのコードを捨てる側は、これで全ての
-    /// 見せ方を知る。全てのプロセスのマッピングを見るので、手数はマッピングの総数に比例する。
+    /// 見せ方を知る。実体を実行できる権限で見せているマッピングが一つも無ければ一手で返る。あれば全ての
+    /// プロセスのマッピングを見るので、手数はマッピングの総数に比例する。
     ///
     /// # 契約
     /// - 前: なし
@@ -953,7 +998,10 @@ impl Kernel {
         len: u64,
         mut visit: impl FnMut(ProcessId, GuestRange),
     ) -> Result<(), Error> {
-        self.backings.find(backing, &self.lineage)?;
+        // 実行できる写しが一つも無ければ、全てのマッピングを見るまでもなく渡すものは無い。
+        if self.backings.find(backing, &self.lineage)?.executable == 0 {
+            return Ok(());
+        }
         let Some(written_last) = len.checked_sub(1).and_then(|tail| offset.get().checked_add(tail)) else {
             return Ok(());
         };
@@ -1120,7 +1168,7 @@ impl Kernel {
                 return Ok(());
             };
             let Some(backing) = mapping.backing() else { continue };
-            one_map_less(&mut self.backings, backing)?;
+            one_map_less(&mut self.backings, backing, mapping.prot)?;
             self.reclaim_backing_if_unused(backing)?;
         }
     }

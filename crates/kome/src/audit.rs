@@ -12,7 +12,7 @@ use crate::io::IoState;
 use crate::ipc::{Carried, ChannelSpec, Parcel};
 use crate::kernel::{Due, Kernel};
 use crate::mem::MapSource;
-use crate::addr::Prot;
+use crate::addr::{Access, Prot};
 use crate::process::{Charged, Life};
 use crate::runq::Waiting;
 use crate::thread::Run;
@@ -562,6 +562,16 @@ impl Kernel {
         let mut bytes = 0u64;
         for (id, backing) in self.backings.iter() {
             let (holds, maps, limbo, transit) = self.backing_refs(id);
+            let executable = self
+                .processes
+                .iter()
+                .map(|(_, process)| {
+                    count(process.space.maps.iter().filter(|mapping| {
+                        mapping.prot.allows(Access::Execute) && matches!(mapping.source, MapSource::Backing { backing: mapped, .. } if mapped == id)
+                    }))
+                })
+                .fold(0u64, u64::saturating_add);
+            ensure(u64::from(backing.executable) == executable, Invariant::MemBackingAlive, "実体を実行できる権限で見せているマッピングの数が一致しない")?;
             let matches = u64::from(backing.holds) == holds
                 && u64::from(backing.maps) == maps
                 && u64::from(backing.limbo) == limbo
