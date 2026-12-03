@@ -22,8 +22,15 @@ fn kernel() -> Kernel {
 
 /// 繰り返しの回数。Miri は一歩ごとの検査が千倍ほど遅いので、同じ経路を少ない回数で通す。
 /// 回数そのものが意味を持つ再現 (数千回で増え続けること) は、通常の試験が全回数で確かめる。
-fn rounds(full: usize) -> usize {
-    if cfg!(miri) { full.min(48) } else { full }
+pub(crate) fn rounds(full: usize) -> usize {
+    rounds_or(full, 48)
+}
+
+/// 繰り返しの回数を、Miri の下では `miri` 回までにする。一回が重い試験 (一回に数十の操作と監査を行う) は
+/// 48 回より少なく、50 回ごとに確かめる試験はその確かめを何度か通る回数にする。Miri の CI ジョブには
+/// 45 分の上限があり、全ての試験の合計がそこに収まる回数を選ぶ (kome-lint の miri-rounds)。
+pub(crate) fn rounds_or(full: usize, miri: usize) -> usize {
+    if cfg!(miri) { full.min(miri) } else { full }
 }
 
 /// 操作を行い、検査を通してから結果を返す。
@@ -594,7 +601,7 @@ fn a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order() {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (seed >> 33) % bound
     };
-    for round in 0..rounds(200) {
+    for round in 0..rounds_or(200, 12) {
         let mut k = kernel_with(Limits::DEFAULT.with_threads(64).with_workers(2));
         let (p, _) = process(&mut k);
         let consume: Vec<bool> = (0..3).map(|_| next(2) == 0).collect();
@@ -3087,7 +3094,7 @@ fn the_deadline_heap_keeps_every_booking_at_its_place() {
         state
     };
     let mut armed: Vec<Option<u64>> = vec![None; timers.len()];
-    for round in 0..2_000u64 {
+    for round in 0..rounds_or(2_000, 200) {
         let pick = usize::try_from(next() % 64).unwrap();
         if next() % 3 == 0 {
             assert_eq!(ok!(k, k.disarm_timer(timers[pick])), armed[pick].is_some());
@@ -3600,7 +3607,8 @@ fn periodic_run(stepwise: bool) -> (Vec<Effect>, [u64; 2], Option<Instant>, Inst
         assert_eq!(ok!(k, started), WaitStart::Blocked);
     }
     let _ = drain(&mut k);
-    let to = at(3_000);
+    // Miri の下では、追いつく一歩と待機の確定が全て起きる 1300 までで比べる (rounds_or と同じ理由)。
+    let to = at(if cfg!(miri) { 1_300 } else { 3_000 });
     if stepwise {
         while let Some(next) = k.next_deadline().filter(|next| *next <= to) {
             let next = next.max(k.now());

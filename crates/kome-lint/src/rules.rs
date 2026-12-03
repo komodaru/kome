@@ -567,6 +567,18 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "miri-rounds",
+        about: "kome のライブラリの試験 (CI の miri ジョブが Miri の下で全て動かす) で、千回以上の繰り返しは rounds / rounds_or か cfg!(miri) で Miri の下の回数を決める。Miri の一歩は千倍ほど遅く、決めていない繰り返しはジョブの 45 分の上限を超えて、残りの試験が動かないまま打ち切られる (自前レビュー 538391c の直しの CI)",
+        check: miri_rounds,
+        keeps: &[
+            Keep { path: TESTS_RS, needle: "pub(crate) fn rounds_or(full: usize, miri: usize) -> usize {\n    if cfg!(miri) { full.min(miri) } else { full }\n}", why: "Miri の下の回数を決める関数が、Miri の下で回数を減らしている", broken: "pub(crate) fn rounds_or(full: usize, miri: usize) -> usize {\n    if cfg!(miri) { full.max(miri) } else { full }\n}" },
+        ],
+        breaks: &[
+            |repo| repo.edit(FAST_RS, |text| text.replace("for _ in 0..crate::tests::rounds_or(4000, 600) {", "for _ in 0..4000 {")),
+            |repo| repo.edit(TESTS_RS, |text| text.replace("for round in 0..rounds_or(2_000, 200) {", "for round in 0..2_000u64 {")),
+        ],
+    },
+    Rule {
         id: "watched-write-cost",
         about: "監視つきの書き込みは範囲を二度だけ歩き、実行できる写しの無い実体ではマッピングを見ない (自前レビュー 538391c §P3)",
         check: watched_write_cost,
@@ -1579,6 +1591,28 @@ fn bench_at_scale(repo: &Repo, report: &mut Report) {
         for record in [BENCH_GATE, BENCH_COUNTS] {
             if !repo.text(record).lines().any(|line| line.split('\t').next().is_some_and(|measured| measured.contains(name))) {
                 report.add(record, 1, format!("上限の近くまで使ったときの測定「{name}」の記録が無い"));
+            }
+        }
+    }
+}
+
+/// Miri の下で回数を決めなくてよい繰り返しの上限。
+const MIRI_FREE_ROUNDS: u64 = 1000;
+
+fn miri_rounds(repo: &Repo, report: &mut Report) {
+    for (path, text) in repo.all() {
+        if !path.starts_with("crates/kome/src/") || !path.ends_with(".rs") {
+            continue;
+        }
+        for (at, line) in text.lines().enumerate() {
+            if line.contains("rounds") || line.contains("cfg!(miri)") {
+                continue;
+            }
+            for (start, _) in line.match_indices("in 0..") {
+                let digits: String = line[start.saturating_add(6)..].chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|c| *c != '_').collect();
+                if digits.parse::<u64>().is_ok_and(|count| count >= MIRI_FREE_ROUNDS) {
+                    report.add(path, at.saturating_add(1), format!("{digits} 回の繰り返しは、rounds_or などで Miri の下の回数を決める (Miri の CI ジョブの 45 分に収める)"));
+                }
             }
         }
     }
