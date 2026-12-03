@@ -454,8 +454,10 @@ fn an_admitted_send_fits_the_channel() {
     let framed: bool = kani::any();
     let (count, max_len, bytes): (u32, u32, u32) = (kani::any(), kani::any(), kani::any());
     let spec = if framed { ChannelSpec::messages(count).each_up_to(max_len) } else { ChannelSpec::stream(bytes) };
-    // 数や容量が 0 の形は作れない。
-    assert!(spec.sizes().is_some() == if framed { count != 0 } else { bytes != 0 });
+    // 数や容量が 0 の形と、中身とメッセージの記録の合計が u64 に収まらない形は作れない (レビュー 538391c §S1)。
+    let records = u128::from(count) * u128::from(ChannelSpec::FRAME_BYTES);
+    let fits = u128::from(count) * u128::from(max_len) + records <= u128::from(u64::MAX);
+    assert!(spec.sizes().is_some() == if framed { count != 0 && fits } else { bytes != 0 });
     let (len, queued, frames, parcel): (u32, u64, u64, bool) = (kani::any(), kani::any(), kani::any(), kani::any());
     let capacity = u64::from(bytes);
     if framed {

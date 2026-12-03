@@ -66,6 +66,7 @@ ID の世代と発行元の照合 (古い ID が何も引かないこと) は、
 | `slice.get(at..=at)` | `slice.get(at).map(core::slice::from_ref)` |
 | 錠の中身を `&mut *guard` で借りたまま、同じ繰り返しの中で `&State` として渡す | 借りる前に `&guard` で渡す |
 | 借りた欄を `if let Some(x) = entry.queued` で読みながら `self` のメソッドを呼ぶ | 先に `let queued = entry.queued;` |
+| `opt.as_mut().map(\|x\| &mut x.f)` で `Option<&mut _>` を作り、そこへ書く (lint `flux-shapes`) | `let Some(x) = opt.as_mut() else ..` で一段ずつ引く |
 
 ## 入れ方
 

@@ -4,6 +4,10 @@
 //! 組の型の分解 (`|total, (_, item)| ..`) だと、Flux の射影の推論が「impossible case reached」で
 //! 止まる (2026-12-01、kome 7ce917a と a9b01d6 の CI)。要素を先に `map` で一つの値にしてから
 //! `fold(0, u64::saturating_add)` に渡すか、素直な繰り返しで足す。
+//!
+//! また、`map`・`and_then` などに渡す閉包が可変の参照 (`|armed| &mut armed.booking`) を返し、そうして作った
+//! `Option<&mut _>` へ書くと、Flux が「invalid field access ... and `uninit`」で止まる (2026-12-03、kome 74439cc の
+//! `due_seat`)。`let Some(x) = .. else` で一段ずつ引く。
 
 use syn::visit::Visit;
 
@@ -11,16 +15,32 @@ use syn::visit::Visit;
 pub(crate) type Found = (String, usize, String);
 
 struct Folds {
-    lines: Vec<usize>,
+    lines: Vec<(usize, &'static str)>,
+}
+
+const FOLDED: &str = "`fold` の閉包が組を分解している。Flux の推論が内部エラーで止まる。先に `map` で一つの値にしてから `fold(0, u64::saturating_add)` に渡すか、繰り返しで足す";
+const MUT_PROJECTED: &str = "閉包が可変の参照を返している (`Option<&mut _>` を組み合わせで作る)。そこへ書くと Flux が内部エラーで止まる。`let Some(x) = .. else` で一段ずつ引く";
+
+/// 閉包の本体の値が可変の参照か (`|x| &mut x.f`、`|x| { ..; &mut x.f }`)。
+fn returns_mut_ref(closure: &syn::ExprClosure) -> bool {
+    let mut body = &*closure.body;
+    while let syn::Expr::Block(block) = body {
+        match block.block.stmts.last() {
+            Some(syn::Stmt::Expr(last, None)) => body = last,
+            Some(syn::Stmt::Local(_) | syn::Stmt::Item(_) | syn::Stmt::Expr(_, Some(_)) | syn::Stmt::Macro(_)) | None => return false,
+        }
+    }
+    matches!(body, syn::Expr::Reference(reference) if reference.mutability.is_some())
 }
 
 impl<'a> Visit<'a> for Folds {
     fn visit_expr_method_call(&mut self, call: &'a syn::ExprMethodCall) {
-        if call.method == "fold" {
-            let destructured = call.args.iter().any(|arg| if let syn::Expr::Closure(closure) = arg { closure.inputs.iter().any(destructures) } else { false });
-            if destructured {
-                self.lines.push(call.method.span().start().line);
-            }
+        let closures = || call.args.iter().filter_map(|arg| if let syn::Expr::Closure(closure) = arg { Some(closure) } else { None });
+        if call.method == "fold" && closures().any(|closure| closure.inputs.iter().any(destructures)) {
+            self.lines.push((call.method.span().start().line, FOLDED));
+        }
+        if closures().any(returns_mut_ref) {
+            self.lines.push((call.method.span().start().line, MUT_PROJECTED));
         }
         syn::visit::visit_expr_method_call(self, call);
     }
@@ -48,9 +68,7 @@ pub(crate) fn check(files: &[(&str, &str)]) -> Vec<Found> {
             Ok(file) => {
                 let mut folds = Folds { lines: Vec::new() };
                 folds.visit_file(&file);
-                found.extend(folds.lines.into_iter().map(|line| {
-                    ((*path).to_owned(), line, "`fold` の閉包が組を分解している。Flux の推論が内部エラーで止まる。先に `map` で一つの値にしてから `fold(0, u64::saturating_add)` に渡すか、繰り返しで足す".to_owned())
-                }));
+                found.extend(folds.lines.into_iter().map(|(line, why)| ((*path).to_owned(), line, why.to_owned())));
             }
             Err(error) => found.push(((*path).to_owned(), 1, format!("構文を読めない: {error}"))),
         }

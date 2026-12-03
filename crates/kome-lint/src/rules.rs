@@ -482,6 +482,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: IPC_RS, needle: "const _: () = assert!(core::mem::size_of::<Frame>() == 48 && ChannelSpec::FRAME_BYTES == 48);", why: "数える記録の大きさが、実際の記録の型の大きさと一致する", broken: "" },
             Keep { path: AUDIT_RS, needle: "ensure(channel.footprint == channel.capacity.saturating_add(records), Invariant::ChannelKept,", why: "監査が、通信路の記憶域を中身と記録から数え直す", broken: "ensure(true, Invariant::ChannelKept," },
             Keep { path: TESTS_RS, needle: "fn the_frame_records_of_a_channel_count_against_its_limits() {", why: "長さ 0 のメッセージの列が、割り当て 0 のプロセスで作れない", broken: "fn frame_records() {" },
+            Keep { path: "crates/kome/src/proofs.rs", needle: "    assert!(spec.sizes().is_some() == if framed { count != 0 && fits } else { bytes != 0 });", why: "Kani の証明が、中身と記録の合計が u64 に収まらない形を作れないことを前提に含める (含めないと証明が落ちる。2026-12-03 の CI)", broken: "    assert!(spec.sizes().is_some() == if framed { count != 0 } else { bytes != 0 });" },
         ],
         breaks: &[
             |repo| repo.edit(IPC_RS, |text| text.replacen(".checked_add(footprint)", ".checked_add(capacity)", 1)),
@@ -532,6 +533,8 @@ pub const RULES: &[Rule] = &[
             Keep { path: FAST_RS, needle: "        self.align(Some((kernel.instance(), generation)));\n        self.align_code(code);", why: "埋める操作も、コードの頁の変更の番号に合わせてから埋める", broken: "        self.align(Some((kernel.instance(), generation)));" },
             Keep { path: FAST_RS, needle: "        if added {\n            self.changes = changes;\n        }", why: "頁を新しく加えたら変更の番号を進める", broken: "        let _ = changes;" },
             Keep { path: FAST_RS, needle: "fn a_table_notices_code_pages_added_through_another_table() {", why: "別の表を通して加えたコードの頁へ、bar_writes を呼ばない表からも書けない", broken: "fn code_pages_added() {" },
+            Keep { path: "lean/Kome/Tlb.lean", needle: "  | .fill p page write => fill slots (alignCode s p) p page write", why: "Lean のモデルも、埋める前に表をコードの頁を加えた回数に合わせる (実装と照合する。2026-12-03 の CI で、合わせないモデルが実装と食い違った)", broken: "  | .fill p page write => fill slots s p page write" },
+            Keep { path: "lean/Kome/Tlb.lean", needle: "        changes := if s.code v.spot = false then s.changes + 1 else s.changes", why: "Lean のモデルが、新しく加えたコードの頁で回数を進める", broken: "        changes := s.changes" },
         ],
         breaks: &[
             |repo| repo.edit(FAST_RS, |text| text.replace(CODE_SEEN_DIFFERS, "        if self.code_seen.is_none() {")),
@@ -660,12 +663,14 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "flux-shapes",
-        about: "Flux が確かめる crate (kome、kome-host-std、kome-trace) で、Flux の推論が内部エラーで止まる書き方 (`fold` の閉包で組を分解する) をしない (2026-12-01 の CI の flux)",
+        about: "Flux が確かめる crate (kome、kome-host-std、kome-trace) で、Flux の推論が内部エラーで止まる書き方 (`fold` の閉包で組を分解する、閉包で可変の参照を返して Option<&mut _> を作る) をしない (2026-12-01 と 2026-12-03 の CI の flux)",
         check: flux_shapes,
         keeps: &[],
         breaks: &[
             |repo| repo.append("crates/kome/src/audit.rs", "fn flux_folded(items: &[(u32, u64)]) -> u64 {\n    items.iter().fold(0u64, |total, (_, item)| total.saturating_add(*item))\n}"),
             |repo| repo.append(HOST_RS, "fn flux_folded(items: &[(u32, u64)]) -> u64 {\n    items.iter().fold(0u64, |total, &(_, item): &(u32, u64)| total.saturating_add(item))\n}"),
+            |repo| repo.append("crates/kome/src/due.rs", "fn flux_projected(slot: &mut Option<(u32, u64)>) {\n    if let Some(second) = slot.as_mut().map(|pair| &mut pair.1) {\n        *second = 0;\n    }\n}"),
+            |repo| repo.append("crates/kome/src/due.rs", "fn flux_projected(slot: &mut Option<(u32, u64)>) {\n    if let Some(second) = slot.as_mut().map(|pair| { let inner = pair; &mut inner.1 }) {\n        *second = 0;\n    }\n}"),
         ],
     },
     Rule {

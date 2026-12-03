@@ -46,11 +46,15 @@ structure State where
   dirty : Nat → Nat → Bool
   /-- プロセスの表の頁の大きさが、コードの頁の粒度と同じか。 -/
   fast : Nat → Bool
+  /-- コードの頁を加えた回数 (`CodePages::changes`)。 -/
+  changes : Nat
+  /-- プロセスの表が書き込みの側を合わせた、コードの頁を加えた回数 (`SoftTlb::code_seen`)。 -/
+  seen : Nat → Option Nat
 
 /-- 何も無い状態。 -/
 def State.empty : State :=
   { space := fun _ _ => none, table := fun _ _ => none, code := fun _ => false, dirty := fun _ _ => false,
-    fast := fun _ => true }
+    fast := fun _ => true, changes := 0, seen := fun _ => none }
 
 /-- 操作。`slots` (項目の数) は `step` の引数で、操作には入らない。 -/
 inductive Op where
@@ -111,6 +115,15 @@ def barWrites (table : Nat → Option Entry) (spot : Nat) : Nat → Option Entry
 def barAll (table : Nat → Option Entry) : Nat → Option Entry :=
   fun i => (table i).map fun e => { e with write := false }
 
+/-- 表の書き込みの側を、コードの頁を加えた回数に合わせる。覚えた回数と違えば (他の表を通して頁が加わった)、
+全ての項目の書き込みの側を空けて回数を覚える (`SoftTlb::align_code`。自前レビュー 538391c S5)。 -/
+def alignCode (s : State) (p : Nat) : State :=
+  if s.seen p = some s.changes then s
+  else
+    { s with
+      table := fun q => if q = p then barAll (s.table p) else s.table q
+      seen := fun q => if q = p then some s.changes else s.seen q }
+
 /-- `page` の項目を埋める。許されないアクセスと、コードの頁への書き込みは、何も変えない。 -/
 def fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) : State :=
   match s.space p page with
@@ -128,7 +141,9 @@ def fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) : State :=
                    write := v.writable && !s.code v.spot && (write || s.dirty p v.spot) }
           else s.table q i }
 
-/-- `page` のコードを変換する。実行できる頁だけが通り、その実体の頁は全ての表で書けなくなる。 -/
+/-- `page` のコードを変換する。実行できる頁だけが通り、その実体の頁は全ての表で書けなくなる。
+新しく加えた頁なら加えた回数が一つ増え、変換した表が直前の回数に合っていたなら、その表は新しい回数に合う
+(増えたのは、全ての表で空けた今の頁だけである)。 -/
 def translate (s : State) (p page : Nat) : State :=
   match s.space p page with
   | none => s
@@ -136,7 +151,10 @@ def translate (s : State) (p page : Nat) : State :=
     if v.executable = true then
       { s with
         code := fun spot => if spot = v.spot then true else s.code spot
-        table := fun q => barWrites (s.table q) v.spot }
+        table := fun q => barWrites (s.table q) v.spot
+        changes := if s.code v.spot = false then s.changes + 1 else s.changes
+        seen := fun q =>
+          if q = p ∧ s.code v.spot = false ∧ s.seen p = some s.changes then some (s.changes + 1) else s.seen q }
     else s
 
 /-- `first` から `count` 頁の権限を変える。見え方の無い頁が範囲にあれば拒み、何も変えない。
@@ -185,7 +203,7 @@ def step (slots : Nat) (s : State) : Op → State
       space := fun q page => if q = p ∧ inRange first count page then none else s.space q page
       table := fun q => if q = p then dropRange (s.table p) first count else s.table q }
   | .protect p first count r w x => protect s p first count r w x
-  | .fill p page write => fill slots s p page write
+  | .fill p page write => fill slots (alignCode s p) p page write
   | .translate p page => translate s p page
   | .release spot => { s with code := fun other => if other = spot then false else s.code other }
   | .take p =>
@@ -197,11 +215,13 @@ def step (slots : Nat) (s : State) : Op → State
     { s with
       space := fun q page => if q = p then none else s.space q page
       table := fun q i => if q = p then none else s.table q i
-      dirty := fun q spot => if q = p then false else s.dirty q spot }
+      dirty := fun q spot => if q = p then false else s.dirty q spot
+      seen := fun q => if q = p then none else s.seen q }
   | .wide p =>
     { s with
       fast := fun q => if q = p then false else s.fast q
-      table := fun q i => if q = p then none else s.table q i }
+      table := fun q i => if q = p then none else s.table q i
+      seen := fun q => if q = p then none else s.seen q }
 
 /-- 操作の列を、何も無い状態から順に行う。 -/
 def run (slots : Nat) (ops : List Op) : State :=
@@ -340,6 +360,30 @@ theorem ok_fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) (h : Ok 
           · rw [pick_else hset]
             exact h3
 
+theorem ok_alignCode (s : State) (p : Nat) (h : Ok s) : Ok (alignCode s p) := by
+  unfold alignCode
+  by_cases hseen : s.seen p = some s.changes
+  · rw [pick_then hseen]
+    exact h
+  · rw [pick_else hseen]
+    intro q i e he
+    dsimp only at he
+    by_cases hq : q = p
+    · subst hq
+      simp only [ite_true] at he
+      obtain ⟨e0, ht, hpage, hspot, hread, hwrite⟩ := barAll_some he
+      obtain ⟨v0, hv0, hspot0, hread0, _⟩ := h q i e0 ht
+      refine ⟨v0, by rw [hpage]; exact hv0, by rw [hspot]; exact hspot0, fun hr => hread0 (hread ▸ hr), ?_⟩
+      intro hw
+      rw [hwrite] at hw
+      cases hw
+    · simp only [pick_else hq] at he
+      exact h q i e he
+
+theorem alignCode_fast (s : State) (p : Nat) : (alignCode s p).fast = s.fast := by
+  unfold alignCode
+  split <;> rfl
+
 theorem ok_protect (s : State) (p first count : Nat) (r w x : Bool) (h : Ok s) :
     Ok (protect s p first count r w x) := by
   unfold protect
@@ -453,7 +497,7 @@ theorem ok_step (slots : Nat) (s : State) (op : Op) (h : Ok s) : Ok (step slots 
       show (if q = p ∧ inRange first count e.page = true then none else s.space q e.page) = some v
       simp [hq, hv]
   | protect p first count r w x => exact ok_protect s p first count r w x h
-  | fill p page write => exact ok_fill slots s p page write h
+  | fill p page write => exact ok_fill slots (alignCode s p) p page write (ok_alignCode s p h)
   | translate p page => exact ok_translate s p page h
   | release spot =>
     intro q i e he
@@ -567,6 +611,22 @@ theorem quiet_empty : Quiet State.empty := by
   intro p i h
   simp [State.empty] at h
 
+theorem alignCode_quiet (s : State) (p : Nat) (h : Quiet s) : Quiet (alignCode s p) := by
+  intro q i hq
+  rw [alignCode_fast] at hq
+  unfold alignCode
+  split
+  · exact h q i hq
+  · dsimp only
+    by_cases hp : q = p
+    · subst hp
+      simp only [ite_true]
+      unfold barAll
+      rw [h q i hq]
+      rfl
+    · simp only [pick_else hp]
+      exact h q i hq
+
 theorem fill_fast (slots : Nat) (s : State) (p page : Nat) (write : Bool) :
     (fill slots s p page write).fast = s.fast := by
   unfold fill
@@ -583,6 +643,35 @@ theorem fill_fast (slots : Nat) (s : State) (p page : Nat) (write : Bool) :
         by_cases hc : write = true ∧ s.code v.spot = true
         · rw [pick_then hc]
         · rw [pick_else hc]
+
+theorem quiet_fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) (h : Quiet s) :
+    Quiet (fill slots s p page write) := by
+  intro q i hq
+  have hs : s.fast q = false := by rw [fill_fast] at hq; exact hq
+  unfold fill
+  cases s.space p page with
+  | none => exact h q i hs
+  | some v =>
+    dsimp only
+    by_cases ha : (if write then v.writable else v.readable) = false
+    · rw [pick_then ha]
+      exact h q i hs
+    rw [pick_else ha]
+    by_cases hf : s.fast p = false
+    · rw [pick_then hf]
+      exact h q i hs
+    rw [pick_else hf]
+    by_cases hc : write = true ∧ s.code v.spot = true
+    · rw [pick_then hc]
+      exact h q i hs
+    rw [pick_else hc]
+    dsimp only
+    by_cases hslot : q = p ∧ i = page % slots
+    · obtain ⟨hp, _⟩ := hslot
+      subst hp
+      exact absurd hs hf
+    · rw [pick_else hslot]
+      exact h q i hs
 
 theorem protect_fast (s : State) (p first count : Nat) (r w x : Bool) :
     (protect s p first count r w x).fast = s.fast := by
@@ -629,32 +718,8 @@ theorem quiet_step (slots : Nat) (s : State) (op : Op) (h : Quiet s) : Quiet (st
         exact h q i hs
     · exact h q i hs
   | fill p page write =>
-    have hs : s.fast q = false := by simpa [step, fill_fast] using hq
     simp only [step]
-    unfold fill
-    cases s.space p page with
-    | none => exact h q i hs
-    | some v =>
-      dsimp only
-      by_cases ha : (if write then v.writable else v.readable) = false
-      · rw [pick_then ha]
-        exact h q i hs
-      rw [pick_else ha]
-      by_cases hf : s.fast p = false
-      · rw [pick_then hf]
-        exact h q i hs
-      rw [pick_else hf]
-      by_cases hc : write = true ∧ s.code v.spot = true
-      · rw [pick_then hc]
-        exact h q i hs
-      rw [pick_else hc]
-      dsimp only
-      by_cases hslot : q = p ∧ i = page % slots
-      · obtain ⟨hp, _⟩ := hslot
-        subst hp
-        exact absurd hs hf
-      · rw [pick_else hslot]
-        exact h q i hs
+    exact quiet_fill slots (alignCode s p) p page write (alignCode_quiet s p h) q i (by simpa [step] using hq)
   | translate p page =>
     have hs : s.fast q = false := by simpa [step, translate_fast] using hq
     simp only [step]

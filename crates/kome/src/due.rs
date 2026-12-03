@@ -185,15 +185,39 @@ impl Kernel {
     /// - 不変: 持ち主の位置の記録が列と一致する @inv(TIME-1)
     fn due_seat(&mut self, at: usize) -> Result<(), Error> {
         let entry = *self.due.get(at).ok_or(BROKEN)?;
-        let booking = match entry.what {
-            Due::Timer(timer) => self.timers.get_mut(timer).and_then(|timer| timer.armed.as_mut()).map(|armed| &mut armed.booking),
-            Due::Wait(thread) => match self.threads.get_mut(thread).map(|thread| &mut thread.run) {
-                Some(Run::Blocked(wait)) => wait.due.as_mut(),
-                Some(Run::Ready | Run::Running { .. } | Run::Servicing) | None => None,
-            },
-        };
-        let booking = booking.filter(|booking| booking.at == entry.at && booking.seq == entry.seq).ok_or(BROKEN)?;
-        booking.place = at;
-        Ok(())
+        // 持ち主の記録への参照を、Option の組み合わせ (map / and_then) で作らずに一段ずつ引く。組み合わせで作った
+        // 可変の参照へ書くと、Flux が内部エラーで止まる (2026-12-03 の CI。docs/flux.md の表)。
+        match entry.what {
+            Due::Timer(timer) => {
+                let Some(timer) = self.timers.get_mut(timer) else { return Err(BROKEN) };
+                let Some(armed) = timer.armed.as_mut() else { return Err(BROKEN) };
+                seat(&mut armed.booking, entry, at)
+            }
+            Due::Wait(thread) => {
+                let Some(thread) = self.threads.get_mut(thread) else { return Err(BROKEN) };
+                let wait = match &mut thread.run {
+                    Run::Blocked(wait) => wait,
+                    Run::Ready | Run::Running { .. } | Run::Servicing => return Err(BROKEN),
+                };
+                let Some(booking) = wait.due.as_mut() else { return Err(BROKEN) };
+                seat(booking, entry, at)
+            }
+        }
     }
+}
+
+/// 持ち主の記録 `booking` が列の項目 `entry` のものなら、位置を `at` にする。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 記録の時刻か登録順が `entry` と違えば `Broken(TimeOrder)`
+/// - 後: 記録の位置が `at`
+/// - 変える: booking
+/// - 失敗: 何も変えない
+fn seat(booking: &mut Booking, entry: DueEntry, at: usize) -> Result<(), Error> {
+    if booking.at != entry.at || booking.seq != entry.seq {
+        return Err(BROKEN);
+    }
+    booking.place = at;
+    Ok(())
 }
