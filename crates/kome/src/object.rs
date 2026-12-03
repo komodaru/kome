@@ -264,7 +264,7 @@ impl Kernel {
     /// - 前: なし
     /// - 拒む: `object` か `process` が生きていなければ `Stale`/`Foreign`。`process` が `object` を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)。kome が数を決める資源なら `Refused(DrivenObject)`。新しい数が上限を超えれば `Refused(SignalOverflow)` @test(limits_are_refusals)
     /// - 後: 変更前の数を返し、数を変え、成立した待機を登録順に確定する @test(waiters_are_woken_in_registration_order) @test(wait_all_takes_everything_at_once_or_nothing)
-    /// - 変える: self.objects, self.threads, self.due, self.effects
+    /// - 変える: self.objects, self.threads, self.due, self.effects, self.timers
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 成立した待機は登録順に起きる @test(waiters_are_woken_in_registration_order)
     /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2) @inv(WAIT-1)
@@ -302,7 +302,7 @@ impl Kernel {
     /// - 前: `object` は生きている (kome 自身の通知先として固定してある)
     /// - 拒む: `object` が無ければ `Broken(ObjectRefs)`。待機の確定で内部の食い違いがあれば `Broken(..)`
     /// - 後: 数が 1 増え (上限で止まる)、成立した待機を登録順に確定する
-    /// - 変える: self.objects, self.threads, self.due, self.effects
+    /// - 変える: self.objects, self.threads, self.due, self.effects, self.timers
     /// - 失敗: 何も変えない
     /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2)
     pub(crate) fn raise(&mut self, object: ObjectId) -> Result<(), Error> {

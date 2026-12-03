@@ -13,3 +13,4 @@ free	資源を作る全ての操作 (表のスロットの数ぶん)	資源を�
 limbo	unmap (外す実体つきマッピングの数ぶん)	unmap	同じ操作
 bytes	create_channel (通信路の容量ぶん)	send	通信路が、容量ぶんの記憶域を持っていない
 frames	create_channel (メッセージの数の上限ぶん、一つにつき FRAME_BYTES を通信路のバイト数に数える)	send	通信路が、容量ぶんの記憶域を持っていない
+due	arm_timer、wait (期限の列の席を一つ。due_reserve)	arm_timer、wait、advance (周期の次回は、取り出したばかりの席を使う)	同じ操作

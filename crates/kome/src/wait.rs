@@ -12,11 +12,12 @@
 use crate::effect::Effect;
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ThreadId};
+use crate::due::Booking;
 use crate::kernel::{Due, Kernel};
 use crate::object::SignalMode;
 use crate::store::{List, TryClone};
 use crate::thread::Run;
-use crate::time::{Deadline, Instant};
+use crate::time::Deadline;
 
 /// 待機の成立条件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,8 +77,8 @@ impl TryClone for Wait {
 pub(crate) struct Wait {
     pub(crate) targets: List<ObjectId>,
     pub(crate) mode: WaitMode,
-    /// 期限と、期限の列での登録順。
-    pub(crate) due: Option<(Instant, u64)>,
+    /// 期限と、期限の列での登録順と位置。
+    pub(crate) due: Option<Booking>,
     pub(crate) interruptible: Interruptible,
 }
 
@@ -91,7 +92,7 @@ impl Kernel {
     /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、サービス中でなければ `Refused(NotServicing)`。対象が上限より多ければ `Exhausted(WaitTargets)`、対象が生きていなければ `Stale`/`Foreign`、スレッドのプロセスが対象を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)、固定の数が溢れれば `Exhausted(Pins)`、同じ対象が二度あれば `Refused(DuplicateTarget)`。列・期限・`Effect` の席が取れなければ `Exhausted(..)` @test(wait_validates_before_changing_anything) @test(limits_are_refusals)
     /// - 後: 成立していれば対象を消費して `Done` を返す。期限が過ぎていれば `Done(TimedOut)`。どちらでもなければ対象と期限に登録して `Blocked` を返し、結果は `WaitDone` で一度だけ届く @test(a_satisfied_wait_does_not_register) @test(wait_all_takes_everything_at_once_or_nothing) @test(a_wait_times_out_exactly_once_at_its_deadline)
-    /// - 変える: self.threads, self.objects, self.due, self.seq, self.effects
+    /// - 変える: self.threads, self.objects, self.due, self.seq, self.effects, self.timers
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(wait_validates_before_changing_anything) @frame
     /// - 順序: 同じ資源を待つ待機は登録順に起き、同じ時刻の期限は登録順に来る @test(waiters_are_woken_in_registration_order) @test(same_instant_deadlines_fire_in_registration_order)
     /// - 不変: 登録は対象・期限と一対一で、成立した待機を登録したまま残さない @inv(WAIT-1) @inv(WAIT-2) @inv(TIME-1) @inv(OBJ-1) @inv(FX-1)
@@ -133,7 +134,7 @@ impl Kernel {
             self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.reserve(1)?;
         }
         if due.is_some() {
-            self.due.reserve(1)?;
+            self.due_reserve()?;
         }
         self.effects.promise(1)?;
         // ここから下は確定。
@@ -146,16 +147,15 @@ impl Kernel {
             object.add_pin()?;
             object.waiters.push_reserved(thread, Invariant::WaitOnce)?;
         }
-        let due = match due {
-            Some(at) => {
-                let seq = self.next_seq();
-                self.due_insert(at, seq, Due::Wait(thread))?;
-                Some((at, seq))
-            }
+        let booking = match due {
+            Some(at) => Some(Booking { at, seq: self.next_seq(), place: self.due.len() }),
             None => None,
         };
         let entry = self.threads.get_mut(thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
-        entry.run = Run::Blocked(Wait { targets: list, mode, due, interruptible });
+        entry.run = Run::Blocked(Wait { targets: list, mode, due: booking, interruptible });
+        if let Some(booking) = booking {
+            self.due_insert(booking.at, booking.seq, Due::Wait(thread))?;
+        }
         Ok(WaitStart::Blocked)
     }
 
@@ -167,7 +167,7 @@ impl Kernel {
     /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、待機中でなければ `Refused(NotWaiting)`、割り込みを受け付けない待機なら `Refused(NotInterruptible)` @test(only_interruptible_waits_are_interrupted)
     /// - 後: 待機の登録が対象・期限・固定から外れ、スレッドはサービス中に戻り、`WaitDone` の席を返す @test(only_interruptible_waits_are_interrupted) @test(a_closed_object_lives_until_its_waiters_leave)
-    /// - 変える: self.threads, self.objects, self.due, self.effects
+    /// - 変える: self.threads, self.objects, self.due, self.effects, self.timers
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 中断した待機に `WaitDone` は届かない @test(every_property_holds_for_any_operation_sequence)
     /// - 不変: 待機の結果は一つだけ確定する @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1) @inv(FX-1)
@@ -245,7 +245,7 @@ impl Kernel {
     /// - 前: `wait` は `thread` の登録済みの待機
     /// - 拒む: 対象の待機列や期限の列に登録が無ければ `Broken(WaitOnce)` か `Broken(DueList)`、固定が食い違えば `Broken(..)`
     /// - 後: 待機が対象の待機列・期限の列・固定のどこにも残らない。確保しない @test(terminating_a_blocked_thread_removes_its_wait) @test(a_closed_object_lives_until_its_waiters_leave)
-    /// - 変える: self.objects, self.due, self.effects
+    /// - 変える: self.objects, self.due, self.effects, self.timers, self.threads
     /// - 失敗: 何も変えない
     /// - 不変: 登録は対象・期限と一対一 @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1)
     pub(crate) fn detach_wait(&mut self, thread: ThreadId, wait: &Wait) -> Result<(), Error> {
@@ -259,12 +259,12 @@ impl Kernel {
     /// - 前: `wait` は `thread` の登録済みの待機。`settling` があれば、それは `wait` の対象の一つで、呼ぶのは `settle` だけ @caller
     /// - 拒む: 対象の待機列や期限の列に登録が無ければ `Broken(WaitOnce)` か `Broken(DueList)`、固定が食い違えば `Broken(..)`
     /// - 後: 待機が `settling` 以外の対象の待機列・期限の列・固定のどこにも残らない。確保しない @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
-    /// - 変える: self.objects, self.due, self.effects
+    /// - 変える: self.objects, self.due, self.effects, self.timers, self.threads
     /// - 失敗: 何も変えない
     /// - 不変: 登録は対象・期限と一対一 (`settling` の分は settle が戻す) @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1)
     fn detach_wait_except(&mut self, thread: ThreadId, wait: &Wait, settling: Option<ObjectId>) -> Result<(), Error> {
-        if let Some((at, seq)) = wait.due {
-            self.due_remove(at, seq, Due::Wait(thread))?;
+        if let Some(booking) = wait.due {
+            self.due_remove(booking, Due::Wait(thread))?;
         }
         for target in wait.targets.iter().filter(|target| Some(**target) != settling) {
             self.leave_wait(*target, thread)?;
@@ -278,7 +278,7 @@ impl Kernel {
     /// - 前: `outcome` は `thread` の待機について成立した結果か時間切れ
     /// - 拒む: `thread` が待機中でなければ `Broken(WaitOnce)`。他は呼んだ関数の `Broken`
     /// - 後: 対象を消費し、`WaitDone` を予約した席で出し、登録を外して、スレッドがサービス中に戻る @test(waiters_are_woken_in_registration_order) @test(a_wait_times_out_exactly_once_at_its_deadline)
-    /// - 変える: self.threads, self.objects, self.due, self.effects
+    /// - 変える: self.threads, self.objects, self.due, self.effects, self.timers
     /// - 失敗: 何も変えない
     /// - 不変: 待機の結果は一つだけ確定し、その通知は対象の破棄の通知より先に出る @inv(WAIT-1) @inv(FX-1)
     pub(crate) fn finish_wait(&mut self, thread: ThreadId, outcome: WaitOutcome) -> Result<(), Error> {
@@ -292,7 +292,7 @@ impl Kernel {
     /// - 前: `outcome` は `thread` の待機について成立した結果か時間切れ。`settling` があれば、それは待機の対象の一つで、呼ぶのは `settle` だけ @caller
     /// - 拒む: `thread` が待機中でなければ `Broken(WaitOnce)`。他は呼んだ関数の `Broken`
     /// - 後: 対象を消費し、`WaitDone` を予約した席で出し、`settling` 以外の登録を外して、スレッドがサービス中に戻る @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order) @test(waiters_are_woken_in_registration_order)
-    /// - 変える: self.threads, self.objects, self.due, self.effects
+    /// - 変える: self.threads, self.objects, self.due, self.effects, self.timers
     /// - 失敗: 何も変えない
     /// - 不変: 待機の結果は一つだけ確定し、その通知は対象の破棄の通知より先に出る @inv(WAIT-1) @inv(FX-1)
     fn finish_wait_except(&mut self, thread: ThreadId, outcome: WaitOutcome, settling: Option<ObjectId>) -> Result<(), Error> {
@@ -337,7 +337,7 @@ impl Kernel {
     /// - 前: 呼ぶ側が `object` の保持か固定を持つ (`signal` は保持を確かめ、`raise` の通知先は固定してある) @caller
     /// - 拒む: 待機列のスレッドが無いか待機中でなければ `Broken(WaitOnce)`。固定の数が食い違うか、確定した待機の固定を外して保持も固定も無くなれば `Broken(ObjectRefs)`。他は呼んだ関数の `Broken`
     /// - 後: `object` が残っていれば、その数が 0 になるか待機列の終わりまで、成立した待機を登録順に確定する。成立しない待機は登録順のまま待機列に残る。成立した待機の固定をまとめて外す (資源は呼ぶ側の保持か固定で残る)。確保しない @test(waiters_are_woken_in_registration_order) @test(a_released_object_is_reclaimed_when_its_last_waiter_is_woken) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
-    /// - 変える: self.threads, self.objects, self.due, self.effects
+    /// - 変える: self.threads, self.objects, self.due, self.effects, self.timers
     /// - 失敗: 何も変えない
     /// - 順序: 成立した待機は登録順に確定する @test(waiters_are_woken_in_registration_order) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
     /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2) @inv(WAIT-1)

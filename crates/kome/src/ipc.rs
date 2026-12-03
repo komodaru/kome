@@ -465,7 +465,7 @@ impl Kernel {
     /// - 前: なし
     /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`、その端を保持していなければ `Refused(NotHeld)`
     /// - 後: その端の保持が一つ減る。受ける端が無くなれば中身と運ばれていた保持を捨て、両端が無くなれば通信路を回収する @test(a_channel_without_receivers_drops_its_content) @test(a_carried_backing_is_released_when_nobody_can_receive_it)
-    /// - 変える: self.processes, self.channels, self.channel_bytes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes
+    /// - 変える: self.processes, self.channels, self.channel_bytes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes, self.timers
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 送る端が無くなった後、受け手は残りを読み切ってから `Ended` を受け取る @test(a_closed_end_is_seen_by_the_other_side)
     /// - 不変: 端の保持・運ばれている保持・通知は中身と一致する @inv(IPC-1) @inv(OBJ-1) @inv(MEM-1) @inv(WAIT-2)
@@ -488,7 +488,7 @@ impl Kernel {
     /// - 前: なし
     /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`。送る端か運ぶ資源を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)。長すぎれば `Refused(MessageTooLong)`、流れで資源を運べば `Refused(ParcelOnStream)`。運ぶ資源の固定が溢れれば `Exhausted(Pins)` @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 後: 受ける端が無ければ `NoReceiver`、空きが無ければ `Full` で、どちらも何も変えない。そうでなければメッセージは全部、流れは入るぶんを受け付けて数を返し、運ぶ保持を通信路へ移し、通知を中身に合わせる @test(messages_keep_their_boundaries_and_order) @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
-    /// - 変える: self.channels, self.processes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes
+    /// - 変える: self.channels, self.processes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes, self.timers
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: メッセージは送った順に受け取られ、読める・書けるの通知は二つとも新しい値にしてから待機を判定する @test(messages_keep_their_boundaries_and_order) @tla(ChannelWait:Truthful) @test(waiting_for_both_ends_never_mixes_old_and_new_levels)
     /// - 不変: 中身は容量に収まり、通知は中身と一致する。確保しない @inv(IPC-1) @inv(WAIT-2) @inv(OBJ-1)
@@ -540,7 +540,7 @@ impl Kernel {
     /// - 前: なし
     /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`。受ける端を保持していなければ `Refused(NotHeld)`。先頭のメッセージが `buffer` に入らなければ `Refused(BufferTooSmall)`。運ばれた保持を受け取れなければ (割り当て・数の溢れ・終了中) その拒否 @test(messages_keep_their_boundaries_and_order) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 後: 中身が無ければ `Empty` か (送る端が無ければ) `Ended`。そうでなければ先頭のメッセージか入るぶんのバイトを `buffer` の先頭へ写して取り除き、運ばれた保持を受け手へ移し、通知を中身に合わせる @test(messages_keep_their_boundaries_and_order) @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
-    /// - 変える: buffer, self.channels, self.processes, self.objects, self.threads, self.due, self.effects, self.backings
+    /// - 変える: buffer, self.channels, self.processes, self.objects, self.threads, self.due, self.effects, self.backings, self.timers
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame @rollback(a_carried_resource_counts_against_the_holdings_of_its_sender)
     /// - 順序: メッセージは送った順に一度ずつ受け取られる @test(messages_keep_their_boundaries_and_order) @tla(ChannelWait:NoLostWake)
     /// - 不変: 通知は中身と一致する @inv(IPC-1) @inv(WAIT-2) @inv(OBJ-1)
@@ -604,7 +604,7 @@ impl Kernel {
     /// - 前: プロセス側の保持の記録は呼んだ側が減らしてある
     /// - 拒む: 通信路が無いか端の保持が 0 なら `Broken(ChannelKept)`。他は呼んだ関数の `Broken`
     /// - 後: その端の保持が一つ減る。受ける端が無ければ中身と運ばれていた保持を捨てる。どの場合も通知を中身と残った端に合わせて待機を確定し、その後で両端が無ければ通信路を回収して通知の資源の固定を外す。確保しない @test(a_channel_without_receivers_drops_its_content) @test(process_exit_closes_its_ends) @test(the_last_close_leaves_retained_notifications_at_their_final_levels) @tla(ChannelWait:LevelsMatch)
-    /// - 変える: self.channels, self.channel_bytes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes, self.processes
+    /// - 変える: self.channels, self.channel_bytes, self.objects, self.threads, self.due, self.effects, self.backings, self.backing_bytes, self.processes, self.timers
     /// - 失敗: 何も変えない
     /// - 不変: 端の保持の数は保持者の数と一致する @inv(IPC-1) @inv(OBJ-1) @inv(MEM-1)
     pub(crate) fn drop_end(&mut self, channel: ChannelId, end: End) -> Result<(), Error> {
@@ -651,7 +651,7 @@ impl Kernel {
     /// - 前: なし
     /// - 拒む: 通信路か通知の資源が無ければ `Broken(ChannelKept)`。他は呼んだ関数の `Broken`
     /// - 後: 二つの通知の数をどちらも中身に合わせてから、変わった資源の待機を確定する @test(waiting_for_both_ends_never_mixes_old_and_new_levels) @tla(ChannelWait:LevelsMatch)
-    /// - 変える: self.objects, self.threads, self.due, self.effects
+    /// - 変える: self.objects, self.threads, self.due, self.effects, self.timers
     /// - 失敗: 何も変えない
     /// - 不変: 通知は中身と一致し、成立した待機を残さない @inv(IPC-1) @inv(WAIT-2)
     fn sync_channel(&mut self, channel: ChannelId) -> Result<(), Error> {

@@ -388,7 +388,7 @@ impl Kernel {
     /// - 前: Personality はゲストから見える出力を全て書いた @caller
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`、確定していないか公開済みなら `Refused(IoNotPublishable)` @test(completion_is_accepted_only_while_in_flight)
     /// - 後: 公開済みになり、確定した結果を返し、通知先があればその数を一つ増やして待機を確定する @test(completion_wakes_the_waiter_only_after_publication)
-    /// - 変える: self.ios, self.objects, self.threads, self.due, self.effects
+    /// - 変える: self.ios, self.objects, self.threads, self.due, self.effects, self.timers
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 起こされたスレッドは書き終えた結果だけを読む @tla(IoLifecycle:NoWakeBeforeOutput)
     /// - 不変: 成立した待機を残さない @inv(IO-1) @inv(WAIT-2)

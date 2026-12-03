@@ -423,12 +423,12 @@ impl Kernel {
             }
             let satisfiable = self.evaluate(wait.targets.as_slice(), wait.mode).ok().flatten().is_some();
             ensure(!satisfiable, Invariant::WaitNoLostWake, "成立している待機が登録されたまま残っている")?;
-            if let Some((at, seq)) = wait.due {
+            if let Some(booking) = wait.due {
                 let listed = count(
-                    self.due.iter().filter(|e| e.at == at && e.seq == seq && e.what == Due::Wait(id)),
+                    self.due.iter().filter(|e| e.at == booking.at && e.seq == booking.seq && e.what == Due::Wait(id)),
                 );
                 ensure(listed == 1, Invariant::WaitOnce, "待機の期限が期限の列にちょうど一度現れない")?;
-                ensure(at > self.now, Invariant::WaitOnce, "期限を過ぎた待機が登録されたまま残っている")?;
+                ensure(booking.at > self.now, Invariant::WaitOnce, "期限を過ぎた待機が登録されたまま残っている")?;
             }
         }
         for (id, object) in self.objects.iter() {
@@ -448,20 +448,20 @@ impl Kernel {
     /// - 後: 期限の列は (時刻, 登録順) の順で、待機・タイマと一対一 @inv(TIME-1)
     fn audit_time(&self) -> Result<(), Violation> {
         let due = self.due.as_slice();
-        let sorted = due.iter().zip(due.iter().skip(1)).all(|(a, b)| (a.at, a.seq) <= (b.at, b.seq));
-        ensure(sorted, Invariant::TimeOrder, "期限の列が (時刻, 登録順) の順でない")?;
-        for entry in self.due.iter() {
-            let real = match entry.what {
-                Due::Wait(thread) => self.threads.get(thread).is_some_and(
-                    |t| matches!(&t.run, Run::Blocked(wait) if wait.due == Some((entry.at, entry.seq))),
-                ),
-                Due::Timer(timer) => self
-                    .timers
-                    .get(timer)
-                    .and_then(|t| t.armed)
-                    .is_some_and(|armed| armed.at == entry.at && armed.seq == entry.seq),
+        // ヒープの順序: どの項目も、親 ((位置 - 1) / 2) より先には来ない。
+        let ordered = due.iter().enumerate().skip(1).all(|(at, entry)| at.checked_sub(1).and_then(|below| due.get(below >> 1)).is_some_and(|parent| !entry.before(parent)));
+        ensure(ordered, Invariant::TimeOrder, "期限の列が (時刻, 登録順) のヒープの順序でない")?;
+        for (place, entry) in due.iter().enumerate() {
+            let booking = match entry.what {
+                Due::Wait(thread) => self.threads.get(thread).and_then(|t| match &t.run {
+                    Run::Blocked(wait) => wait.due,
+                    Run::Ready | Run::Running { .. } | Run::Servicing => None,
+                }),
+                Due::Timer(timer) => self.timers.get(timer).and_then(|t| t.armed).map(|armed| armed.booking),
             };
+            let real = booking.is_some_and(|booking| booking.at == entry.at && booking.seq == entry.seq);
             ensure(real, Invariant::TimeOrder, "期限の列に、対応する待機もタイマも無い項目がある")?;
+            ensure(booking.is_some_and(|booking| booking.place == place), Invariant::TimeOrder, "期限を持つものが覚えている列の位置が、実際の位置と違う")?;
         }
         let armed = count(self.timers.iter().filter(|(_, timer)| timer.armed.is_some()));
         let waits = count(

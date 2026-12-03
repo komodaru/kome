@@ -29,6 +29,7 @@ const IPC_RS: &str = "crates/kome/src/ipc.rs";
 const AUDIT_RS: &str = "crates/kome/src/audit.rs";
 const OBJECT_RS: &str = "crates/kome/src/object.rs";
 const PROCESS_RS: &str = "crates/kome/src/process.rs";
+const WAIT_RS: &str = "crates/kome/src/wait.rs";
 const BACKEND_RS: &str = "crates/kome/src/backend.rs";
 const HOST_RS: &str = "crates/kome-host-std/src/lib.rs";
 const STAGE_RS: &str = "crates/kome-host-std/src/stage.rs";
@@ -466,6 +467,22 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(IPC_RS, |text| text.replace("owner.backings.depart(backing)", "owner.backings.sub(backing)")),
             |repo| repo.edit(PROCESS_RS, |text| text.replace("        if self.used() >= u64::from(limit) {", "        if u64::try_from(self.list.len()).unwrap_or(u64::MAX) >= u64::from(limit) {")),
             |repo| repo.edit(IPC_RS, |text| text.replace("                owner.objects.can_depart(object, limit)", "                owner.objects.require(object)")),
+        ],
+    },
+    Rule {
+        id: "due-heap",
+        about: "期限の列はヒープで、持ち主が位置を覚える。周期タイマの過ぎた周期は一度の取り出しでまとめて処理する (自前レビュー 538391c §P1 §S4)",
+        check: due_heap,
+        keeps: &[
+            Keep { path: AUDIT_RS, needle: "ensure(booking.is_some_and(|booking| booking.place == place), Invariant::TimeOrder,", why: "監査が、持ち主の覚えている位置と列の実際の位置を突き合わせる", broken: "ensure(true, Invariant::TimeOrder," },
+            Keep { path: TIMER_RS, needle: "            if still == waiting {", why: "起きた待機の無い周期の後は、残りの周期を一度に足す (過ぎた周期の数に比例する手数を掛けない)", broken: "            if false {" },
+            Keep { path: TESTS_RS, needle: "fn catching_up_many_periods_matches_one_period_at_a_time() {", why: "まとめた処理が一周期ずつの処理と同じ結果になる", broken: "fn catching_up() {" },
+            Keep { path: TESTS_RS, needle: "fn the_deadline_heap_keeps_every_booking_at_its_place() {", why: "出し入れを混ぜても、ヒープの順序と位置の記録が保たれる", broken: "fn heap() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(TIMER_RS, |text| text.replace("if self.due_pop()? != Some(entry) {", "if self.due.remove(0) != Some(entry) {")),
+            |repo| repo.append(TIMER_RS, "fn late(kernel: &mut Kernel, at: usize, entry: DueEntry) { let _ = kernel.due.insert(at, entry, Invariant::TimeOrder); }"),
+            |repo| repo.append(WAIT_RS, "fn gone(kernel: &mut Kernel, thread: ThreadId) { let _ = kernel.due.remove_first(|entry| entry.what == Due::Wait(thread)); }"),
         ],
     },
     Rule {
@@ -1085,8 +1102,8 @@ pub const RULES: &[Rule] = &[
             Keep { path: SIM_RS, needle: "        .with_advance_batch(NonZeroU32::MIN.saturating_add(1))\n", why: "決定的シミュレーションが、advance が区切って返る経路を通らない (目安を小さくする)", broken: "" },
         ],
         breaks: &[
-            |repo| repo.edit(TIMER_RS, |text| text.replace("if fired >= batch && last != Some(entry.at) {", "if false {")),
-            |repo| repo.edit(TIMER_RS, |text| text.replace("if fired >= batch && last != Some(entry.at) {", "if fired >= batch {")),
+            |repo| repo.edit(TIMER_RS, |text| text.replace("if taken >= batch && last != Some(entry.at) {", "if false {")),
+            |repo| repo.edit(TIMER_RS, |text| text.replace("if taken >= batch && last != Some(entry.at) {", "if taken >= batch {")),
             |repo| repo.edit("crates/kome-testkit/tests/headless.rs", |text| text.replace("while self.k.advance(to).unwrap().more() {}", "let _ = self.k.advance(to).unwrap();")),
             |repo| repo.edit(SIM_RS, |text| text.replace("if !advanced.more() {", "if true {")),
         ],
@@ -1195,15 +1212,15 @@ pub const RULES: &[Rule] = &[
         keeps: &[],
         breaks: &[
             // 表の欄が契約より狭い (契約の「変える」の欄を一つ落とす)。
-            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("Frame { op: \"arm_timer\", changes: &[\"timers\", \"due\", \"seq\"] },", "Frame { op: \"arm_timer\", changes: &[\"timers\", \"due\"] },", 1)),
+            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("Frame { op: \"arm_timer\", changes: &[\"timers\", \"due\", \"threads\", \"seq\"] },", "Frame { op: \"arm_timer\", changes: &[\"timers\", \"due\", \"threads\"] },", 1)),
             // Kernel に無い欄。
             |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("Frame { op: \"set_quota\", changes: &[\"processes\"] },", "Frame { op: \"set_quota\", changes: &[\"processes\", \"quotas\"] },", 1)),
             // 契約の「変える」が変わったのに表が古い。
-            |repo| repo.edit("crates/kome/src/timer.rs", |text| text.replacen("    /// - 変える: self.timers, self.due\n", "    /// - 変える: self.timers, self.due, self.seq\n", 1)),
+            |repo| repo.edit("crates/kome/src/timer.rs", |text| text.replacen("    /// - 変える: self.timers, self.due, self.threads\n", "    /// - 変える: self.timers, self.due, self.threads, self.seq\n", 1)),
             // 名前と違う操作を呼ぶ。
             |repo| repo.edit(crate::frames::SIM_RS, |text| text.replacen("self.quiet(\"set_quota\", |k| k.set_quota(", "self.quiet(\"set_priority\", |k| k.set_quota(", 1)),
             // 表に無い操作を照合つきで呼ぶ、照合しない操作が表にある。
-            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("    Frame { op: \"drop_timer\", changes: &[\"timers\", \"due\", \"objects\", \"effects\", \"processes\"] },\n", "", 1)),
+            |repo| repo.edit(crate::frames::FRAME_RS, |text| text.replacen("    Frame { op: \"drop_timer\", changes: &[\"timers\", \"due\", \"threads\", \"objects\", \"effects\", \"processes\"] },\n", "", 1)),
         ],
     },
     Rule {
@@ -1250,7 +1267,7 @@ pub const RULES: &[Rule] = &[
             // 貸す関数 (`&mut` を返す) が、それ自身でも書き込む。
             |repo| repo.edit(STORE_RS, |text| text.replacen("        self.items.get_mut(at)\n", "        self.items.truncate(at.saturating_add(1));\n        self.items.get_mut(at)\n", 1)),
             // `get_mut(..).ok_or(..)?.欄 = ..` の書き込みを「変える」から落とす。
-            |repo| repo.edit("crates/kome/src/timer.rs", |text| text.replacen("    /// - 変える: self.timers, self.due, self.seq\n", "    /// - 変える: self.due, self.seq\n", 1)),
+            |repo| repo.edit("crates/kome/src/timer.rs", |text| text.replacen("    /// - 変える: self.timers, self.due, self.seq, self.threads\n", "    /// - 変える: self.due, self.seq, self.threads\n", 1)),
             // `match` の枝が貸した引数 (`buffer.get_mut(..)`) への書き込みを「変える」から落とす。
             |repo| repo.edit("crates/kome/src/ipc.rs", |text| text.replacen("    /// - 変える: buffer, self.channels,", "    /// - 変える: self.channels,", 1)),
             // 試験の中の補助の関数 (`#[test]` の無い関数) を証拠にする。
@@ -1404,6 +1421,21 @@ fn carried_holdings(repo: &Repo, report: &mut Report) {
     let sendable = text.split("fn parcel_sendable(").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or_default();
     if sendable.matches(".can_depart(").count() != 2 {
         report.add_at(repo, IPC_RS, "fn parcel_sendable(", "送れるかの検査は、資源と実体のどちらも Holdings::can_depart で上限を確かめる");
+    }
+}
+
+fn due_heap(repo: &Repo, report: &mut Report) {
+    // 期限の列を順に並べた列として扱う呼び出し (詰め直しと線形の探索)。ヒープの出し入れは due.rs だけが行う。
+    const LINEAR: [&str; 5] = ["due.insert(", "due.remove(", "due.remove_first(", "due.as_slice().partition_point(", "due.push_within("];
+    for (path, text) in repo.under(KOME_SRC, ".rs") {
+        if path.ends_with("/due.rs") || path.ends_with("/tests.rs") {
+            continue;
+        }
+        for wrong in LINEAR {
+            if text.contains(wrong) {
+                report.add_at(repo, path, wrong, "期限の列はヒープ。出し入れは due_insert / due_remove / due_pop を通す (位置の記録を保つ)");
+            }
+        }
     }
 }
 
@@ -2367,7 +2399,7 @@ impl<'ast> syn::visit::Visit<'ast> for Bodies {
 fn advance_bounded(repo: &Repo, report: &mut Report) {
     let timer = repo.text(TIMER_RS);
     // 区切るのは、目安に達していて、次の期限の時刻が直前に処理した期限と違うときだけ。
-    if !timer.contains("if fired >= batch && last != Some(entry.at) {") || !timer.contains("let batch = self.limits.advance_batch().get();") {
+    if !timer.contains("if taken >= batch && last != Some(entry.at) {") || !timer.contains("let batch = self.limits.advance_batch().get();") {
         report.add_at(repo, TIMER_RS, "pub fn advance(", "advance が、目安の数を処理したところ (同じ時刻の期限を処理し終えたところ) で返っていない");
     }
     // kome の外で advance を呼ぶ関数は、残りがあるかを見る。

@@ -3,6 +3,7 @@
 //! どの試験も、操作のたびに `audit` を通す (`ok` と `drain`)。
 
 use alloc::collections::BTreeMap;
+use crate::kernel::{Due, DueEntry};
 use crate::process::Charged;
 use crate::thread::Run;
 use crate::*;
@@ -2266,13 +2267,17 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             (
-                "期限の列が (時刻, 登録順) の順でない",
+                "期限の列が (時刻, 登録順) のヒープの順序でない",
                 bent(|w| {
                     let first = w.k.due.remove(0).unwrap();
                     w.k.due.push(first).unwrap();
                 }),
             ),
             ("期限の列に、対応する待機もタイマも無い項目がある", bent(|w| w.k.due.get_mut(1).unwrap().seq += 1)),
+            (
+                "期限を持つものが覚えている列の位置が、実際の位置と違う",
+                bent(|w| w.k.timers.get_mut(w.timer).unwrap().armed.as_mut().unwrap().booking.place += 1),
+            ),
             (
                 "期限の列の長さが、設定済みのタイマと期限付きの待機の数に一致しない",
                 bent(|w| assert!(w.k.due.pop().is_some())),
@@ -3058,22 +3063,77 @@ fn registration_numbers_are_distinct_and_increase() {
     let mut w = world();
     let second = ok!(w.k, w.k.create_timer(w.p, w.event));
     ok!(w.k, w.k.arm_timer(second, at(200), None));
-    let seqs: Vec<u64> = w.k.due.iter().map(|entry| entry.seq).collect();
+    let mut due: Vec<(Instant, u64)> = w.k.due.iter().map(|entry| (entry.at, entry.seq)).collect();
+    due.sort_unstable();
+    let seqs: Vec<u64> = due.iter().map(|(_, seq)| *seq).collect();
     assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+}
+
+#[test]
+fn the_deadline_heap_keeps_every_booking_at_its_place() {
+    // 自前レビュー 538391c P1: 期限の列はヒープで、待機とタイマは列の中の自分の位置を覚えている。
+    // 入れる・外す・先頭を取り出すを混ぜても、audit (ヒープの順序と位置の記録) が通り、期限は
+    // (時刻, 登録順) の順に来る。
+    let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
+    let (p, _) = process(&mut k);
+    let e = event(&mut k, p);
+    let timers: Vec<TimerId> = (0..64).map(|_| ok!(k, k.create_timer(p, e))).collect();
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut armed: Vec<Option<u64>> = vec![None; timers.len()];
+    for round in 0..2_000u64 {
+        let pick = usize::try_from(next() % 64).unwrap();
+        if next() % 3 == 0 {
+            assert_eq!(ok!(k, k.disarm_timer(timers[pick])), armed[pick].is_some());
+            armed[pick] = None;
+        } else {
+            let when = k.now().nanos() + 1 + next() % 500;
+            ok!(k, k.arm_timer(timers[pick], at(when), None));
+            armed[pick] = Some(when);
+        }
+        if round % 50 == 49 {
+            // 来るはずの期限を、(時刻, 登録順) の順に一つずつ確かめる。
+            let soonest = armed.iter().flatten().min().copied();
+            assert_eq!(k.next_deadline(), soonest.map(at));
+            if let Some(soonest) = soonest {
+                assert!(!ok!(k, k.advance(at(soonest))).more());
+                for slot in &mut armed {
+                    if slot.is_some_and(|when| when <= soonest) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        k.audit().unwrap();
+    }
+    // 残りを全部取り出すと列は空になる。
+    while ok!(k, k.advance(at(u64::MAX))).more() {}
+    assert_eq!(k.next_deadline(), None);
+    assert!(k.due.is_empty());
+    let before = DueEntry { at: at(5), seq: 2, what: Due::Timer(timers[0]) };
+    assert!(before.before(&DueEntry { at: at(5), seq: 3, ..before }) && before.before(&DueEntry { at: at(6), seq: 1, ..before }));
+    assert!(!before.before(&before));
 }
 
 #[test]
 fn a_deadline_record_that_disagrees_is_an_internal_fault() {
     // 待機の側の期限の記録が、期限の列と食い違っている。
     let mut w = world();
-    wait_mut(&mut w.k, w.blocked).due = Some((at(100), 999));
+    let wait = wait_mut(&mut w.k, w.blocked);
+    wait.due = wait.due.map(|booking| crate::due::Booking { seq: 999, ..booking });
     assert_eq!(w.k.advance(at(150)), Err(Error::Broken(Invariant::TimeOrder)));
     let mut w = world();
-    wait_mut(&mut w.k, w.blocked).due = Some((at(100), 999));
+    let wait = wait_mut(&mut w.k, w.blocked);
+    wait.due = wait.due.map(|booking| crate::due::Booking { seq: 999, ..booking });
     assert_eq!(w.k.terminate_thread(w.blocked, CODE), Err(Error::Broken(Invariant::TimeOrder)));
     // タイマの側の記録が食い違っている。
     let mut w = world();
-    w.k.timers.get_mut(w.timer).unwrap().armed.as_mut().unwrap().seq = 999;
+    w.k.timers.get_mut(w.timer).unwrap().armed.as_mut().unwrap().booking.seq = 999;
     assert_eq!(w.k.advance(at(250)), Err(Error::Broken(Invariant::TimeOrder)));
 }
 
@@ -3338,40 +3398,33 @@ fn advance_fully(k: &mut Kernel, to: Instant, batch: u32, crowd: u32) -> (u32, u
         let advanced = ok!(k, k.advance(to));
         calls = calls.saturating_add(1);
         total = total.saturating_add(u64::from(advanced.fired()));
-        assert!(advanced.fired() <= batch.saturating_add(crowd), "一度の呼び出しが目安を超えて処理した: {advanced:?}");
+        assert!(advanced.taken() <= batch.saturating_add(crowd), "一度の呼び出しが目安を超えて取り出した: {advanced:?}");
         assert_eq!(advanced.reached(), k.now());
         assert!(before <= advanced.reached() && advanced.reached() <= to);
         if !advanced.more() {
             assert_eq!(advanced.reached(), to);
             return (calls, total);
         }
-        assert!(advanced.fired() >= batch, "目安に届く前に区切った: {advanced:?}");
+        assert!(advanced.taken() >= batch, "目安に届く前に区切った: {advanced:?}");
     }
 }
 
 #[test]
 fn a_long_jump_returns_after_a_bounded_amount_of_work() {
     // 再現例: 最短の周期のタイマを設定して時刻を表せる端まで進めると、一度の呼び出しが、進めた
-    // 長さに比例する回数だけ通知を処理した (終わらないのと変わらない)。
+    // 長さに比例する回数だけ通知を処理した (終わらないのと変わらない)。待つ者がいなければ、過ぎた周期は
+    // 数を足すだけなので、一度の取り出しでまとめて処理する (自前レビュー 538391c S4)。
     let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
-    let batch = Limits::DEFAULT.advance_batch().get();
     let (p, _) = process(&mut k);
     let sem = semaphore(&mut k, p, 0, u64::MAX);
     let timer = ok!(k, k.create_timer(p, sem));
     ok!(k, k.arm_timer(timer, at(0), Some(Period::MIN)));
     let advanced = ok!(k, k.advance(at(u64::MAX)));
-    assert_eq!((advanced.fired(), advanced.more()), (batch, true));
-    // 時刻 0 から 1 ずつ batch 回。時刻は最後に処理した期限までしか進まない。
-    assert_eq!(advanced.reached(), at(u64::from(batch) - 1));
-    assert_eq!((k.now(), k.signal_count(sem), k.next_deadline()), (advanced.reached(), Ok(u64::from(batch)), Some(at(u64::from(batch)))));
-    // 続きは同じ時刻で呼び直す。通知は一回も抜けない。
-    let advanced = ok!(k, k.advance(at(u64::MAX)));
-    assert_eq!((advanced.fired(), advanced.more(), advanced.reached()), (batch, true, at(2 * u64::from(batch) - 1)));
-    assert_eq!(k.signal_count(sem), Ok(2 * u64::from(batch)));
-    // 残りが無ければ、渡した時刻に届く。
-    assert!(ok!(k, k.disarm_timer(timer)));
-    let advanced = ok!(k, k.advance(at(u64::MAX)));
-    assert_eq!((advanced.fired(), advanced.more(), advanced.reached()), (0, false, at(u64::MAX)));
+    // 時刻 0 から u64::MAX まで、u64::MAX + 1 回。数は上限で止まり、次回は表せないのでタイマは止まる。
+    assert_eq!((advanced.fired(), advanced.taken(), advanced.more(), advanced.reached()), (u32::MAX, 1, false, at(u64::MAX)));
+    assert_eq!((k.now(), k.signal_count(sem), k.next_deadline()), (at(u64::MAX), Ok(u64::MAX), None));
+    assert!(!ok!(k, k.disarm_timer(timer)));
+    k.audit().unwrap();
 }
 
 /// タイマ 3 つ (うち 1 つは過去の時刻に設定) と、期限つきの待機 4 つが混ざった状況を、時刻 20 まで
@@ -3442,9 +3495,9 @@ fn deadlines_of_one_instant_are_never_split() {
 }
 
 #[test]
-fn catching_up_a_timer_set_in_the_past_is_split_too() {
-    // 過去の時刻に設定した周期タイマは、過ぎた回数だけ現在の時刻で通知する。この追いつきも
-    // 進めた長さに比例するので、区切って返る。時刻は動かさない。
+fn catching_up_a_timer_set_in_the_past_takes_one_step() {
+    // 過去の時刻に設定した周期タイマは、過ぎた回数だけ現在の時刻で通知する。待つ者がいなければ一度の
+    // 取り出しでまとめて足し、時刻は動かさない (自前レビュー 538391c S4。以前は 1 周期ずつ回った)。
     let mut k = kernel_with(batch_of(4));
     let (p, _) = process(&mut k);
     let sem = semaphore(&mut k, p, 0, u64::MAX);
@@ -3452,8 +3505,74 @@ fn catching_up_a_timer_set_in_the_past_is_split_too() {
     assert!(!ok!(k, k.advance(at(1_000_000))).more());
     ok!(k, k.arm_timer(timer, at(0), Some(Period::MIN)));
     let advanced = ok!(k, k.advance(at(1_000_000)));
-    assert_eq!((advanced.fired(), advanced.reached(), advanced.more()), (4, at(1_000_000), true));
-    assert_eq!((k.signal_count(sem), k.next_deadline()), (Ok(4), Some(at(4))));
+    assert_eq!((advanced.fired(), advanced.taken(), advanced.reached(), advanced.more()), (1_000_001, 1, at(1_000_000), false));
+    assert_eq!((k.signal_count(sem), k.next_deadline()), (Ok(1_000_001), Some(at(1_000_001))));
+    k.audit().unwrap();
+}
+
+/// 時刻 `to` まで一周期ずつ進めたとき (advance を各周期の時刻で呼ぶ) と、一度に進めたときの、起きたことを返す。
+fn periodic_run(stepwise: bool) -> (Vec<Effect>, [u64; 2], Option<Instant>, Instant) {
+    let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
+    let (p, _) = process(&mut k);
+    let threads = [thread(&mut k, p).0, thread(&mut k, p).0, thread(&mut k, p).0, thread(&mut k, p).0];
+    // a は消費する資源 (待つ者を一つずつ起こす)、b は起こしても消費しない資源。
+    let [a, b] = [semaphore(&mut k, p, 0, 3), event(&mut k, p)];
+    let [on_a, on_b] = [ok!(k, k.create_timer(p, a)), ok!(k, k.create_timer(p, b))];
+    assert!(!ok!(k, k.advance(at(1_000))).more());
+    ok!(k, k.arm_timer(on_a, at(3), Period::new(Duration::from_nanos(7))));
+    ok!(k, k.arm_timer(on_b, at(500), Period::new(Duration::from_nanos(11))));
+    let waits: [(&[ObjectId], WaitMode, Deadline); 4] = [
+        (&[a], WaitMode::Any, Deadline::Never),
+        (&[a, b], WaitMode::All, Deadline::At(at(1_200))),
+        (&[a], WaitMode::Any, Deadline::At(at(1_100))),
+        (&[b], WaitMode::Any, Deadline::At(at(2_000))),
+    ];
+    for (thread, (targets, mode, deadline)) in threads.into_iter().zip(waits) {
+        assert_eq!(trap(&mut k, W0), thread);
+        let started = k.wait(thread, targets, mode, deadline, Interruptible::No);
+        assert_eq!(ok!(k, started), WaitStart::Blocked);
+    }
+    let _ = drain(&mut k);
+    let to = at(3_000);
+    if stepwise {
+        while let Some(next) = k.next_deadline().filter(|next| *next <= to) {
+            let next = next.max(k.now());
+            while ok!(k, k.advance(next)).more() {}
+            k.audit().unwrap();
+        }
+    }
+    while ok!(k, k.advance(to)).more() {}
+    k.audit().unwrap();
+    (drain(&mut k), [k.signal_count(a).unwrap(), k.signal_count(b).unwrap()], k.next_deadline(), k.now())
+}
+
+#[test]
+fn catching_up_many_periods_matches_one_period_at_a_time() {
+    // まとめて処理した結果 (起床の順序と結果、数、次の期限) は、一周期ずつ進めた結果と同じである。
+    let stepwise = periodic_run(true);
+    let at_once = periodic_run(false);
+    assert_eq!(at_once, stepwise);
+    assert!(stepwise.0.len() >= 4, "待機が四つとも確定していない: {:?}", stepwise.0);
+}
+
+#[test]
+fn periods_within_a_bound_are_counted_exactly() {
+    use crate::timer::Bound;
+    let seven = Period::new(Duration::from_nanos(7)).unwrap();
+    for start in [0u64, 1, 6, 100, u64::MAX - 20, u64::MAX] {
+        for limit in [0u64, 1, 7, 13, 14, 15, 1_000, u64::MAX - 7, u64::MAX] {
+            let count = |within: &dyn Fn(u64) -> bool| (1u64..).map_while(|i| i.checked_mul(7).and_then(|span| start.checked_add(span))).take_while(|t| within(*t)).take(10_001).count();
+            let before = u64::try_from(count(&|t| t < limit)).unwrap();
+            let up_to = u64::try_from(count(&|t| t <= limit)).unwrap();
+            if before > 10_000 || up_to > 10_000 {
+                // 数え上げが長すぎる組は、式で確かめる。
+                assert_eq!(Bound::UpTo(at(limit)).periods_after(at(start), seven), limit.saturating_sub(start) / 7);
+                continue;
+            }
+            assert_eq!(Bound::Before(at(limit)).periods_after(at(start), seven), before, "{start} {limit}");
+            assert_eq!(Bound::UpTo(at(limit)).periods_after(at(start), seven), up_to, "{start} {limit}");
+        }
+    }
 }
 
 // ---- 保留の記録は増え続けない (レビュー 1.3 の再現例) ----

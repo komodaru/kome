@@ -1,0 +1,199 @@
+//! 期限の列: 最も早い期限を、期限の数によらない手数で見るヒープ。
+//!
+//! 列は、(時刻, 登録順) が最も小さいものが先頭に来るヒープである。先頭を見るのは一手、
+//! 出し入れは列の長さの対数の手数で済む。期限を持つ待機とタイマは、列の中の自分の位置
+//! ([`Booking::place`]) を持つので、名指しの取り外しも探さない。整列済みの列では、入れるたびの
+//! 詰め直しと、外すたびの線形の探索と、`advance` が先頭を一つずつ抜く手数が期限の数に比例していた
+//! (自前レビュー 538391c P1)。
+
+use crate::error::{Error, Invariant};
+use crate::kernel::{Due, DueEntry, Kernel};
+use crate::thread::Run;
+use crate::time::Instant;
+
+const BROKEN: Error = Error::Broken(Invariant::TimeOrder);
+
+/// 期限を持つものが覚えている、期限の列の項目: 時刻、登録順、列の中の位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Booking {
+    pub(crate) at: Instant,
+    pub(crate) seq: u64,
+    /// 列の中の位置。列が並べ直すたびに書き換える。
+    pub(crate) place: usize,
+}
+
+impl DueEntry {
+    /// `other` より先に期限が来るか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: (時刻, 登録順) が `other` より小さいときちょうど真 @test(the_deadline_heap_keeps_every_booking_at_its_place)
+    pub(crate) fn before(&self, other: &DueEntry) -> bool {
+        (self.at, self.seq) < (other.at, other.seq)
+    }
+}
+
+impl Kernel {
+    /// 期限の列に一つ分の席を取る。[`Kernel::due_insert`] は確保しないので、入れる操作が状態を変える前に呼ぶ。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 席が取れなければ `Exhausted(..)` @test(limits_are_refusals)
+    /// - 後: 一つを確保なしで入れられる。中身は変えない
+    /// - 変える: self.due @capacity
+    /// - 失敗: 何も変えない
+    /// - 不変: 期限の列の中身は変わらない @inv(TIME-1)
+    pub(crate) fn due_reserve(&mut self) -> Result<(), Error> {
+        self.due.reserve(1)
+    }
+
+    /// 期限の列へ入れる。入れる前に、持ち主の記録の位置を列の末尾 (`self.due.len()`) にしておく。
+    ///
+    /// # 契約
+    /// - 前: 期限の列の席は確保してあり、`what` の持ち主は (`at`, `seq`) の記録を持つ @caller
+    /// - 拒む: 席が無いか持ち主の記録が無ければ `Broken(TimeOrder)`
+    /// - 後: 列に入り、ヒープの順序と持ち主の位置の記録が保たれる @test(same_instant_deadlines_fire_in_registration_order) @test(the_deadline_heap_keeps_every_booking_at_its_place)
+    /// - 変える: self.due, self.timers, self.threads
+    /// - 失敗: 何も変えない
+    /// - 不変: 期限の列はヒープの順序で、持ち主の位置の記録と一致する @inv(TIME-1)
+    pub(crate) fn due_insert(&mut self, at: Instant, seq: u64, what: Due) -> Result<(), Error> {
+        let place = self.due.len();
+        self.due.push_within(DueEntry { at, seq, what }).map_err(|_| BROKEN)?;
+        self.due_place(place)
+    }
+
+    /// 期限の列から、持ち主が覚えている項目を外す。確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `booking` の位置の項目が (`booking`, `what`) と一致しなければ `Broken(TimeOrder)` @test(a_deadline_record_that_disagrees_is_an_internal_fault)
+    /// - 後: その項目が外れ、残りはヒープの順序と位置の記録を保つ。確保しない @test(the_deadline_heap_keeps_every_booking_at_its_place)
+    /// - 変える: self.due, self.timers, self.threads
+    /// - 失敗: 何も変えない
+    /// - 不変: 期限の列はヒープの順序で、持ち主の位置の記録と一致する @inv(TIME-1)
+    pub(crate) fn due_remove(&mut self, booking: Booking, what: Due) -> Result<(), Error> {
+        let found = self.due.get(booking.place).ok_or(BROKEN)?;
+        if found.at != booking.at || found.seq != booking.seq || found.what != what {
+            return Err(BROKEN);
+        }
+        self.due_take(booking.place).map(|_| ())
+    }
+
+    /// 期限の列の先頭を外して返す。列が空なら `None`。確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 列が食い違えば `Broken(TimeOrder)`
+    /// - 後: 最も早い期限を外して返す。残りはヒープの順序と位置の記録を保つ @test(same_instant_deadlines_fire_in_registration_order)
+    /// - 変える: self.due, self.timers, self.threads
+    /// - 失敗: 何も変えない
+    /// - 不変: 期限の列はヒープの順序 @inv(TIME-1)
+    pub(crate) fn due_pop(&mut self) -> Result<Option<DueEntry>, Error> {
+        if self.due.is_empty() {
+            return Ok(None);
+        }
+        self.due_take(0).map(Some)
+    }
+
+    /// 最も早い期限の項目。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 列が空なら `None`
+    /// - 後: 列の先頭 (最も早い期限)。空なら `None` @test(same_instant_deadlines_fire_in_registration_order)
+    pub(crate) fn due_first(&self) -> Option<DueEntry> {
+        self.due.get(0).copied()
+    }
+
+    /// 列の `at` の項目を外して返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が列の外なら `Broken(TimeOrder)`
+    /// - 後: `at` の項目を外して返し、末尾から埋めた項目を正しい位置へ動かす
+    /// - 変える: self.due, self.timers, self.threads
+    /// - 失敗: 何も変えない
+    /// - 不変: 期限の列はヒープの順序 @inv(TIME-1)
+    fn due_take(&mut self, at: usize) -> Result<DueEntry, Error> {
+        let last = self.due.len().checked_sub(1).ok_or(BROKEN)?;
+        self.due.swap(at, last).ok_or(BROKEN)?;
+        let gone = self.due.pop().ok_or(BROKEN)?;
+        if at < last {
+            self.due_place(at)?;
+        }
+        Ok(gone)
+    }
+
+    /// `at` の項目を、ヒープの順序を保つ位置へ動かし、動いた項目の位置を記録する。
+    ///
+    /// # 契約
+    /// - 前: `at` の項目のほかはヒープの順序を保っている
+    /// - 拒む: `at` が列の外か、持ち主の記録が無ければ `Broken(TimeOrder)`
+    /// - 後: 列全体がヒープの順序で、動いた項目の持ち主の位置の記録が正しい
+    /// - 変える: self.due, self.timers, self.threads
+    /// - 失敗: 何も変えない
+    /// - 不変: 期限の列はヒープの順序 @inv(TIME-1)
+    fn due_place(&mut self, mut at: usize) -> Result<(), Error> {
+        while let Some(parent) = at.checked_sub(1).map(|below| below >> 1) {
+            if !self.due_before(at, parent)? {
+                break;
+            }
+            self.due.swap(at, parent).ok_or(BROKEN)?;
+            self.due_seat(at)?;
+            at = parent;
+        }
+        loop {
+            let left = at.saturating_mul(2).saturating_add(1);
+            let right = left.saturating_add(1);
+            let mut first = at;
+            if left < self.due.len() && self.due_before(left, first)? {
+                first = left;
+            }
+            if right < self.due.len() && self.due_before(right, first)? {
+                first = right;
+            }
+            if first == at {
+                break;
+            }
+            self.due.swap(at, first).ok_or(BROKEN)?;
+            self.due_seat(at)?;
+            at = first;
+        }
+        self.due_seat(at)
+    }
+
+    /// 列の `a` の項目が `b` の項目より先に来るか。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: どちらかが列の外なら `Broken(TimeOrder)`
+    /// - 後: `a` の項目が `b` の項目より先に来るか
+    fn due_before(&self, a: usize, b: usize) -> Result<bool, Error> {
+        let a = self.due.get(a).ok_or(BROKEN)?;
+        let b = self.due.get(b).ok_or(BROKEN)?;
+        Ok(a.before(b))
+    }
+
+    /// `at` の項目の持ち主へ、列の中の位置を記録する。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `at` が列の外か、持ち主に一致する記録が無ければ `Broken(TimeOrder)`
+    /// - 後: 持ち主の位置の記録が `at`
+    /// - 変える: self.timers, self.threads
+    /// - 失敗: 何も変えない
+    /// - 不変: 持ち主の位置の記録が列と一致する @inv(TIME-1)
+    fn due_seat(&mut self, at: usize) -> Result<(), Error> {
+        let entry = *self.due.get(at).ok_or(BROKEN)?;
+        let booking = match entry.what {
+            Due::Timer(timer) => self.timers.get_mut(timer).and_then(|timer| timer.armed.as_mut()).map(|armed| &mut armed.booking),
+            Due::Wait(thread) => match self.threads.get_mut(thread).map(|thread| &mut thread.run) {
+                Some(Run::Blocked(wait)) => wait.due.as_mut(),
+                Some(Run::Ready | Run::Running { .. } | Run::Servicing) | None => None,
+            },
+        };
+        let booking = booking.filter(|booking| booking.at == entry.at && booking.seq == entry.seq).ok_or(BROKEN)?;
+        booking.place = at;
+        Ok(())
+    }
+}
