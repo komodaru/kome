@@ -9,7 +9,7 @@ use crate::effect::Effect;
 use crate::error::Invariant;
 use crate::id::{BackingId, ObjectId, ProcessId};
 use crate::io::IoState;
-use crate::ipc::{ChannelSpec, Parcel};
+use crate::ipc::{Carried, ChannelSpec, Parcel};
 use crate::kernel::{Due, Kernel};
 use crate::mem::MapSource;
 use crate::addr::Prot;
@@ -223,8 +223,8 @@ impl Kernel {
 
     /// # 契約
     /// - 前: なし
-    /// - 拒む: プロセスが作った資源の量の記録が表から数え直した値と違えば `ProcessTree` の違反 @test(audit_detects_a_thread_outside_its_process)
-    /// - 後: 各プロセスの `charged` は、そのプロセスが作った生きているタイマの数・実体の長さ・通信路の容量の合計と等しい @inv(PROC-1)
+    /// - 拒む: プロセスが作った資源の量の記録が表から数え直した値と違えば `ProcessTree`、送って運ばれている資源の数が通信路の中身と違えば `ChannelKept` の違反 @test(audit_detects_a_thread_outside_its_process) @test(audit_names_every_violation_it_can_report)
+    /// - 後: 各プロセスの `charged` は、そのプロセスが作った生きているタイマの数・実体の長さ・通信路の記憶域の合計と等しく、保持の運ばれている数は、そのプロセスが送って通信路にある資源の数と等しい @inv(PROC-1) @inv(IPC-1)
     fn audit_charged(&self) -> Result<(), Violation> {
         for (id, process) in self.processes.iter() {
             // 作った資源の量は、作るときと回収するときに数える。表から数え直した値と一致する。
@@ -246,6 +246,22 @@ impl Kernel {
                 }
             }
             ensure(process.charged == recount, Invariant::ProcessTree, "プロセスが作った資源の量の記録が、表から数え直した値と合わない")?;
+            // 送って運ばれている資源の数は、通信路の中身から数え直した値と一致する (自前レビュー 538391c S2)。
+            let (mut objects, mut backings) = (0u32, 0u32);
+            for (_, channel) in self.channels.iter() {
+                for frame in channel.frames.iter() {
+                    match frame.carried {
+                        Some(Carried { parcel: Parcel::Object(_), sender }) if sender == id => objects = objects.saturating_add(1),
+                        Some(Carried { parcel: Parcel::Backing(_), sender }) if sender == id => backings = backings.saturating_add(1),
+                        Some(_) | None => {}
+                    }
+                }
+            }
+            ensure(
+                process.objects.carried() == objects && process.backings.carried() == backings,
+                Invariant::ChannelKept,
+                "プロセスが送って運ばれている資源の数が、通信路の中身から数え直した値と合わない",
+            )?;
         }
         Ok(())
     }
@@ -350,7 +366,7 @@ impl Kernel {
             .channels
             .iter()
             .map(|(_, channel)| {
-                let carried = count(channel.frames.iter().filter(|frame| frame.parcel == Some(Parcel::Object(object))));
+                let carried = count(channel.frames.iter().filter(|frame| frame.carried.map(|carried| carried.parcel) == Some(Parcel::Object(object))));
                 carried
                     .saturating_add(u64::from(channel.readable == object))
                     .saturating_add(u64::from(channel.writable == object))
@@ -483,7 +499,7 @@ impl Kernel {
         let transit: u64 = self
             .channels
             .iter()
-            .map(|(_, channel)| count(channel.frames.iter().filter(|frame| frame.parcel == Some(Parcel::Backing(backing)))))
+            .map(|(_, channel)| count(channel.frames.iter().filter(|frame| frame.carried.map(|carried| carried.parcel) == Some(Parcel::Backing(backing)))))
             .fold(0u64, u64::saturating_add);
         (holds, maps, limbo, transit)
     }

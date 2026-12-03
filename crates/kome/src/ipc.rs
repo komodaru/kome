@@ -127,7 +127,7 @@ impl ChannelSpec {
     /// メッセージ一通ごとに通信路が持つ記録 (長さと運ぶ資源) のバイト数。メッセージの列は、中身のバイトに
     /// 加えて、数の上限ぶんのこの記録を作るときに確保する。上限 ([`crate::Limits::channel_bytes`]) と
     /// 割り当て ([`crate::Quota::channel_bytes`]) はこの分も数える (レビュー 538391c §S1)。
-    pub const FRAME_BYTES: u64 = 32;
+    pub const FRAME_BYTES: u64 = 48;
 
     /// 持てるメッセージの数、持てる中身のバイト数、上限と割り当てに数える記憶域のバイト数
     /// (中身のバイト数に、メッセージの数 × [`ChannelSpec::FRAME_BYTES`] を足したもの)。
@@ -225,14 +225,22 @@ pub enum Received {
     Ended,
 }
 
+/// 通信路が運んでいる資源と、それを送ったプロセス。送ったプロセスの保持の上限に、届くか
+/// 捨てられるまで数える (自前レビュー 538391c S2)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Carried {
+    pub(crate) parcel: Parcel,
+    pub(crate) sender: ProcessId,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Frame {
     pub(crate) len: u32,
-    pub(crate) parcel: Option<Parcel>,
+    pub(crate) carried: Option<Carried>,
 }
 
 // 一通の記録の大きさを、上限に数える値と一致させる (型を変えたら数える値も見直す)。
-const _: () = assert!(core::mem::size_of::<Frame>() == 32 && ChannelSpec::FRAME_BYTES == 32);
+const _: () = assert!(core::mem::size_of::<Frame>() == 48 && ChannelSpec::FRAME_BYTES == 48);
 
 plain_try_clone!(Frame, u8);
 
@@ -516,7 +524,7 @@ impl Kernel {
         let entry = self.channels.get_mut(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;
         entry.bytes.extend_within(part).map_err(|()| Error::Broken(Invariant::ChannelKept))?;
         if framed {
-            let frame = Frame { len: take, parcel };
+            let frame = Frame { len: take, carried: parcel.map(|parcel| Carried { parcel, sender: process }) };
             entry.frames.push_back_within(frame).map_err(|_| Error::Broken(Invariant::ChannelKept))?;
         }
         self.sync_channel(channel)?;
@@ -533,7 +541,7 @@ impl Kernel {
     /// - 拒む: `channel` か `process` が生きていなければ `Stale`/`Foreign`。受ける端を保持していなければ `Refused(NotHeld)`。先頭のメッセージが `buffer` に入らなければ `Refused(BufferTooSmall)`。運ばれた保持を受け取れなければ (割り当て・数の溢れ・終了中) その拒否 @test(messages_keep_their_boundaries_and_order) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 後: 中身が無ければ `Empty` か (送る端が無ければ) `Ended`。そうでなければ先頭のメッセージか入るぶんのバイトを `buffer` の先頭へ写して取り除き、運ばれた保持を受け手へ移し、通知を中身に合わせる @test(messages_keep_their_boundaries_and_order) @test(a_stream_takes_what_fits_and_has_no_boundaries) @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 変える: buffer, self.channels, self.processes, self.objects, self.threads, self.due, self.effects, self.backings
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame @rollback(a_carried_resource_counts_against_the_holdings_of_its_sender)
     /// - 順序: メッセージは送った順に一度ずつ受け取られる @test(messages_keep_their_boundaries_and_order) @tla(ChannelWait:NoLostWake)
     /// - 不変: 通知は中身と一致する @inv(IPC-1) @inv(WAIT-2) @inv(OBJ-1)
     pub fn receive(&mut self, process: ProcessId, channel: ChannelId, buffer: &mut [u8]) -> Result<Received, Error> {
@@ -545,17 +553,18 @@ impl Kernel {
         if !entry.has_content() {
             return Ok(if entry.senders == 0 { Received::Ended } else { Received::Empty });
         }
-        let (room, parcel) = match entry.frames.get(0).copied() {
+        let (room, carried) = match entry.frames.get(0).copied() {
             Some(frame) => {
                 let len = usize::try_from(frame.len).map_err(|_| Error::Broken(Invariant::ChannelKept))?;
-                (buffer.get_mut(..len).ok_or(Error::Refused(Refusal::BufferTooSmall))?, frame.parcel)
+                (buffer.get_mut(..len).ok_or(Error::Refused(Refusal::BufferTooSmall))?, frame.carried)
             }
             None => (buffer, None),
         };
-        if let Some(parcel) = parcel {
+        if let Some(carried) = carried {
             // 受け手の保持を増やす。失敗したら何も変えていない。
-            self.parcel_arrive(process, parcel)?;
+            self.parcel_arrive(process, carried)?;
         }
+        let parcel = carried.map(|carried| carried.parcel);
         let entry = self.channels.get_mut(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;
         let _ = entry.frames.pop_front();
         let bytes = u64::try_from(entry.bytes.drain_into(room)).unwrap_or(u64::MAX);
@@ -611,8 +620,8 @@ impl Kernel {
             loop {
                 let entry = self.channels.get_mut(channel).ok_or(Error::Broken(Invariant::ChannelKept))?;
                 let Some(frame) = entry.frames.pop_front() else { break };
-                if let Some(parcel) = frame.parcel {
-                    self.parcel_drop(parcel)?;
+                if let Some(carried) = frame.carried {
+                    self.parcel_drop(carried)?;
                 }
             }
         }
@@ -670,19 +679,20 @@ impl Kernel {
     /// - 拒む: `process` か資源が生きていなければ `Stale`/`Foreign`。固定の数が溢れれば `Exhausted(Pins)`。保持していなければ `Refused(NotHeld)` @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 後: `parcel_depart` が失敗せずに保持を移せる
     fn parcel_sendable(&self, process: ProcessId, parcel: Parcel) -> Result<(), Error> {
+        let limit = self.holdings_limit(process);
         let owner = self.processes.find(process, &self.lineage)?;
-        let held = match parcel {
+        match parcel {
             Parcel::Object(object) => {
                 self.can_pin(process, object, 1)?;
-                owner.objects.count_of(object)
+                owner.objects.can_depart(object, limit)
             }
             Parcel::Backing(backing) => {
                 let entry = self.backings.find(backing, &self.lineage)?;
+                owner.backings.require(backing)?;
                 entry.transit.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
-                owner.backings.count_of(backing)
+                owner.backings.can_depart(backing, limit)
             }
-        };
-        if held == 0 { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }
+        }
     }
 
     /// `process` の保持を一つ、運ばれている状態へ移す。[`Kernel::parcel_sendable`] で確かめた後に呼ぶ。
@@ -699,14 +709,14 @@ impl Kernel {
             Parcel::Object(object) => {
                 self.pin(object)?;
                 let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ChannelKept))?;
-                owner.objects.sub(object).map_err(|_| Error::Broken(Invariant::ChannelKept))?;
+                owner.objects.depart(object).map_err(|_| Error::Broken(Invariant::ChannelKept))?;
                 self.drop_handle(object)
             }
             Parcel::Backing(backing) => {
                 let entry = self.backings.get_mut(backing).ok_or(Error::Broken(Invariant::ChannelKept))?;
                 entry.transit = entry.transit.checked_add(1).ok_or(Error::Broken(Invariant::ChannelKept))?;
                 let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ChannelKept))?;
-                owner.backings.sub(backing).map_err(|_| Error::Broken(Invariant::ChannelKept))?;
+                owner.backings.depart(backing).map_err(|_| Error::Broken(Invariant::ChannelKept))?;
                 self.drop_backing_hold(backing)
             }
         }
@@ -719,29 +729,88 @@ impl Kernel {
     /// - 拒む: 数が溢れれば `Refused(HoldOverflow)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。割り当てが尽きれば `Exhausted(..)`。記録が食い違えば `Broken(ChannelKept)` @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 後: 運ばれている固定が外れ、`process` の保持が一つ増える @test(a_message_carries_a_hold_from_sender_to_receiver)
     /// - 変える: self.processes, self.objects, self.effects, self.backings
-    /// - 失敗: 何も変えない
+    /// - 失敗: 何も変えない @rollback(a_carried_resource_counts_against_the_holdings_of_its_sender)
     /// - 不変: 運ばれている保持の数は通信路の中身と一致する @inv(OBJ-1) @inv(MEM-1) @inv(IPC-1)
-    fn parcel_arrive(&mut self, process: ProcessId, parcel: Parcel) -> Result<(), Error> {
+    fn parcel_arrive(&mut self, process: ProcessId, carried: Carried) -> Result<(), Error> {
         let limit = self.holdings_limit(process);
-        match parcel {
+        self.alive(process)?;
+        // 送ったプロセスの運ばれている数を先に減らす (送り手と受け手が同じなら、その一つ分の場所で受け取れる)。
+        // 受け手へ入れられなければ戻す。戻す側は減らしたばかりなので溢れない。
+        self.parcel_landed(carried)?;
+        let added = match carried.parcel {
             Parcel::Object(object) => {
                 let handles = self.objects.get(object).ok_or(Error::Broken(Invariant::ChannelKept))?.handles;
-                let handles = handles.checked_add(1).ok_or(Error::Refused(Refusal::HoldOverflow))?;
-                let owner = self.alive_mut(process)?;
-                owner.objects.add(object, limit)?;
-                self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ChannelKept))?.handles = handles;
-                self.unpin(object)
+                match handles.checked_add(1).ok_or(Error::Refused(Refusal::HoldOverflow)) {
+                    Ok(handles) => {
+                        let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ChannelKept))?;
+                        owner.objects.add(object, limit).map(|()| handles)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Parcel::Backing(backing) => {
                 let holds = self.backings.get(backing).ok_or(Error::Broken(Invariant::ChannelKept))?.holds;
-                let holds = holds.checked_add(1).ok_or(Error::Refused(Refusal::HoldOverflow))?;
-                let owner = self.alive_mut(process)?;
-                owner.backings.add(backing, limit)?;
+                match holds.checked_add(1).ok_or(Error::Refused(Refusal::HoldOverflow)) {
+                    Ok(holds) => {
+                        let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ChannelKept))?;
+                        owner.backings.add(backing, limit).map(|()| holds)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let count = match added {
+            Ok(count) => count,
+            Err(error) => {
+                self.parcel_relaunch(carried)?;
+                return Err(error);
+            }
+        };
+        match carried.parcel {
+            Parcel::Object(object) => {
+                self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ChannelKept))?.handles = count;
+                self.unpin(object)
+            }
+            Parcel::Backing(backing) => {
                 let entry = self.backings.get_mut(backing).ok_or(Error::Broken(Invariant::ChannelKept))?;
-                entry.holds = holds;
+                entry.holds = count;
                 entry.transit = entry.transit.checked_sub(1).ok_or(Error::Broken(Invariant::ChannelKept))?;
                 Ok(())
             }
+        }
+    }
+
+    /// 運ばれていた資源が届いたか捨てられたので、送ったプロセスが表に残っていれば、その運ばれている数を一つ減らす。
+    ///
+    /// # 契約
+    /// - 前: `carried` は通信路が運んでいる資源
+    /// - 拒む: 送ったプロセスの運ばれている数が 0 なら `Broken(ChannelKept)` で、何も変えない
+    /// - 後: 送ったプロセスが表にあれば、その種類の運ばれている数が一つ減る。表に無ければ何もしない @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
+    /// - 変える: self.processes
+    /// - 失敗: 何も変えない @rollback(holdings_refuse_to_count_carried_resources_past_zero_or_max)
+    /// - 不変: 運ばれている数は通信路の中身と一致する @inv(IPC-1)
+    fn parcel_landed(&mut self, carried: Carried) -> Result<(), Error> {
+        let Some(sender) = self.processes.get_mut(carried.sender) else { return Ok(()) };
+        match carried.parcel {
+            Parcel::Object(_) => sender.objects.landed(),
+            Parcel::Backing(_) => sender.backings.landed(),
+        }
+    }
+
+    /// [`Kernel::parcel_landed`] で減らした数を戻す。受け手が受け取れなかったときに使う。
+    ///
+    /// # 契約
+    /// - 前: 直前に同じ `carried` で `parcel_landed` が成功した @caller
+    /// - 拒む: 数が溢れれば `Broken(ChannelKept)`
+    /// - 後: 送ったプロセスが表にあれば、その種類の運ばれている数が一つ増える @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
+    /// - 変える: self.processes
+    /// - 失敗: 何も変えない @rollback(holdings_refuse_to_count_carried_resources_past_zero_or_max)
+    /// - 不変: 運ばれている数は通信路の中身と一致する @inv(IPC-1)
+    fn parcel_relaunch(&mut self, carried: Carried) -> Result<(), Error> {
+        let Some(sender) = self.processes.get_mut(carried.sender) else { return Ok(()) };
+        match carried.parcel {
+            Parcel::Object(_) => sender.objects.relaunch(),
+            Parcel::Backing(_) => sender.backings.relaunch(),
         }
     }
 
@@ -754,8 +823,9 @@ impl Kernel {
     /// - 変える: self.objects, self.effects, self.backings, self.backing_bytes, self.processes
     /// - 失敗: 何も変えない
     /// - 不変: 使用中の資源を破棄しない @inv(OBJ-1) @inv(MEM-1)
-    fn parcel_drop(&mut self, parcel: Parcel) -> Result<(), Error> {
-        match parcel {
+    fn parcel_drop(&mut self, carried: Carried) -> Result<(), Error> {
+        self.parcel_landed(carried)?;
+        match carried.parcel {
             Parcel::Object(object) => self.unpin(object),
             Parcel::Backing(backing) => {
                 let entry = self.backings.get_mut(backing).ok_or(Error::Broken(Invariant::ChannelKept))?;

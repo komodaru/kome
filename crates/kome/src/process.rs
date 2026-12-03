@@ -89,14 +89,20 @@ impl<K: Kind> TryClone for Holdings<K> {
     /// - 拒む: 一覧を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 等しい写し @test(holdings_notice_a_zero_count_and_a_wrong_order)
     fn try_clone(&self) -> Result<Holdings<K>, Error> {
-        Ok(Holdings { list: self.list.try_clone()? })
+        Ok(Holdings { list: self.list.try_clone()?, carried: self.carried })
     }
 }
 
 /// 一つのプロセスが持つ参照。ID の昇順。
+///
+/// 種類数の上限 (`holdings`) には、一覧の種類数に加えて、このプロセスが送ってまだ届いていない
+/// (通信路が運んでいる) 資源を一つにつき一つ数える。数えないと、送るたびに保持が減るので、
+/// 割り当ての何倍もの資源を通信路に置いて生かし続けられる (自前レビュー 538391c S2)。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Holdings<K: Kind> {
     list: List<Held<K>>,
+    /// このプロセスが送って、通信路が運んでいる資源の数。
+    carried: u32,
 }
 
 impl<K: Kind> Holdings<K> {
@@ -104,7 +110,16 @@ impl<K: Kind> Holdings<K> {
     /// - 前: なし
     /// - 後: 空の一覧。確保しない @test(holdings_notice_a_zero_count_and_a_wrong_order)
     pub(crate) const fn new() -> Holdings<K> {
-        Holdings { list: List::new() }
+        Holdings { list: List::new(), carried: 0 }
+    }
+
+    /// 上限に数える量: 一覧の種類数と、運ばれている資源の数の和。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 種類数と運ばれている数の和 (溢れれば `u64::MAX`) @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
+    fn used(&self) -> u64 {
+        u64::try_from(self.list.len()).unwrap_or(u64::MAX).saturating_add(u64::from(self.carried))
     }
 
     /// # 契約
@@ -124,7 +139,7 @@ impl<K: Kind> Holdings<K> {
     /// - 変える: self.list @capacity
     /// - 失敗: 何も変えない
     pub(crate) fn room_for_new(&mut self, limit: u32) -> Result<(), Error> {
-        if u64::try_from(self.list.len()).unwrap_or(u64::MAX) >= u64::from(limit) {
+        if self.used() >= u64::from(limit) {
             return Err(Error::Exhausted(Resource::Holdings));
         }
         self.list.reserve(1)
@@ -182,6 +197,71 @@ impl<K: Kind> Holdings<K> {
             self.list.remove(at).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         }
         Ok(())
+    }
+
+    /// 参照を一つ、通信路で運ばれる状態へ移せるか。受理前の検査。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `id` を持っていなければ `Refused(NotHeld)`。移した後の種類数と運ばれている数の和が `limit` を超えるか、運ばれている数が溢れれば `Exhausted(Holdings)` @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
+    /// - 後: [`Holdings::depart`] が同じ `id` で失敗しない
+    pub(crate) fn can_depart(&self, id: Id<K>, limit: u32) -> Result<(), Error> {
+        let count = self.count_of(id);
+        if count == 0 {
+            return Err(Error::Refused(Refusal::NotHeld));
+        }
+        self.carried.checked_add(1).ok_or(Error::Exhausted(Resource::Holdings))?;
+        // 最後の一つを送れば種類が一つ減り、運ばれている数が一つ増えるので、和は変わらない。
+        let after = if count == 1 { self.used() } else { self.used().saturating_add(1) };
+        if after > u64::from(limit) { Err(Error::Exhausted(Resource::Holdings)) } else { Ok(()) }
+    }
+
+    /// 参照を一つ減らし、運ばれている数を一つ増やす。[`Holdings::can_depart`] で確かめた後に呼ぶ。
+    ///
+    /// # 契約
+    /// - 前: `can_depart` が成功した @caller
+    /// - 拒む: `id` を持っていなければ `Refused(NotHeld)`、運ばれている数が溢れれば `Broken(ChannelKept)`
+    /// - 後: `id` の数が一つ減り、運ばれている数が一つ増える @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
+    /// - 変える: self.list, self.carried
+    /// - 失敗: 何も変えない
+    pub(crate) fn depart(&mut self, id: Id<K>) -> Result<(), Error> {
+        let carried = self.carried.checked_add(1).ok_or(Error::Broken(Invariant::ChannelKept))?;
+        self.sub(id)?;
+        self.carried = carried;
+        Ok(())
+    }
+
+    /// 運ばれていた資源が届いたか捨てられたので、運ばれている数を一つ減らす。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 運ばれている数が 0 なら `Broken(ChannelKept)` で、何も変えない
+    /// - 後: 運ばれている数が一つ減る @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
+    /// - 変える: self.carried
+    /// - 失敗: 何も変えない
+    pub(crate) fn landed(&mut self) -> Result<(), Error> {
+        self.carried = self.carried.checked_sub(1).ok_or(Error::Broken(Invariant::ChannelKept))?;
+        Ok(())
+    }
+
+    /// [`Holdings::landed`] で減らした数を戻す。受け手が受け取れなかったときに使う。
+    ///
+    /// # 契約
+    /// - 前: 直前に `landed` が成功した @caller
+    /// - 拒む: 運ばれている数が溢れれば `Broken(ChannelKept)` で、何も変えない
+    /// - 後: 運ばれている数が一つ増える @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
+    /// - 変える: self.carried
+    /// - 失敗: 何も変えない
+    pub(crate) fn relaunch(&mut self) -> Result<(), Error> {
+        self.carried = self.carried.checked_add(1).ok_or(Error::Broken(Invariant::ChannelKept))?;
+        Ok(())
+    }
+
+    /// # 契約
+    /// - 前: なし
+    /// - 後: このプロセスが送って、通信路が運んでいる資源の数 @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
+    pub(crate) const fn carried(&self) -> u32 {
+        self.carried
     }
 
     /// 参照を一つ取り出して記録から消す。終了処理で使う。
@@ -700,6 +780,19 @@ mod tests {
         assert_eq!(held.sub(b), Err(Error::Refused(Refusal::NotHeld)));
         assert_eq!(held.take_one(), Some(a));
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn holdings_refuse_to_count_carried_resources_past_zero_or_max() {
+        let mut held: Holdings<kind::Object> = Holdings::new();
+        assert_eq!(held.landed(), Err(Error::Broken(Invariant::ChannelKept)));
+        assert_eq!(held.carried(), 0);
+        held.carried = u32::MAX;
+        assert_eq!(held.relaunch(), Err(Error::Broken(Invariant::ChannelKept)));
+        assert_eq!(held.carried(), u32::MAX);
+        held.landed().unwrap();
+        held.relaunch().unwrap();
+        assert_eq!(held.carried(), u32::MAX);
     }
 
     #[test]

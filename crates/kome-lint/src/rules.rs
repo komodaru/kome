@@ -28,6 +28,7 @@ const PIPES_RS: &str = "crates/kome-testkit/src/pipes.rs";
 const IPC_RS: &str = "crates/kome/src/ipc.rs";
 const AUDIT_RS: &str = "crates/kome/src/audit.rs";
 const OBJECT_RS: &str = "crates/kome/src/object.rs";
+const PROCESS_RS: &str = "crates/kome/src/process.rs";
 const BACKEND_RS: &str = "crates/kome/src/backend.rs";
 const HOST_RS: &str = "crates/kome-host-std/src/lib.rs";
 const STAGE_RS: &str = "crates/kome-host-std/src/stage.rs";
@@ -439,7 +440,7 @@ pub const RULES: &[Rule] = &[
         check: channel_footprint,
         keeps: &[
             Keep { path: IPC_RS, needle: "let records = u64::from(count).checked_mul(ChannelSpec::FRAME_BYTES)?;", why: "メッセージの列の記憶域に、数の上限ぶんの記録を足す", broken: "let records = 0u64;" },
-            Keep { path: IPC_RS, needle: "const _: () = assert!(core::mem::size_of::<Frame>() == 32 && ChannelSpec::FRAME_BYTES == 32);", why: "数える記録の大きさが、実際の記録の型の大きさと一致する", broken: "" },
+            Keep { path: IPC_RS, needle: "const _: () = assert!(core::mem::size_of::<Frame>() == 48 && ChannelSpec::FRAME_BYTES == 48);", why: "数える記録の大きさが、実際の記録の型の大きさと一致する", broken: "" },
             Keep { path: AUDIT_RS, needle: "ensure(channel.footprint == channel.capacity.saturating_add(records), Invariant::ChannelKept,", why: "監査が、通信路の記憶域を中身と記録から数え直す", broken: "ensure(true, Invariant::ChannelKept," },
             Keep { path: TESTS_RS, needle: "fn the_frame_records_of_a_channel_count_against_its_limits() {", why: "長さ 0 のメッセージの列が、割り当て 0 のプロセスで作れない", broken: "fn frame_records() {" },
         ],
@@ -447,6 +448,24 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(IPC_RS, |text| text.replacen(".checked_add(footprint)", ".checked_add(capacity)", 1)),
             |repo| repo.edit(IPC_RS, |text| text.replace("owner.charged.channel_bytes.checked_add(footprint)", "owner.charged.channel_bytes.checked_add(capacity)")),
             |repo| repo.edit(AUDIT_RS, |text| text.replace("bytes.saturating_add(channel.footprint)", "bytes.saturating_add(channel.capacity)")),
+        ],
+    },
+    Rule {
+        id: "carried-holdings",
+        about: "通信路が運んでいる資源は、届くか捨てられるまで送ったプロセスの保持の上限に数える (自前レビュー 538391c §S2)",
+        check: carried_holdings,
+        keeps: &[
+            Keep { path: PROCESS_RS, needle: "        if self.used() >= u64::from(limit) {", why: "新しい種類を入れる場所の検査が、運ばれている数を足した量で比べる", broken: "        if false {" },
+            Keep { path: IPC_RS, needle: "            let frame = Frame { len: take, carried: parcel.map(|parcel| Carried { parcel, sender: process }) };", why: "運ぶ記録が送ったプロセスを持つ (届いたときに、その数を減らす)", broken: "            let frame = Frame { len: take, carried: None };" },
+            Keep { path: IPC_RS, needle: "        self.parcel_landed(carried)?;\n        match carried.parcel {", why: "捨てた中身も、送ったプロセスの運ばれている数から外す", broken: "        match carried.parcel {" },
+            Keep { path: AUDIT_RS, needle: "process.objects.carried() == objects && process.backings.carried() == backings,", why: "監査が、運ばれている数を通信路の中身から数え直す", broken: "true," },
+            Keep { path: TESTS_RS, needle: "fn a_carried_resource_counts_against_the_holdings_of_its_sender() {", why: "保持の割り当て 4 のプロセスが、通信路に 4 つより多くの資源を置けない", broken: "fn carried_resource() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(IPC_RS, |text| text.replace("owner.objects.depart(object)", "owner.objects.sub(object)")),
+            |repo| repo.edit(IPC_RS, |text| text.replace("owner.backings.depart(backing)", "owner.backings.sub(backing)")),
+            |repo| repo.edit(PROCESS_RS, |text| text.replace("        if self.used() >= u64::from(limit) {", "        if u64::try_from(self.list.len()).unwrap_or(u64::MAX) >= u64::from(limit) {")),
+            |repo| repo.edit(IPC_RS, |text| text.replace("                owner.objects.can_depart(object, limit)", "                owner.objects.require(object)")),
         ],
     },
     Rule {
@@ -1368,6 +1387,23 @@ fn channel_footprint(repo: &Repo, report: &mut Report) {
         if repo.text(path).contains(wrong) {
             report.add_at(repo, path, wrong, "通信路の上限と割り当てには、中身とメッセージの記録を合わせた記憶域 (footprint) を数える");
         }
+    }
+}
+
+fn carried_holdings(repo: &Repo, report: &mut Report) {
+    for (path, wrong) in [
+        (IPC_RS, "owner.objects.sub(object).map_err(|_| Error::Broken(Invariant::ChannelKept))"),
+        (IPC_RS, "owner.backings.sub(backing).map_err(|_| Error::Broken(Invariant::ChannelKept))"),
+        (PROCESS_RS, "u64::try_from(self.list.len()).unwrap_or(u64::MAX) >= u64::from(limit)"),
+    ] {
+        if repo.text(path).contains(wrong) {
+            report.add_at(repo, path, wrong, "送った資源は Holdings::depart で運ばれている数へ移し、上限は種類数と運ばれている数の和 (used) で比べる");
+        }
+    }
+    let text = repo.text(IPC_RS);
+    let sendable = text.split("fn parcel_sendable(").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or_default();
+    if sendable.matches(".can_depart(").count() != 2 {
+        report.add_at(repo, IPC_RS, "fn parcel_sendable(", "送れるかの検査は、資源と実体のどちらも Holdings::can_depart で上限を確かめる");
     }
 }
 

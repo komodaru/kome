@@ -2429,6 +2429,7 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             ("通信路の記憶域のバイト数が、中身とメッセージの記録の合計と一致しない", piped(|k, _, c| k.channels.get_mut(c).unwrap().footprint -= 1)),
+            ("プロセスが送って運ばれている資源の数が、通信路の中身から数え直した値と合わない", piped(|k, p, _| process_mut(k, p).objects.relaunch().unwrap())),
             ("通信路が持てるバイト数の合計が一致しない", piped(|k, _, _| k.channel_bytes += 1)),
             ("通信路が持てるバイト数の合計が一致しない", piped(|k, _, _| k.limits = k.limits.with_channel_bytes(1))),
             ("通信路が、容量ぶんの記憶域を持っていない", piped(|k, _, c| k.channels.get_mut(c).unwrap().frames.corrupt_capacity())),
@@ -2754,6 +2755,94 @@ fn a_carried_backing_is_released_when_nobody_can_receive_it() {
 }
 
 #[test]
+fn a_carried_resource_counts_against_the_holdings_of_its_sender() {
+    // 自前レビュー 538391c S2: 作っては自分の通信路へ送ると、保持は増えないまま資源だけが増えた。
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (q, _) = process(&mut k);
+    ok!(k, k.set_quota(p, Quota::UNLIMITED.with_holdings(4)));
+    let c = ok!(k, k.create_channel(p, ChannelSpec::messages(64).each_up_to(0))).channel();
+    let mut parked = Vec::new();
+    let refused = loop {
+        let o = match k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)) {
+            Ok(o) => o,
+            Err(error) => break error,
+        };
+        assert_eq!(ok!(k, k.send(p, c, &[], Some(Parcel::Object(o)))), Sent::Accepted(0));
+        parked.push(o);
+    };
+    assert_eq!((refused, parked.len()), (Error::Exhausted(Resource::Holdings), 4));
+    k.audit().unwrap();
+    // 実体も同じ上限に数える (種類ごとの一覧に、運ばれている数を足す)。
+    let b = ok!(k, k.create_backing(p, PAGE));
+    ok!(k, k.retain_backing(p, b));
+    assert_eq!(ok!(k, k.send(p, c, &[], Some(Parcel::Backing(b)))), Sent::Accepted(0));
+    for _ in 0..2 {
+        let more = ok!(k, k.create_backing(p, PAGE));
+        assert_eq!(ok!(k, k.send(p, c, &[], Some(Parcel::Backing(more)))), Sent::Accepted(0));
+    }
+    // 実体は、保持している b の 1 種類と運ばれている 3 つで上限ちょうど。新しい種類は作れない。
+    assert_eq!(k.create_backing(p, PAGE), Err(Error::Exhausted(Resource::Holdings)));
+    // b の参照を二つにして一つだけ送ると、種類は残ったまま運ばれている数が増えて上限を超えるので、
+    // 何も変えずに拒否する。最後の一つを送るなら和は変わらない。
+    ok!(k, k.retain_backing(p, b));
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.send(p, c, &[], Some(Parcel::Backing(b))), Err(Error::Exhausted(Resource::Holdings)));
+    assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)), Err(Error::Exhausted(Resource::Holdings)));
+    assert_eq!(k, before);
+    // 自分へ送った資源は、運ばれている一つ分の場所で受け取れる。
+    assert_eq!(take(&mut k, p, c, 0), Ok((Vec::new(), Some(Parcel::Object(parked[0])))));
+    k.audit().unwrap();
+    ok!(k, k.release_object(p, parked[0]));
+    let _ = drain(&mut k);
+    // 届いて手放すと、新しい種類を一つ作れる。
+    let fresh = event(&mut k, p);
+    // 別のプロセスが受けるなら、届いた時点で送り手の数が減る。
+    ok!(k, k.retain_channel(q, c, End::Receive));
+    assert_eq!(take(&mut k, q, c, 0), Ok((Vec::new(), Some(Parcel::Object(parked[1])))));
+    let second = event(&mut k, p);
+    k.audit().unwrap();
+    // 受け手の側が溢れて受け取れなければ、送り手の数も戻して何も変えない。
+    ok!(k, k.set_quota(q, Quota::UNLIMITED.with_holdings(1)));
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.receive(q, c, &mut []), Err(Error::Exhausted(Resource::Holdings)));
+    assert_eq!(k, before);
+    // 誰も受けられなくなって捨てられた中身も、送り手の数から外れる。
+    ok!(k, k.release_channel(q, c, End::Receive));
+    ok!(k, k.release_channel(p, c, End::Receive));
+    let _ = drain(&mut k);
+    k.audit().unwrap();
+    for object in [fresh, second] {
+        ok!(k, k.release_object(p, object));
+    }
+    ok!(k, k.release_backing(p, b));
+    ok!(k, k.release_backing(p, b));
+    let _ = drain(&mut k);
+    let again: Vec<ObjectId> = (0..4).map(|_| event(&mut k, p)).collect();
+    assert_eq!(again.len(), 4);
+    assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)), Err(Error::Exhausted(Resource::Holdings)));
+    k.audit().unwrap();
+}
+
+#[test]
+fn a_carried_resource_outlives_its_sender() {
+    // 送ったプロセスが先に回収されても、運ばれている資源は受け手へ届き、数は誰からも引かない。
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (q, _) = process(&mut k);
+    let c = pipe(&mut k, q).channel();
+    ok!(k, k.retain_channel(p, c, End::Send));
+    let o = event(&mut k, p);
+    assert_eq!(ok!(k, k.send(p, c, b"x", Some(Parcel::Object(o)))), Sent::Accepted(1));
+    ok!(k, k.exit_process(p, ExitCode::new(0)));
+    let _ = drain(&mut k);
+    assert!(k.process_phase(p).is_err());
+    k.audit().unwrap();
+    assert_eq!(take(&mut k, q, c, 1), Ok((b"x".to_vec(), Some(Parcel::Object(o)))));
+    k.audit().unwrap();
+}
+
+#[test]
 fn process_exit_closes_its_ends() {
     let mut k = kernel();
     let (p, _) = process(&mut k);
@@ -2840,14 +2929,14 @@ fn process_exit_wakes_those_waiting_on_retained_notifications() {
 
 #[test]
 fn channels_are_bounded_by_the_limits() {
-    // メッセージの列 2 通 × 8 バイトは、中身 16 バイトと記録 2 × 32 バイトで 80 バイト。流れの 8 バイトと合わせて上限ちょうど。
-    let mut k = kernel_with(Limits::DEFAULT.with_channels(2).with_channel_bytes(88));
+    // メッセージの列 2 通 × 8 バイトは、中身 16 バイトと記録 2 × 48 バイトで 112 バイト。流れの 8 バイトと合わせて上限ちょうど。
+    let mut k = kernel_with(Limits::DEFAULT.with_channels(2).with_channel_bytes(120));
     let (p, _) = process(&mut k);
     for bad in [ChannelSpec::messages(0).each_up_to(8), ChannelSpec::stream(0)] {
         assert_eq!(k.create_channel(p, bad), Err(Error::Refused(Refusal::BadChannelSpec)));
     }
     let before = k.snapshot().unwrap();
-    assert_eq!(k.create_channel(p, ChannelSpec::stream(89)), Err(Error::Exhausted(Resource::ChannelBytes)));
+    assert_eq!(k.create_channel(p, ChannelSpec::stream(121)), Err(Error::Exhausted(Resource::ChannelBytes)));
     assert_eq!(k.create_channel(p, ChannelSpec::messages(3).each_up_to(0)), Err(Error::Exhausted(Resource::ChannelBytes)));
     assert_eq!(k, before);
     let first = ok!(k, k.create_channel(p, ChannelSpec::messages(2).each_up_to(8))).channel();
