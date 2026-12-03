@@ -37,6 +37,8 @@ pub enum Refusal {
     NotSuspended,
     /// 停止要求の数が表現の上限に達している。
     SuspendOverflow,
+    /// コードの頁の集まり ([`crate::CodePages`]) を変えた回数が表現の上限に達している。
+    CodeChangesOverflow,
     /// スレッドは待機していない。
     NotWaiting,
     /// 待機は割り込みを受け付けない条件で登録されている。

@@ -483,6 +483,63 @@ fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {
     }
 }
 
+/// 1 時間動いた Kernel の写しを、別の実行インスタンスとして復元する。タイマを一つ持つ。
+fn restored_after_an_hour() -> Result<(Kernel, kome::TimerId, ObjectId), Error> {
+    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1))?;
+    let page = PageSize::new(4096).ok_or(Error::Refused(kome::Refusal::Misaligned))?;
+    let (process, _) = kernel.create_process(AddrWidth::Bits32, page)?;
+    let object = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1))?;
+    let timer = kernel.create_timer(process, object)?;
+    while kernel.advance(Instant::from_nanos(3_600_000_000_000))?.more() {}
+    let restored = kernel.snapshot()?.restore(InstanceId::new(2))?;
+    Ok((restored, timer, object))
+}
+
+/// 自前レビュー 538391c H1 の再現例: 実時間の時計は 0 から始まるので、1 時間動いた Kernel の写しを載せると、
+/// 時計が 1 時間たって追いつくまで期限が一つも来なかった。時計は Kernel の時刻まで追いついてから進む。
+#[test]
+fn a_restored_kernel_keeps_its_deadlines_under_the_real_clock() {
+    let (restored, timer, object) = restored_after_an_hour().unwrap();
+    let host: Host<support::Guest, support::Watch> = Host::new(restored, support::Watch::default(), Clock::elapsed());
+    let armed = host
+        .with(|state| {
+            let now = state.kernel.now();
+            assert!(now >= Instant::from_nanos(3_600_000_000_000), "時刻が戻った: {now:?}");
+            let at = Instant::from_nanos(now.nanos() + 10_000_000);
+            state.kernel.arm_timer(timer, at, None).unwrap();
+            at
+        })
+        .unwrap();
+    let started = StdInstant::now();
+    loop {
+        let (count, now) = host.with(|state| (state.kernel.signal_count(object).unwrap(), state.kernel.now())).unwrap();
+        if count == 1 {
+            assert!(now >= armed);
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "10 ms のタイマが 30 秒たっても来ない (時計が Kernel の時刻に追いついていない)");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// 手で進める時計も同じく、Kernel の時刻より遅れていれば追いつく。
+#[test]
+fn a_restored_kernel_keeps_its_deadlines_under_a_manual_clock() {
+    let (restored, timer, object) = restored_after_an_hour().unwrap();
+    let hour = Instant::from_nanos(3_600_000_000_000);
+    let host: Host<support::Guest, support::Watch> = Host::new(restored, support::Watch::default(), Clock::manual(Instant::ZERO));
+    host.with(|state| {
+        assert_eq!(state.kernel.now(), hour);
+        state.kernel.arm_timer(timer, Instant::from_nanos(hour.nanos() + 10), None).unwrap();
+    })
+    .unwrap();
+    // 時計は 1 時間に追いついているので、そこから 10 進めれば来る。
+    host.advance_clock(Instant::from_nanos(hour.nanos() + 9)).unwrap();
+    assert_eq!(host.with(|state| state.kernel.signal_count(object).unwrap()).unwrap(), 0);
+    host.advance_clock(Instant::from_nanos(hour.nanos() + 10)).unwrap();
+    assert_eq!(host.with(|state| (state.kernel.signal_count(object).unwrap(), state.kernel.now())).unwrap(), (1, Instant::from_nanos(hour.nanos() + 10)));
+}
+
 /// Effect を受け取るたびに、今の時刻にタイマを設定する Personality (レビュー cfdfa0a §1.2 の再現)。
 struct ArmOnExit {
     /// 設定するタイマ。終了したスレッドの順に一つずつ使う。

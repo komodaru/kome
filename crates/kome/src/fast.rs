@@ -582,10 +582,17 @@ fn insert_sorted(list: &mut List<BackingPage>, page: BackingPage) -> Result<bool
 ///
 /// 頁の大きさ (粒度) を一つ持つ。この集まりと一緒に使う表 ([`SoftTlb`]) は、頁の大きさがこの粒度と
 /// 同じでなければ何も載せない ([`SoftTlb::fill`] が [`NotFast::Slow`] を返す)。
+///
+/// 頁を加えた回数 (変更の番号) を持つ。表は最後に合わせた番号を覚え、[`SoftTlb::sync`] と
+/// [`SoftTlb::fill`] が番号の違いに気づくと、全ての項目の書き込みの側を空ける。他の表へ
+/// [`SoftTlb::bar_writes`] を呼び忘れても、次に合わせたときに変換済みのコードの頁へは書けなくなる
+/// (自前レビュー 538391c S5)。
 #[derive(Debug, PartialEq, Eq)]
 pub struct CodePages {
     granule: PageSize,
     pages: List<BackingPage>,
+    /// 頁を加えた回数。
+    changes: u64,
 }
 
 impl CodePages {
@@ -596,7 +603,7 @@ impl CodePages {
     /// - 後: 粒度 `granule` の空の集まり @test(a_page_holding_translated_code_is_never_written_through_the_table)
     #[must_use]
     pub const fn new(granule: PageSize) -> CodePages {
-        CodePages { granule, pages: List::new() }
+        CodePages { granule, pages: List::new(), changes: 0 }
     }
 
     /// 頁の大きさ (粒度)。
@@ -624,15 +631,30 @@ impl CodePages {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `page` の粒度がこの集まりの粒度と違えば `Refused(Misaligned)` @test(code_pages_refuse_a_page_of_another_granule)。集まりを伸ばせなければ `Exhausted(HostMemory)`
-    /// - 後: `page` が入り、新しく入れたときだけ真 @test(a_page_holding_translated_code_is_never_written_through_the_table)
-    /// - 変える: self.pages
+    /// - 拒む: `page` の粒度がこの集まりの粒度と違えば `Refused(Misaligned)` @test(code_pages_refuse_a_page_of_another_granule)。集まりを伸ばせなければ `Exhausted(HostMemory)`。変更の番号が溢れれば `Refused(CodeChangesOverflow)` @test(a_table_notices_code_pages_added_through_another_table)
+    /// - 後: `page` が入り、新しく入れたときだけ真で、そのとき変更の番号が一つ進む @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(a_table_notices_code_pages_added_through_another_table)
+    /// - 変える: self.pages, self.changes
     /// - 失敗: 何も変えない @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(code_pages_refuse_a_page_of_another_granule)
     pub fn protect(&mut self, page: BackingPage) -> Result<bool, Error> {
         if page.granule != self.granule {
             return Err(Error::Refused(Refusal::Misaligned));
         }
-        insert_sorted(&mut self.pages, page)
+        let changes = self.changes.checked_add(1).ok_or(Error::Refused(Refusal::CodeChangesOverflow))?;
+        let added = insert_sorted(&mut self.pages, page)?;
+        if added {
+            self.changes = changes;
+        }
+        Ok(added)
+    }
+
+    /// 頁を加えた回数 (変更の番号)。表はこれを覚えて、増えたことに気づく。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 新しく頁を加えた回数 @test(a_table_notices_code_pages_added_through_another_table)
+    #[must_use]
+    pub const fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// `page` を外す (その頁のコードを全て捨てた後)。入っていたら `true`。
@@ -736,6 +758,8 @@ pub struct SoftTlb<W: TlbWord> {
     /// 項目が合っているアドレス空間: 実行インスタンスと世代。分からなければ `None` (項目は空)。
     /// 通知の世代が続いていなければ、通知を取りこぼしたので全てを空にする (レビュー 38ccff8 §B)。
     seen: Option<(InstanceId, MapGen)>,
+    /// 書き込みの側が合っているコードの頁の変更の番号 ([`CodePages::changes`])。分からなければ `None`。
+    code_seen: Option<u64>,
 }
 
 impl<W: TlbWord> SoftTlb<W> {
@@ -751,7 +775,7 @@ impl<W: TlbWord> SoftTlb<W> {
         if !slots.is_power_of_two() || page.bytes() < 2 {
             return Err(Error::Refused(Refusal::Misaligned));
         }
-        Ok(SoftTlb { process, page, entries: List::filled(TlbEntry::EMPTY, slots)?, origins: List::filled(None, slots)?, dirty: List::new(), seen: None })
+        Ok(SoftTlb { process, page, entries: List::filled(TlbEntry::EMPTY, slots)?, origins: List::filled(None, slots)?, dirty: List::new(), seen: None, code_seen: None })
     }
 
     /// このプロセスの表である。
@@ -839,8 +863,8 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 前: なし
     /// - 拒む: 基準の経路が拒むなら同じ `Kernel` か `Fault`。表に載せられない頁や、コードの頁への書き込みは `Slow` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(what_the_table_cannot_hold_goes_to_the_slow_path)
     /// - 後: `addr` の頁の項目が、基準の経路と同じ実体の位置へ写り、許された側だけが当たる。コードの頁と、まだ書かれていない頁は書き込みの側が当たらない。書き込みで埋めた頁は書かれた頁に入る @inv(MEM-4) @test(a_filled_page_is_hit_with_the_position_of_the_reference_path) @test(a_page_holding_translated_code_is_never_written_through_the_table)
-    /// - 変える: self.entries, self.origins, self.dirty, self.seen
-    /// - 失敗: 変えうる self.entries, self.origins, self.seen — 項目が今のアドレス空間と合っていなかった (通知を取りこぼした、別の実行インスタンス) なら、拒む前に全てを空にしている。合っていたなら何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
+    /// - 変える: self.entries, self.origins, self.dirty, self.seen, self.code_seen
+    /// - 失敗: 変えうる self.entries, self.origins, self.seen, self.code_seen — 項目が今のアドレス空間と合っていなかった (通知を取りこぼした、別の実行インスタンス) なら、拒む前に全てを空にしている。コードの頁の変更の番号が違えば、書き込みの側を空けている。合っていたなら何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
     /// - 順序: 埋める前に [`SoftTlb::sync`] で今のアドレス空間と合わせる @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
     pub fn fill(&mut self, kernel: &Kernel, layout: &LinearLayout, code: &CodePages, addr: GuestAddr, access: Access) -> Result<TlbEntry<W>, NotFast> {
         // 合わせる (`sync`) のと引くのを、プロセスの一度の引き当てで済ませる。
@@ -852,6 +876,7 @@ impl<W: TlbWord> SoftTlb<W> {
             }
         };
         self.align(Some((kernel.instance(), generation)));
+        self.align_code(code);
         let (origin, position) = self.resolve(layout, addr, found.map_err(NotFast::Fault)?)?;
         let slot = self.slot(addr.get()).ok_or(BROKEN)?;
         if self.page != code.granule || page_base(code.granule, origin.page.at) != origin.page.at {
@@ -908,14 +933,20 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 前: なし
     /// - 拒む: 基準の経路が実行を拒むなら同じ `Kernel` か `Fault`。集まりを伸ばせなければ `Kernel(Exhausted(HostMemory))` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 後: `addr` を含む実体の頁が `code` に入り、この表のその頁の書き込みの側は当たらない。その頁を返す @test(a_page_holding_translated_code_is_never_written_through_the_table)
-    /// - 変える: self.entries, code.pages
+    /// - 変える: self.entries, self.code_seen, code.pages, code.changes
     /// - 失敗: 何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does)
     pub fn protect_code(&mut self, kernel: &Kernel, code: &mut CodePages, addr: GuestAddr) -> Result<BackingPage, NotFast> {
         let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;
         let span = kernel.translate(self.process, one, Access::Execute).map_err(NotFast::Kernel)?.map_err(NotFast::Fault)?;
         let page = code.page_of(span.backing(), span.offset());
-        code.protect(page).map_err(NotFast::Kernel)?;
+        let before = code.changes();
+        let added = code.protect(page).map_err(NotFast::Kernel)?;
         self.bar_writes(page);
+        // この表が直前の番号に合っていたなら、増えたのは今加えた頁だけで、それは空けた。合っていなければ、
+        // 次に合わせるときに全ての書き込みの側を空ける。
+        if added && self.code_seen == Some(before) {
+            self.code_seen = Some(code.changes());
+        }
         Ok(page)
     }
 
@@ -959,12 +990,32 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 当たった項目は照合なしで使われるので、実行器は実行を始めるたびに、変換したコードが表を読む前に
     /// これを呼ぶ (実行の間はアドレス空間が変わらない。変えるのは単一 writer で、その間は実行していない)。
     ///
+    /// 同じく、`code` に表が知らない頁が加わっていれば (他の表を通して加えた)、全ての項目の書き込みの側を空ける。
+    /// 引数に取るので、コードの頁の集まりを渡し忘れることはできない (自前レビュー 538391c S5)。
+    ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 項目は `kernel` の今のアドレス空間と合っている。合っていなかった (世代か実行インスタンスが違う、プロセスが無い) なら全ての項目を空にして真、合っていれば何も変えずに偽 @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
-    /// - 変える: self.entries, self.origins, self.seen
-    pub fn sync(&mut self, kernel: &Kernel) -> bool {
-        self.align(kernel.map_generation(self.process).ok().map(|generation| (kernel.instance(), generation)))
+    /// - 後: 項目は `kernel` の今のアドレス空間と合っている。合っていなかった (世代か実行インスタンスが違う、プロセスが無い) なら全ての項目を空にして真、合っていれば何も変えずに偽。`code` の変更の番号が覚えたものと違えば、全ての項目の書き込みの側を空けて番号を覚える @test(a_table_that_missed_a_change_empties_itself_before_it_is_used) @test(a_table_notices_code_pages_added_through_another_table)
+    /// - 変える: self.entries, self.origins, self.seen, self.code_seen
+    pub fn sync(&mut self, kernel: &Kernel, code: &CodePages) -> bool {
+        let flushed = self.align(kernel.map_generation(self.process).ok().map(|generation| (kernel.instance(), generation)));
+        self.align_code(code);
+        flushed
+    }
+
+    /// 書き込みの側を `code` の今の変更の番号に合わせる。違えば全ての項目の書き込みの側を空ける。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 番号が覚えたものと違えば全ての項目の書き込みの側が当たらない。どちらも番号を覚える @test(a_table_notices_code_pages_added_through_another_table)
+    /// - 変える: self.entries, self.code_seen
+    fn align_code(&mut self, code: &CodePages) {
+        if self.code_seen != Some(code.changes()) {
+            for entry in self.entries.iter_mut() {
+                entry.write = W::NEVER;
+            }
+            self.code_seen = Some(code.changes());
+        }
     }
 
     /// 項目を、今のアドレス空間 `now` (実行インスタンスと世代。プロセスが無ければ `None`) に合わせる。
@@ -1226,14 +1277,14 @@ mod tests {
         let position = Some(LinearOffset::new(2 * PAGE + 2 * PAGE + 0x123));
         tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
         // 埋めた時に合わせてあるので、何も変えない。
-        assert!(!tlb.sync(&kernel));
+        assert!(!tlb.sync(&kernel, &code));
         assert_eq!(tlb.probe(addr, Access::Read), position);
         // 観測を通さずに外すと、項目はまだ当たる (照合なしで使われる)。合わせると消える。
         kernel.unmap(process, range(0x8000, PAGE)).unwrap();
         assert_eq!(tlb.probe(addr, Access::Read), position);
-        assert!(tlb.sync(&kernel));
+        assert!(tlb.sync(&kernel, &code));
         assert_eq!(tlb.probe(addr, Access::Read), None);
-        assert!(!tlb.sync(&kernel));
+        assert!(!tlb.sync(&kernel, &code));
         // 埋める操作は、自分で合わせてから基準の経路で引く。外した頁は基準の経路と同じ失敗になる。
         map_observed(&mut kernel, &mut tlb, process, range(0x8000, PAGE), backed(backing, 2 * PAGE), Prot::READ_WRITE).unwrap();
         tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
@@ -1247,23 +1298,23 @@ mod tests {
         protect_observed(&mut kernel, &mut tlb, process, range(0x9000, PAGE), Prot::READ).unwrap();
         assert_eq!(tlb.probe(addr, Access::Read), None);
         // 空にした後は世代を覚えていないので、次の通知もまた空にし、合わせ直せば続きを追える。
-        assert!(tlb.sync(&kernel));
+        assert!(tlb.sync(&kernel, &code));
         tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
         protect_observed(&mut kernel, &mut tlb, process, range(0x9000, PAGE), Prot::READ_WRITE).unwrap();
         assert_eq!(tlb.probe(addr, Access::Read), position);
         // 写しから復元した状態は、世代が同じでも別の実行インスタンスなので、合わせると空になる。
         let restored = kernel.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
         assert_eq!(restored.map_generation(process), kernel.map_generation(process));
-        assert!(tlb.sync(&restored));
+        assert!(tlb.sync(&restored, &code));
         assert_eq!(tlb.probe(addr, Access::Read), None);
-        assert!(!tlb.sync(&restored));
+        assert!(!tlb.sync(&restored, &code));
         // 復元した状態に合わせた表を元の状態で使う前に合わせると、また空になる。
         tlb.fill(&restored, &layout, &code, addr, Access::Read).unwrap();
-        assert!(tlb.sync(&kernel));
+        assert!(tlb.sync(&kernel, &code));
         // 外から flush した表は、どの状態とも合っていないと扱う。
         tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
         tlb.flush();
-        assert!(tlb.sync(&kernel));
+        assert!(tlb.sync(&kernel, &code));
     }
 
     #[test]
@@ -1476,6 +1527,55 @@ mod tests {
         assert_eq!(code.len(), 2);
         code.forget(backing);
         assert_eq!((code.len(), code.holds(kept), code.holds(page)), (1, true, false));
+    }
+
+    /// 自前レビュー 538391c S5 の再現例: 別のプロセスの表を通してコードの頁を加え、書いている側の表に
+    /// `bar_writes` を呼び忘れると、その表は変換済みのコードの頁へ速い経路で書けた (`sync` は合っていると答えた)。
+    /// 表はコードの頁の変更の番号を覚え、合わせるときに番号が違えば書き込みの側を全て空ける。
+    #[test]
+    fn a_table_notices_code_pages_added_through_another_table() {
+        let (mut kernel, writer, backing, layout) = world();
+        let (runner, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
+        kernel.retain_backing(runner, backing).unwrap();
+        let mut code = CodePages::new(page());
+        let mut written: SoftTlb<u32> = SoftTlb::new(writer, page(), 8).unwrap();
+        let mut running: SoftTlb<u32> = SoftTlb::new(runner, page(), 8).unwrap();
+        map_observed(&mut kernel, &mut written, writer, range(0x5000, 2 * PAGE), backed(backing, PAGE), Prot::READ_WRITE).unwrap();
+        map_observed(&mut kernel, &mut running, runner, range(0x1000, PAGE), backed(backing, PAGE), Prot::READ_EXECUTE).unwrap();
+        let code_addr = GuestAddr::new(0x5010);
+        let neighbour = GuestAddr::new(0x6010);
+        written.fill(&kernel, &layout, &code, code_addr, Access::Write).unwrap();
+        written.fill(&kernel, &layout, &code, neighbour, Access::Write).unwrap();
+        assert_eq!(code.changes(), 0);
+        // runner がこの頁のコードを変換する。written には bar_writes を呼ばない。
+        let page = running.protect_code(&kernel, &mut code, GuestAddr::new(0x1000)).unwrap();
+        assert_eq!(code.changes(), 1);
+        // 加え直しても番号は進まない。
+        assert_eq!(code.protect(page), Ok(false));
+        assert_eq!(code.changes(), 1);
+        // 合わせると、アドレス空間は合っているので空にはしないが、書き込みの側は全て空く。読み出しは当たる。
+        assert!(!written.sync(&kernel, &code));
+        assert_eq!((written.probe(code_addr, Access::Write), written.probe(neighbour, Access::Write)), (None, None));
+        assert!(written.probe(code_addr, Access::Read).is_some());
+        // コードの頁は遅い経路へ落ち、隣の頁は埋め直せば書ける。
+        assert_eq!(written.fill(&kernel, &layout, &code, code_addr, Access::Write), Err(NotFast::Slow));
+        written.fill(&kernel, &layout, &code, neighbour, Access::Write).unwrap();
+        assert!(written.probe(neighbour, Access::Write).is_some());
+        // 合わせた後は、何度合わせても書き込みの側を空けない。
+        assert!(!written.sync(&kernel, &code));
+        assert!(written.probe(neighbour, Access::Write).is_some());
+        // 埋める操作も番号を見る: 合わせる前に別の頁が加わっていれば、埋める前に書き込みの側を空ける。
+        let other = kernel.create_backing(writer, PAGE).unwrap();
+        kernel.retain_backing(runner, other).unwrap();
+        map_observed(&mut kernel, &mut running, runner, range(0x9000, PAGE), backed(other, 0), Prot::READ_EXECUTE).unwrap();
+        running.protect_code(&kernel, &mut code, GuestAddr::new(0x9000)).unwrap();
+        written.fill(&kernel, &layout, &code, code_addr, Access::Read).unwrap();
+        assert_eq!(written.probe(neighbour, Access::Write), None);
+        // 番号が溢れる変更は、何も変えずに拒む。
+        code.changes = u64::MAX;
+        let fresh = code.page_of(backing, BackingOffset::new(0));
+        assert_eq!(code.protect(fresh), Err(Error::Refused(Refusal::CodeChangesOverflow)));
+        assert_eq!((code.holds(fresh), code.changes()), (false, u64::MAX));
     }
 
     /// レビュー K2 の再現例: 頁の大きさが違う二つのプロセスが、同じ実体の同じバイトを見せる。

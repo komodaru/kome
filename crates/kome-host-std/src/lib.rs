@@ -165,21 +165,24 @@ pub struct Clock {
 
 #[derive(Debug)]
 enum Source {
-    /// この時からの経過時間。
-    Elapsed(std::time::Instant),
+    /// `origin` からの経過時間に、`shift` ナノ秒を足した時刻。`shift` は、時計が `Kernel` の時刻より
+    /// 遅れていたときに追いつかせた量 (写しから復元した `Kernel` を載せたとき。自前レビュー 538391c H1)。
+    Elapsed { origin: std::time::Instant, shift: AtomicU64 },
     /// [`Host::advance_clock`] が進める時刻 (ナノ秒)。時計を持つホストだけが進める。
     Manual(AtomicU64),
 }
 
 impl Clock {
-    /// 今を 0 として、実時間で進む時計。
+    /// 今を 0 として、実時間で進む時計。ホストは、時計が `Kernel` の時刻より遅れていれば `Kernel` の時刻まで
+    /// 追いつかせてから読む ([`Clock::at_least`]) ので、写しから復元した `Kernel` (時刻は元の経過時間) を載せても、
+    /// 期限はその時刻から実時間で来る。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 0 から実時間で進む時計 @test(an_idle_worker_wakes_for_the_next_deadline)
+    /// - 後: 0 から実時間で進む時計 @test(an_idle_worker_wakes_for_the_next_deadline) @test(a_restored_kernel_keeps_its_deadlines_under_the_real_clock)
     #[must_use]
     pub fn elapsed() -> Clock {
-        Clock { source: Source::Elapsed(std::time::Instant::now()) }
+        Clock { source: Source::Elapsed { origin: std::time::Instant::now(), shift: AtomicU64::new(0) } }
     }
 
     /// `start` から、この時計を持つホストの [`Host::advance_clock`] で進めたときだけ進む時計。
@@ -200,9 +203,35 @@ impl Clock {
     #[must_use]
     pub fn now(&self) -> Instant {
         match &self.source {
-            Source::Elapsed(origin) => Instant::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)),
+            Source::Elapsed { origin, shift } => {
+                let elapsed = u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                Instant::from_nanos(elapsed.saturating_add(shift.load(Ordering::SeqCst)))
+            }
             Source::Manual(nanos) => Instant::from_nanos(nanos.load(Ordering::SeqCst)),
         }
+    }
+
+    /// 今の時刻。`floor` より前なら、時計を `floor` まで進めてから `floor` を返す (以後もそこから進む)。
+    /// ホストは `Kernel` の時刻を `floor` に渡すので、時計が `Kernel` より遅れたまま期限が止まることは無い。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `floor` 以上で、前に返した時刻より前ではない時刻。時計は返した時刻から進む @test(a_restored_kernel_keeps_its_deadlines_under_the_real_clock) @test(a_restored_kernel_keeps_its_deadlines_under_a_manual_clock)
+    fn at_least(&self, floor: Instant) -> Instant {
+        let now = self.now();
+        if now >= floor {
+            return now;
+        }
+        match &self.source {
+            Source::Elapsed { shift, .. } => {
+                // 足りない分だけずらす。同時に読んだ者がずらしていれば、その分も含めて読み直す。
+                shift.fetch_add(floor.nanos().saturating_sub(now.nanos()), Ordering::SeqCst);
+            }
+            Source::Manual(nanos) => {
+                nanos.fetch_max(floor.nanos(), Ordering::SeqCst);
+            }
+        }
+        self.now().max(floor)
     }
 }
 
@@ -599,7 +628,7 @@ impl<C, P: Personality<C>> Host<C, P> {
             Phase::Failed(_) => return self.drain_effects(state),
             Phase::Open | Phase::Closing => {}
         }
-        let now = self.inner.clock.now();
+        let now = self.inner.clock.at_least(state.kernel.now());
         let mut changed = false;
         // Personality の effect も Kernel を変える (今の時刻の期限を設定しうる) ので、期限の処理と
         // 頼まれた仕事の処理を、同じ時刻でどちらにも残りが無くなるまで繰り返す。仕事を一つも処理
@@ -626,23 +655,21 @@ impl<C, P: Personality<C>> Host<C, P> {
     ///
     /// 時刻が進まなくても、今の時刻までの期限 (今設定された期限、区切って残った期限) は処理する。
     /// 区切って返った続きは、advance が more を偽で返すまで同じ時刻で呼んで処理し終える。
-    /// 時計が kome の時刻より遅れているときは、追いつくまで進めない。
+    /// `now` は [`Clock::at_least`] で kome の時刻以上にしてある。
     ///
     /// # 契約
-    /// - 前: 錠の中で呼ぶ @caller
-    /// - 拒む: kome の失敗は `Kernel`
-    /// - 後: kome の時刻が `now` 以上で、`now` までの期限が残っていない (時計が遅れていれば何もしない)。期限が来たとき真 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving)
+    /// - 前: 錠の中で呼ぶ。`now` は kome の時刻以上 @caller
+    /// - 拒む: kome の失敗は `Kernel` (`now` が kome の時刻より前なら `Kernel(Refused(TimeReversed))`)
+    /// - 後: kome の時刻が `now` で、`now` までの期限が残っていない。期限が来たとき真 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(a_restored_kernel_keeps_its_deadlines_under_the_real_clock)
     /// - 変える: state.kernel
     /// - 失敗: 変えうる state.kernel — 区切った途中で失敗しうる。呼んだ worker はホストを閉じる
     fn fire_due(&self, state: &mut State<C, P>, now: Instant) -> Result<bool, HostFault> {
         let mut fired = false;
-        if now >= state.kernel.now() {
-            loop {
-                let advanced = state.kernel.advance(now)?;
-                fired |= advanced.fired() != 0;
-                if !advanced.more() {
-                    break;
-                }
+        loop {
+            let advanced = state.kernel.advance(now)?;
+            fired |= advanced.fired() != 0;
+            if !advanced.more() {
+                break;
             }
         }
         Ok(fired)
@@ -846,7 +873,7 @@ impl<C, P: Personality<C>> Host<C, P> {
         // 手で進める時計の時刻は `advance_clock` だけが進め、進めたら眠っている worker を起こすので、
         // 期限までの時間を実時間で待たない (仮想の 1 時間を実時間で 1 時間眠らない。レビュー e1a4c2c §2.6)。
         let deadline = match self.inner.clock.source {
-            Source::Elapsed(_) => guard.kernel.next_deadline(),
+            Source::Elapsed { .. } => guard.kernel.next_deadline(),
             Source::Manual(_) => None,
         };
         let woken = match deadline {

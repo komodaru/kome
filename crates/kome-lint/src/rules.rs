@@ -66,6 +66,8 @@ const BENCH_COUNTS_RS: &str = "crates/kome-bench/src/counts.rs";
 const HOST_TESTS_RS: &str = "crates/kome-host-std/tests/host.rs";
 const HOST_TESTS_RS_INNER: &str = "crates/kome-host-std/src/tests.rs";
 const FAST_RS: &str = "crates/kome/src/fast.rs";
+const CODE_SEEN_DIFFERS: &str = "        if self.code_seen != Some(code.changes()) {";
+const CODE_SEEN_FOLLOWS: &str = "        if added && self.code_seen == Some(before) {";
 const WASM32_SH: &str = "scripts/ci/wasm32.sh";
 const FAST_MODEL_RS: &str = "crates/kome-testkit/src/fast.rs";
 const LEAN_LAKEFILE: &str = "lean/lakefile.toml";
@@ -483,6 +485,34 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(TIMER_RS, |text| text.replace("if self.due_pop()? != Some(entry) {", "if self.due.remove(0) != Some(entry) {")),
             |repo| repo.append(TIMER_RS, "fn late(kernel: &mut Kernel, at: usize, entry: DueEntry) { let _ = kernel.due.insert(at, entry, Invariant::TimeOrder); }"),
             |repo| repo.append(WAIT_RS, "fn gone(kernel: &mut Kernel, thread: ThreadId) { let _ = kernel.due.remove_first(|entry| entry.what == Due::Wait(thread)); }"),
+        ],
+    },
+    Rule {
+        id: "code-changes",
+        about: "表はコードの頁の変更の番号を覚え、合わせるときと埋めるときに番号が違えば書き込みの側を空ける。bar_writes の呼び忘れで変換済みのコードの頁へ書かせない (自前レビュー 538391c §S5)",
+        check: code_changes,
+        keeps: &[
+            Keep { path: FAST_RS, needle: "    pub fn sync(&mut self, kernel: &Kernel, code: &CodePages) -> bool {", why: "合わせる口がコードの頁の集まりを引数に取る (渡し忘れがコンパイルエラーになる)", broken: "    pub fn sync(&mut self, kernel: &Kernel) -> bool {" },
+            Keep { path: FAST_RS, needle: "        self.align(Some((kernel.instance(), generation)));\n        self.align_code(code);", why: "埋める操作も、コードの頁の変更の番号に合わせてから埋める", broken: "        self.align(Some((kernel.instance(), generation)));" },
+            Keep { path: FAST_RS, needle: "        if added {\n            self.changes = changes;\n        }", why: "頁を新しく加えたら変更の番号を進める", broken: "        let _ = changes;" },
+            Keep { path: FAST_RS, needle: "fn a_table_notices_code_pages_added_through_another_table() {", why: "別の表を通して加えたコードの頁へ、bar_writes を呼ばない表からも書けない", broken: "fn code_pages_added() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(FAST_RS, |text| text.replace(CODE_SEEN_DIFFERS, "        if self.code_seen.is_none() {")),
+            |repo| repo.edit(FAST_RS, |text| text.replace(CODE_SEEN_FOLLOWS, "        if added {")),
+        ],
+    },
+    Rule {
+        id: "clock-follows-kernel",
+        about: "参照ホストの時計は Kernel の時刻より遅れない。写しから復元した Kernel を載せても期限が止まらない (自前レビュー 538391c §H1)",
+        check: clock_follows_kernel,
+        keeps: &[
+            Keep { path: HOST_RS, needle: "        let now = self.inner.clock.at_least(state.kernel.now());", why: "期限を処理する時刻は、時計を Kernel の時刻まで追いつかせてから読む", broken: "        let now = self.inner.clock.now();" },
+            Keep { path: HOST_TESTS_RS, needle: "fn a_restored_kernel_keeps_its_deadlines_under_the_real_clock() {", why: "1 時間動いた Kernel の写しを実時間の時計で動かしても、10 ms のタイマが来る", broken: "fn restored_real() {" },
+            Keep { path: HOST_TESTS_RS, needle: "fn a_restored_kernel_keeps_its_deadlines_under_a_manual_clock() {", why: "手で進める時計でも同じ", broken: "fn restored_manual() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(HOST_RS, |text| text.replace("        loop {\n            let advanced = state.kernel.advance(now)?;", "        if now >= state.kernel.now() {\n            let advanced = state.kernel.advance(now)?;")),
         ],
     },
     Rule {
@@ -1436,6 +1466,27 @@ fn due_heap(repo: &Repo, report: &mut Report) {
                 report.add_at(repo, path, wrong, "期限の列はヒープ。出し入れは due_insert / due_remove / due_pop を通す (位置の記録を保つ)");
             }
         }
+    }
+}
+
+fn code_changes(repo: &Repo, report: &mut Report) {
+    let text = repo.text(FAST_RS);
+    // 番号の違いは「違う」で比べる (覚えていないときも空ける)。
+    if !text.contains(CODE_SEEN_DIFFERS) {
+        report.add_at(repo, FAST_RS, "fn align_code(", "表は、覚えたコードの頁の変更の番号が今と違えば (覚えていなければ) 書き込みの側を全て空ける");
+    }
+    // 自分の表で加えた頁だけを空けたまま番号を進めてよいのは、直前の番号に合っていたときだけ。
+    if !text.contains(CODE_SEEN_FOLLOWS) {
+        report.add_at(repo, FAST_RS, "pub fn protect_code(", "protect_code が番号を進めてよいのは、表が直前の番号に合っていたときだけ (間に他の表が加えた頁を空けていない)");
+    }
+}
+
+fn clock_follows_kernel(repo: &Repo, report: &mut Report) {
+    // 時計が Kernel より遅れていたら何もしない、という分岐は、復元した Kernel の期限を止める。
+    let text = repo.text(HOST_RS);
+    let fire = text.split("fn fire_due(").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or_default();
+    if fire.contains("state.kernel.now()") {
+        report.add_at(repo, HOST_RS, "fn fire_due(", "期限の処理は、時計が Kernel より遅れているかで分けない (時計は Clock::at_least で追いついている)");
     }
 }
 

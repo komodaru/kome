@@ -84,7 +84,9 @@ Host が守ること:
   通知を取りこぼした後の表は、ここで空になる)。線形領域の中で実体を動かした後は `SoftTlb::flush` を呼ぶ。
   プロセスが終了したら (`Effect::ProcessExited`) `SpaceObserver::cleared` を呼ぶ。
 - コードを変換する前に `SoftTlb::protect_code` を呼ぶ。同じ実体を見せている他のプロセスの表が
-  あれば、返ってきた頁で `SoftTlb::bar_writes` を呼ぶ。
+  あれば、返ってきた頁で `SoftTlb::bar_writes` を呼ぶ (すぐに効かせるため)。呼び忘れても、`CodePages`
+  の変更の番号が進むので、その表は次の `SoftTlb::sync` (引数に `CodePages` を取る) か `SoftTlb::fill` で
+  書き込みの側を全て空ける (自前レビュー 538391c S5)。
 - コードの頁への書き込み (遅い経路) は `guest_write_watched` で行い、捨てさせたコードの頁を
   `CodePages::release` で外す。
 - 実体が解放されたら (`Effect::BackingReclaimed`) `LinearLayout::release` と `CodePages::forget` を呼ぶ。
