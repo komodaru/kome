@@ -31,7 +31,7 @@
 | `docs/bench.md` | 性能の測定と参考値 |
 | `docs/verus.md` | Verus で証明している性質と、その入れ方 |
 | `docs/flux.md` | 篩型 (Flux) で確かめている性質と、その入れ方 |
-| `checks/noalloc` | 確保しないと約束した操作が確保しないことを、確保を数えて確かめる |
+| `checks/noalloc` | 確保しないと約束した操作が確保しないことを、確保を数えて確かめる。確保の失敗を順に起こし、全ての操作が失敗を返して何も変えないことを確かめる |
 | `tla/` | TLA+ のモデル (I/O の寿命、待機と通知の競合、プロセスの終了処理)。遷移の表は実装から生成する |
 | `fuzz/` | libFuzzer の入口 (property test と同じ `kome_testkit::drive`) |
 
@@ -41,7 +41,7 @@
 cargo run -q -p kome-lint                                  # 設計上の規則
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/ci/test.sh                                         # 全ての試験と、必須の試験が走ったことの照合
-cargo test --manifest-path checks/noalloc/Cargo.toml       # 確保しないと約束した操作が確保しない
+cargo test --manifest-path checks/noalloc/Cargo.toml       # 確保しないと約束した操作が確保しない、確保の失敗は何も変えない
 cargo build -p kome --target wasm32v1-none                 # OS もホストも無いターゲット
 scripts/ci/tla.sh                                          # TLC。正しい設定は違反なし、誤りの変種は反例、状態グラフが実装と一致
 scripts/ci/kani.sh                                         # Kani の証明を一つずつ (検証条件と範囲つき)

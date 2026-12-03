@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::frames::FRAME_RS;
 use crate::scan::{Scan, scan};
 use crate::{Keep, Repo, Report, Rule, contract, cover, dup};
 
@@ -62,6 +63,10 @@ const BENCH_GATE: &str = "docs/bench-gate.tsv";
 const BENCH_LIB: &str = "crates/kome-bench/src/lib.rs";
 const BENCH_SH: &str = "scripts/ci/bench-gate.sh";
 const BENCH_COUNTS: &str = "docs/bench-counts.tsv";
+const NOALLOC_LIB: &str = "checks/noalloc/src/lib.rs";
+const FAILING_RS: &str = "checks/noalloc/tests/failing.rs";
+/// 確保を数え、失敗させるなら null を返す所。確保と再確保の二か所にある。
+const COUNTED_ALLOC: &str = "        if !note() {\n            return std::ptr::null_mut();\n        }\n";
 const BENCH_COUNTS_RS: &str = "crates/kome-bench/src/counts.rs";
 const HOST_TESTS_RS: &str = "crates/kome-host-std/tests/host.rs";
 const HOST_TESTS_RS_INNER: &str = "crates/kome-host-std/src/tests.rs";
@@ -372,7 +377,24 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(MEMORY_MD, |text| text.replace("| `arm_timer` | 期限の列 |", "| `arm_timer`、`advance` | 期限の列 |")),
             |repo| repo.append(KERNEL_RS, FRESH_OPERATION),
             |repo| repo.edit("checks/noalloc/tests/noalloc.rs", |text| text.replace("assert_eq!(count(), before, \"seed", "assert!(count() >= before, \"seed")),
-            |repo| repo.edit("checks/noalloc/src/lib.rs", |text| text.replacen("        note();\n", "", 1)),
+            |repo| repo.edit(NOALLOC_LIB, |text| text.replacen(COUNTED_ALLOC, "", 1)),
+        ],
+    },
+    Rule {
+        id: "alloc-failure-sweep",
+        about: "変える範囲を照合する全ての操作 (FRAMES) と、メモリの操作、写しと復元で、確保の失敗を前から順に起こし、Exhausted(HostMemory) を返して何も変えないことを確かめる (自前レビュー 538391c §T1)",
+        check: alloc_failure_sweep,
+        keeps: &[
+            Keep { path: FAILING_RS, needle: "        fail_after(allowed);\n        let result = op(&mut w);\n        let failed = stop_failing();\n", why: "操作の間だけ確保を失敗させる", broken: "        let result = op(&mut w);\n        let failed = stop_failing();\n" },
+            Keep { path: FAILING_RS, needle: "            Err(Error::Exhausted(Resource::HostMemory)) if !same => {", why: "確保の失敗を返した呼び出しが状態を変えていないことを、写しと比べる", broken: "            Err(Error::Exhausted(Resource::HostMemory)) if false => {" },
+            Keep { path: FAILING_RS, needle: "        if let Err(violation) = w.k.audit() {", why: "確保の失敗の後に監査が通る", broken: "        if let Err(violation) = Ok::<(), ()>(()) {" },
+            Keep { path: FAILING_RS, needle: "            Alloc::Never if injected > 0 =>", why: "確保しないと分けた操作が確保したら落ちる", broken: "            Alloc::Never if false =>" },
+            Keep { path: FAILING_RS, needle: "fn the_allocator_fails_exactly_after_the_allowed_count() {", why: "失敗させるアロケータが、許した回数の後の確保と再確保を失敗させることを確かめる", broken: "fn allocator() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(FAILING_RS, |text| text.replace("    (\"cancel_io\", Alloc::Never, |w| w.k.cancel_io(w.issued).map(|_| ())),\n", "")),
+            |repo| repo.edit(FAILING_RS, |text| text.replace("    (\"snapshot\", ", "    (\"copy\", ")),
+            |repo| repo.edit(FRAME_RS, |text| text.replace("    Frame { op: \"wait\",", "    Frame { op: \"wait\", changes: &[] },\n    Frame { op: \"wait_more\",")),
         ],
     },
     Rule {
@@ -3617,6 +3639,21 @@ fn docs_current(repo: &Repo, report: &mut Report) {
     }
 }
 
+/// FRAMES のほかに、確保の失敗を起こして確かめる操作。
+const SWEPT_TOO: [&str; 5] = ["map", "unmap", "protect", "snapshot", "restore"];
+
+fn alloc_failure_sweep(repo: &Repo, report: &mut Report) {
+    let sweep = repo.text(FAILING_RS);
+    let frames = repo.text(FRAME_RS);
+    let ops = frames.split("Frame { op: \"").skip(1).filter_map(|rest| rest.split('"').next());
+    for op in ops.chain(SWEPT_TOO) {
+        let listed = [format!("    (\"{op}\", Alloc::"), format!("    (\"{op} (")].iter().any(|start| sweep.contains(start.as_str()));
+        if !listed {
+            report.add(FAILING_RS, 1, format!("操作 {op} の確保の失敗を試していない (OPS に並べる)"));
+        }
+    }
+}
+
 fn quiet_operations(repo: &Repo, report: &mut Report) {
     let sim = repo.text(SIM_RS);
     let doc = repo.text(MEMORY_MD);
@@ -3660,8 +3697,8 @@ fn quiet_operations(repo: &Repo, report: &mut Report) {
     if counted < 2 || !check.contains("static ALLOCATOR: Counting = Counting;") {
         report.add("checks/noalloc/tests/noalloc.rs", 1, "確保を数える検査が、印の間の確保が 0 であることを確かめていない");
     }
-    if repo.text("checks/noalloc/src/lib.rs").matches("        note();\n").count() != 2 {
-        report.add("checks/noalloc/src/lib.rs", 1, "確保と再確保の両方を数える");
+    if repo.text(NOALLOC_LIB).matches(COUNTED_ALLOC).count() != 2 {
+        report.add(NOALLOC_LIB, 1, "確保と再確保の両方を数え、失敗させるときは両方を失敗させる");
     }
 }
 

@@ -4,6 +4,7 @@ tla/states/
 tla/graphs/
 *.tmp
 fuzz/target/
+checks/noalloc/target/
 fuzz/corpus/
 fuzz/artifacts/
 fuzz/coverage/

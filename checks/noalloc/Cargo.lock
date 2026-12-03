@@ -130,6 +130,7 @@ dependencies = [
 name = "kome-noalloc"
 version = "0.0.0"
 dependencies = [
+ "kome",
  "kome-testkit",
 ]
 
