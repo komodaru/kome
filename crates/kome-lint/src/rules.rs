@@ -130,6 +130,17 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "no-build-artifacts",
+        about: "ビルドの成果物 (cargo の target ディレクトリの中身) をリポジトリに置かない。.gitignore は target で始まる全てのディレクトリを外す",
+        check: no_build_artifacts,
+        keeps: &[Keep { path: ".gitignore", needle: "/target*/\n", why: "target で始まる名前のディレクトリ (target-old など) を git が拾わない", broken: "target/\n" }],
+        breaks: &[
+            |repo| repo.append("target-old/release/.fingerprint/kome-0/lib-kome.json", "{}"),
+            |repo| repo.append("target-old/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55"),
+            |repo| repo.append("crates/kome/out/kome.d", "kome.rlib: src/lib.rs"),
+        ],
+    },
+    Rule {
         id: "locks-agree",
         about: "ワークスペースの外のクレート (checks/noalloc、fuzz) の Cargo.lock は、ワークスペースのクレートの依存を、根の Cargo.lock と同じに持つ",
         check: locks_agree,
@@ -1313,6 +1324,19 @@ fn table(report: &mut Report, repo: &Repo, path: &str) -> toml::Table {
         Err(error) => {
             report.add(path, 1, format!("TOML として読めない: {error}"));
             toml::Table::new()
+        }
+    }
+}
+
+/// cargo がビルドで作るものだけが持つ印 (名前の一部)。
+const BUILD_MARKS: [&str; 6] = ["CACHEDIR.TAG", ".rustc_info.json", ".cargo-lock", "/.fingerprint/", "/fingerprint/", "/incremental/"];
+
+fn no_build_artifacts(repo: &Repo, report: &mut Report) {
+    for (path, _) in repo.all() {
+        let top = path.split('/').next().unwrap_or_default();
+        let generated = path.ends_with(".d") && (path.contains("/out/") || path.contains("/deps/"));
+        if top.starts_with("target") || BUILD_MARKS.iter().any(|mark| path.contains(mark)) || generated {
+            report.add(path, 1, "ビルドの成果物はリポジトリに置かない (消して、.gitignore の /target*/ で外す)");
         }
     }
 }
