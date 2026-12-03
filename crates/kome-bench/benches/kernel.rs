@@ -6,7 +6,7 @@ use kome::{
     Access, AddrWidth, BackingOffset, Budget, CodePages, Contexts, Deadline, Effect, Error, Executor, ExitCode, GuestAddr,
     GuestRange, InstanceId, Instant, Interruptible, Kernel, Limits, LinearLayout, MapSource, ObjectId, PageSize, ProcessId, Prot, Ran,
     RunPermit, SignalMode, SignalOp, SignalSpec, SoftTlb, Start, Stop, Stopped, ThreadFate, ThreadId, WaitMode, WaitStart,
-    WorkerId, guest_read, run_once,
+    WorkerId, guest_read, guest_write_watched, run_once,
 };
 use kome_bench::{Allocations, Bench, must, some};
 use kome_host_std::{Clock, FlatStore, Host, Personality};
@@ -197,18 +197,108 @@ fn memory(bench: &Bench) {
     bench.measure("表の項目を埋める (台帳に実体 1024 個)", || must(tlb.fill(&k, &crowded, &code, miss, Access::Read)));
 }
 
+/// `timer` を次の時刻に仕掛け、そこまで進めて一度だけ通知させ、通知先の数を戻す。
+fn fire_next(k: &mut Kernel, p: ProcessId, timer: kome::TimerId, object: ObjectId, now: &mut u64) {
+    *now = now.saturating_add(1);
+    must(k.arm_timer(timer, Instant::from_nanos(*now), None));
+    let advanced = must(k.advance(Instant::from_nanos(*now)));
+    assert!(!advanced.more() && advanced.fired() == 1);
+    while k.poll_effect().is_some() {}
+    must(k.signal(p, object, SignalOp::Set(0)));
+}
+
 fn timers(bench: &Bench) {
     let (mut k, p) = kernel();
     let object = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, u64::MAX)));
     let timer = must(k.create_timer(p, object));
     let mut now = 0u64;
-    bench.measure("タイマを仕掛けて期限まで進める", || {
-        now = now.saturating_add(1);
-        must(k.arm_timer(timer, Instant::from_nanos(now), None));
-        let advanced = must(k.advance(Instant::from_nanos(now)));
-        assert!(!advanced.more() && advanced.fired() == 1);
-        while k.poll_effect().is_some() {}
-        must(k.signal(p, object, SignalOp::Set(0)))
+    bench.measure("タイマを仕掛けて期限まで進める", || fire_next(&mut k, p, timer, object, &mut now));
+}
+
+/// 上限の近くまで使ったときの大きさ。小さな表だけを測ると、大きさに比例して遅くなる退行が判定に
+/// 掛からない (自前レビュー 538391c P1・P3・P4、T4)。
+const CROWD: u64 = 4096;
+
+/// 上限を `CROWD` の倍まで広げたカーネル。
+fn roomy() -> (Kernel, ProcessId) {
+    let room = some(u32::try_from(CROWD.saturating_mul(2)).ok());
+    let limits = Limits::DEFAULT.with_timers(room).with_mappings(room).with_objects(room);
+    let mut kernel = must(Kernel::new(InstanceId::new(1), limits));
+    let (process, _) = must(kernel.create_process(AddrWidth::Bits64, some(PageSize::new(PAGE))));
+    (kernel, process)
+}
+
+/// 期限の列に遠い期限が `CROWD` 個あるとき。仕掛けて進める手数も、仕掛け直す手数も、列の長さの対数で
+/// なければならない (整列済みの列では、入れるたびの詰め直しと外すたびの探索が比例していた)。
+fn crowded_timers(bench: &Bench) {
+    let (mut k, p) = roomy();
+    let object = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, u64::MAX)));
+    let far = Instant::from_nanos(u64::MAX / 2);
+    let parked: Vec<_> = (0..CROWD).map(|_| must(k.create_timer(p, object))).collect();
+    for (nth, timer) in (0u64..).zip(&parked) {
+        must(k.arm_timer(*timer, some(far.checked_add(kome::Duration::from_nanos(nth))), None));
+    }
+    let timer = must(k.create_timer(p, object));
+    let mut now = 0u64;
+    bench.measure("タイマを仕掛けて期限まで進める (遠い期限 4096 個)", || fire_next(&mut k, p, timer, object, &mut now));
+    let middle = parked[parked.len() / 2];
+    let mut flip = 0u64;
+    bench.measure("列の中ほどのタイマを仕掛け直す (遠い期限 4096 個)", || {
+        flip ^= 1;
+        must(k.arm_timer(middle, some(far.checked_add(kome::Duration::from_nanos(CROWD / 2 + flip * CROWD))), None))
+    });
+}
+
+/// 実体を `CROWD` 個のマッピングで、権限を交互に変えて見せる (隣り合う範囲がまとまらないように)。
+fn crowded_space(k: &mut Kernel, p: ProcessId) -> kome::BackingId {
+    let backing = must(k.create_backing(p, (CROWD + 16) * PAGE));
+    for page in 0..CROWD {
+        let prot = if page % 2 == 0 { Prot::READ } else { Prot::READ_WRITE };
+        let source = MapSource::Backing { backing, offset: BackingOffset::new(page.saturating_mul(PAGE)) };
+        must(k.map(p, range(page.saturating_add(16), 1), source, prot));
+    }
+    backing
+}
+
+/// 捨てさせた範囲を数えるだけのコードの置き場 (数えるのは、捨てさせる呼び出しを最適化で消させないため)。
+#[derive(Default)]
+struct Dropped(u64);
+
+impl kome::CodeCache for Dropped {
+    fn invalidate(&mut self, _process: ProcessId, _range: GuestRange) {
+        self.0 = self.0.wrapping_add(1);
+    }
+
+    fn forget(&mut self, _process: ProcessId) {
+        self.0 = self.0.wrapping_add(1);
+    }
+}
+
+/// マッピングが `CROWD` 個あるとき。先頭へ置いて外すのは、整列済みの表の後ろをずらす分だけ表の大きさに
+/// 比例する (確保に失敗しうる表で、上限が 4096 なので受け入れている。比例の傾きが変われば判定が落ちる)。
+/// 監視つきの書き込みは、実行できる見え方が無ければ表を探さない。
+fn crowded_memory(bench: &Bench) {
+    let (mut k, p) = roomy();
+    let backing = crowded_space(&mut k, p);
+    let source = MapSource::Backing { backing, offset: BackingOffset::new(0) };
+    let head = range(0, 4);
+    bench.measure("マッピングを置いて外す (先頭へ、マッピング 4096 個)", || {
+        must(k.map(p, head, source, Prot::READ_WRITE));
+        must(k.unmap(p, head))
+    });
+    let mut store = FlatStore::new();
+    must(store.create(backing, (CROWD + 16) * PAGE));
+    let data = [5u8; 2048];
+    let start = GuestAddr::new((16 + 77) * PAGE + 100);
+    let mut code = Dropped::default();
+    bench.measure("監視つきで一つのマッピングへ 2048 バイト書く (実行できる見え方なし、マッピング 4096 個)", || {
+        must(guest_write_watched(&k, &mut store, &mut code, p, start, &data))
+    });
+    // 同じ実体を一か所だけ実行できる権限で別名に見せる。書くたびに、その見え方を探してコードを捨てさせる。
+    let alias = MapSource::Backing { backing, offset: BackingOffset::new(77 * PAGE) };
+    must(k.map(p, range(CROWD + 64, 2), alias, Prot::READ_EXECUTE));
+    bench.measure("監視つきで一つのマッピングへ 2048 バイト書く (実行できる別名 1 個、マッピング 4097 個)", || {
+        must(guest_write_watched(&k, &mut store, &mut code, p, start, &data))
     });
 }
 
@@ -305,6 +395,8 @@ fn main() {
     channels(&bench);
     memory(&bench);
     timers(&bench);
+    crowded_timers(&bench);
+    crowded_memory(&bench);
     snapshots(&bench);
     hosts(&bench);
     // 2048 本の待機者の状態を作って捨てると、C ライブラリの確保器の状態が変わり、後の測定 (写しを取って

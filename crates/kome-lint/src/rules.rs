@@ -516,6 +516,18 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "bench-at-scale",
+        about: "上限の近くまで使ったときの測定 (期限 4096 個、マッピング 4096 個、監視つきの書き込み) を測り、記録と比べる。小さな表だけを測ると、大きさに比例して遅くなる退行が判定に掛からない (自前レビュー 538391c §T4)",
+        check: bench_at_scale,
+        keeps: &[],
+        breaks: &[
+            |repo| repo.edit(BENCH_RS, |text| text.replace("    crowded_timers(&bench);\n", "")),
+            |repo| repo.edit(BENCH_RS, |text| text.replace("(実行できる見え方なし、マッピング 4096 個)", "(マッピング 4096 個)")),
+            |repo| repo.edit(BENCH_GATE, |text| text.replace("(先頭へ、マッピング 4096 個)\t", "(先頭へ)\t")),
+            |repo| repo.edit(BENCH_COUNTS, |text| text.replace("別名 1 個、マッピング 4097 個)\t", "別名 1 個)\t")),
+        ],
+    },
+    Rule {
         id: "watched-write-cost",
         about: "監視つきの書き込みは範囲を二度だけ歩き、実行できる写しの無い実体ではマッピングを見ない (自前レビュー 538391c §P3)",
         check: watched_write_cost,
@@ -1501,6 +1513,33 @@ fn clock_follows_kernel(repo: &Repo, report: &mut Report) {
     let fire = text.split("fn fire_due(").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or_default();
     if fire.contains("state.kernel.now()") {
         report.add_at(repo, HOST_RS, "fn fire_due(", "期限の処理は、時計が Kernel より遅れているかで分けない (時計は Clock::at_least で追いついている)");
+    }
+}
+
+/// 上限の近くまで使ったときの測定の名前 (自前レビュー 538391c §T4)。
+const AT_SCALE: &[(&str, &str)] = &[
+    ("crowded_timers(&bench);", "期限まで進める (遠い期限 4096 個)"),
+    ("crowded_timers(&bench);", "仕掛け直す (遠い期限 4096 個)"),
+    ("crowded_memory(&bench);", "外す (先頭へ、マッピング 4096 個)"),
+    ("crowded_memory(&bench);", "(実行できる見え方なし、マッピング 4096 個)"),
+    ("crowded_memory(&bench);", "(実行できる別名 1 個、マッピング 4097 個)"),
+];
+
+fn bench_at_scale(repo: &Repo, report: &mut Report) {
+    let bench = repo.text(BENCH_RS);
+    let main = bench.split("fn main() {").nth(1).unwrap_or_default();
+    for (call, name) in AT_SCALE {
+        if !main.contains(call) {
+            report.add_at(repo, BENCH_RS, "fn main() {", format!("上限の近くまで使ったときの測定 {call} を main で呼んでいない"));
+        }
+        if !bench.lines().any(|line| line.contains("bench.measure(") && line.contains(name)) {
+            report.add_at(repo, BENCH_RS, "fn main() {", format!("名前に「{name}」を含む測定が無い"));
+        }
+        for record in [BENCH_GATE, BENCH_COUNTS] {
+            if !repo.text(record).lines().any(|line| line.split('\t').next().is_some_and(|measured| measured.contains(name))) {
+                report.add(record, 1, format!("上限の近くまで使ったときの測定「{name}」の記録が無い"));
+            }
+        }
     }
 }
 
