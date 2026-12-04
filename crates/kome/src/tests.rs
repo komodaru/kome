@@ -3828,7 +3828,9 @@ fn timers_sharing_an_instant_and_a_period_catch_up_as_one_period_at_a_time() {
     let stepwise = shared_period_run(true);
     let at_once = shared_period_run(false);
     assert_eq!(at_once, stepwise);
-    assert!(stepwise.0.len() >= 6, "待機が六つとも確定していない: {:?}", stepwise.0);
+    // Miri の下では 1300 までしか進めないので、期限 1500・2000 の待機と、2003 から来る d を待つ待機は確定しない。
+    let settled = if cfg!(miri) { 3 } else { 6 };
+    assert!(stepwise.0.len() >= settled, "待機が {settled} 本とも確定していない: {:?}", stepwise.0);
 }
 
 #[test]
