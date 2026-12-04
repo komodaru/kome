@@ -1162,11 +1162,13 @@ impl Sim {
                 let expected = self.spaces.get(&process).map_or(Expect::Unmapped, |model| model.expect(start / PAGE, start % PAGE, Touch::Execute));
                 // 二つに一つは、他の表へ知らせない (使う前に合わせるときに気づく。レビュー 3d324ba §2)。
                 let tell = (start / PAGE).is_multiple_of(2);
+                let crowded = self.k.running_count() > 1;
                 let translated = self.fast.translate_code(&self.k, process, start, expected, tell)?;
-                self.reached.insert(match (translated, tell) {
-                    (true, true) => "fast:code-translated",
-                    (true, false) => "fast:code-untold",
-                    (false, _) => "fast:code-fault",
+                self.reached.insert(match (translated, tell, crowded) {
+                    (true, true, _) => "fast:code-translated",
+                    (true, false, _) => "fast:code-untold",
+                    (false, _, true) => "fast:code-writers-running",
+                    (false, _, false) => "fast:code-fault",
                 });
                 if translated {
                     // 変換した直後のコードの頁へ書き込みを試す。書ける頁でも速い経路に載ってはならない。

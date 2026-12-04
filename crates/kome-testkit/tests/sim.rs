@@ -256,6 +256,7 @@ fn the_generator_reaches_every_fast_path_outcome() {
         "fast:code-cleared",
         "fast:code-replaced",
         "fast:code-fault",
+        "fast:code-writers-running",
         "fast:code-released",
         "fast:code-not-written",
         "fast:dirty-taken",

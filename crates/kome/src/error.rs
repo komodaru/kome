@@ -39,6 +39,8 @@ pub enum Refusal {
     SuspendOverflow,
     /// コードの頁の集まり ([`crate::CodePages`]) を変えた回数が表現の上限に達している。
     CodeChangesOverflow,
+    /// 他の worker が実行権を持っている間は、コードの頁を守れない (その worker の表から、守る前の頁へ書ける)。
+    CodeWritersRunning,
     /// スレッドは待機していない。
     NotWaiting,
     /// 待機は割り込みを受け付けない条件で登録されている。
@@ -193,11 +195,13 @@ pub enum Invariant {
     ErrorClasses,
     /// IPC-1: 通信路の中身は容量を超えず、端の保持と通知は実際の状態と一致する。
     ChannelKept,
+    /// QUOTA-1: どの操作も、プロセスの割り当てを超えて量を増やさない。割り当てを下げても既にあるものは取り上げず、減らす操作は拒まない。
+    QuotaKept,
 }
 
 impl Invariant {
     /// すべての不変条件。台帳との照合に使う。
-    pub const ALL: [Invariant; 16] = [
+    pub const ALL: [Invariant; 17] = [
         Invariant::RunOnePermit,
         Invariant::RunQueue,
         Invariant::IdFresh,
@@ -214,6 +218,7 @@ impl Invariant {
         Invariant::ProcessTree,
         Invariant::ErrorClasses,
         Invariant::ChannelKept,
+        Invariant::QuotaKept,
     ];
 
     /// 台帳での識別子。
@@ -240,6 +245,7 @@ impl Invariant {
             Invariant::ProcessTree => "PROC-1",
             Invariant::ErrorClasses => "ERR-1",
             Invariant::ChannelKept => "IPC-1",
+            Invariant::QuotaKept => "QUOTA-1",
         }
     }
 }

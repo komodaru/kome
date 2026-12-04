@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kome::{
-    Access, BackingId, BackingPage, CodePages, GuestAddr, Kernel, LinearLayout, MapChange, MapGen, MemFaultKind, NotFast, NotPlaced, PageSize, ProcessId,
+    Access, BackingId, BackingPage, CodePages, Error, GuestAddr, Kernel, LinearLayout, MapChange, MapGen, MemFaultKind, NotFast, NotPlaced, PageSize, ProcessId, Refusal,
     SoftTlb, SpaceObserver,
 };
 
@@ -288,6 +288,14 @@ impl Fast {
         let guest = GuestAddr::new(addr);
         self.catch_up_one(kernel, process);
         let Some(tlb) = self.tlbs.get_mut(&process) else { return Err(format!("MEM-4: {process:?} の表が無い")) };
+        // 他の worker が実行している間は、どの場所でも拒まれ、コードの頁は増えない (自前レビュー e1d5472 §S1)。
+        if kernel.running_count() > 1 {
+            let before = (self.code.len(), self.code.changes());
+            return match tlb.protect_code(kernel, &mut self.code, guest) {
+                Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))) if (self.code.len(), self.code.changes()) == before => Ok(false),
+                got => Err(format!("MEM-4: 実行権を {} 貸している間の {addr:#x} のコードの変換が {got:?}", kernel.running_count())),
+            };
+        }
         match (tlb.protect_code(kernel, &mut self.code, guest), expected) {
             (Ok(page), Expect::Reaches(backing, offset)) if (page.backing(), page.offset().get()) == (backing, offset / self.page * self.page) => {
                 self.translated.insert((backing, page.offset().get()), page);
