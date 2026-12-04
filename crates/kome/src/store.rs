@@ -35,6 +35,243 @@ pub(crate) use plain_try_clone;
 
 plain_try_clone!(u32, crate::kernel::InstanceId);
 
+/// 要素をずらすとき、一度の写しで動かすバイト数の上限。
+///
+/// 要素一つぶんずらす写しは、写し元と写し先の距離が要素一つぶんしかない。glibc の memmove は大きな前向きの
+/// 写しを `rep movsb` で行い、距離の短い `rep movsb` は CPU によって十倍遅い (2026-12-04、GitHub の
+/// Intel Xeon 6975P-C で、4096 個のマッピングの先頭を置いて外すのに 53.7 µs。`rep movsb` を使わせなければ
+/// 5.3 µs。同じ日に測った他の 4 種の CPU は 2.3〜5.8 µs)。一度に写す量をこの大きさに抑えると、測った
+/// どの CPU の `rep movsb` の閾値 (2112 バイト以上) より小さく、ベクトルの写しになる。
+pub(crate) const MOVE_BYTES: usize = 1024;
+
+/// 一度の写しで動かす要素の数 (1 以上)。要素が [`MOVE_BYTES`] 以上なら一つずつ動かす (要素一つの写しは、
+/// 写し元と写し先が要素の大きさだけ離れているので、距離が短くならない)。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 1 以上で、要素が [`MOVE_BYTES`] より小さければ、その数の要素の大きさの和は [`MOVE_BYTES`] 以下
+pub(crate) const fn move_window<T>() -> usize {
+    match MOVE_BYTES.checked_div(core::mem::size_of::<T>()) {
+        Some(count) if count > 1 => count,
+        Some(_) | None => 1,
+    }
+}
+
+/// `moved` 個の要素を一度の写しで動かしてよいか (その量が [`MOVE_BYTES`] 以下か)。標準の入れ物の `insert`・
+/// `remove`・`drain` は、ずらす要素をまとめて一度の memmove で写すので、この判定が真のときだけ使う
+/// (kome-lint の `short-moves`)。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: `moved` が [`move_window`] 以下のときちょうど真
+const fn within_window<T>(moved: usize) -> bool {
+    moved <= move_window::<T>()
+}
+
+/// これ以下の長さの並びは、隣どうしの入れ替えで回す (標準の `rotate_left` は 24 個より短い並びを、剰余を
+/// 使う巡回で回すので、待機列や持ち物の表のような短い並びでは入れ替えより手数が多い)。入れ替えは要素一つずつの
+/// 写しで、大きな写しにならない。
+const SWAPPED: usize = 24;
+
+/// 先頭の要素を末尾へ回し、残りを一つずつ前へ詰める。一度に写すのは [`move_window`] 個まで。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 元の 0 番目が末尾にあり、元の i 番目 (i ≥ 1) が i - 1 番目にある。一度の写しは [`MOVE_BYTES`] 以下 @test(shifting_in_windows_matches_one_rotation)
+/// - 変える: slice
+fn rotate_one_left<T>(slice: &mut [T]) {
+    let len = slice.len();
+    if len <= SWAPPED {
+        for at in 1..len {
+            slice.swap(at.saturating_sub(1), at);
+        }
+        return;
+    }
+    let step = move_window::<T>();
+    let mut start = 0usize;
+    while start.saturating_add(1) < len {
+        let end = start.saturating_add(step).saturating_add(1).min(len);
+        if let Some(part) = slice.get_mut(start..end) {
+            part.rotate_left(1);
+        }
+        start = end.saturating_sub(1);
+    }
+}
+
+/// 末尾の要素を先頭へ回し、残りを一つずつ後ろへずらす。一度に写すのは [`move_window`] 個まで。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 元の末尾が 0 番目にあり、元の i 番目 (末尾より前) が i + 1 番目にある。一度の写しは [`MOVE_BYTES`] 以下 @test(shifting_in_windows_matches_one_rotation)
+/// - 変える: slice
+fn rotate_one_right<T>(slice: &mut [T]) {
+    if slice.len() <= SWAPPED {
+        for at in (1..slice.len()).rev() {
+            slice.swap(at.saturating_sub(1), at);
+        }
+        return;
+    }
+    let step = move_window::<T>();
+    let mut end = slice.len();
+    while end > 1 {
+        let start = end.saturating_sub(step).saturating_sub(1);
+        if let Some(part) = slice.get_mut(start..end) {
+            part.rotate_right(1);
+        }
+        end = start.saturating_add(1);
+    }
+}
+
+/// `front` に `back` を続けた並びで、先頭を末尾へ回す (両端キューの二つの切れ目)。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 続けた並びで、元の 0 番目が末尾にあり、残りが一つずつ前へ詰まる @test(shifting_in_windows_matches_one_rotation)
+/// - 変える: front, back
+fn rotate_one_left_split<T>(front: &mut [T], back: &mut [T]) {
+    rotate_one_left(front);
+    if let (Some(last), Some(first)) = (front.last_mut(), back.first_mut()) {
+        core::mem::swap(last, first);
+    }
+    rotate_one_left(back);
+}
+
+/// `front` に `back` を続けた並びで、末尾を先頭へ回す (両端キューの二つの切れ目)。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 続けた並びで、元の末尾が 0 番目にあり、残りが一つずつ後ろへずれる @test(shifting_in_windows_matches_one_rotation)
+/// - 変える: front, back
+fn rotate_one_right_split<T>(front: &mut [T], back: &mut [T]) {
+    rotate_one_right(back);
+    if let (Some(last), Some(first)) = (front.last_mut(), back.first_mut()) {
+        core::mem::swap(last, first);
+    }
+    rotate_one_right(front);
+}
+
+/// `at` 番目から末尾までを貸す。`at` が長さ以上なら空の並び。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: `at` 番目から末尾までの並び (`at` が長さ以上なら空)
+/// - 変える: items
+fn tail_from<T>(items: &mut [T], at: usize) -> &mut [T] {
+    let len = items.len();
+    items.get_mut(at.min(len)..len).unwrap_or_default()
+}
+
+/// 両端キューの、先頭から `from` 番目から `to` 番目の手前までを、二つの切れ目の対として貸す。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: 二つを続けた並びが、範囲の中の要素を順に並べたもの (範囲が長さを超える部分は含まない)
+/// - 変える: なし
+fn split_range<T>(items: &mut VecDeque<T>, from: usize, to: usize) -> (&mut [T], &mut [T]) {
+    let (front, back) = items.as_mut_slices();
+    let cut = front.len();
+    let head = front.get_mut(from.min(cut)..to.min(cut)).unwrap_or_default();
+    let tail = back.get_mut(from.saturating_sub(cut)..to.saturating_sub(cut)).unwrap_or_default();
+    (head, tail)
+}
+
+/// `front` に `back` を続けた並びで、`from` 番目から `count` 個を `to` 番目へ写す (`to` < `from`)。先頭の側から、
+/// 一度に [`move_window`] 個まで、二つの切れ目をまたがない区間ずつ写す。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `to` が `from` 以上か、範囲が並びを超えれば `None` (途中まで写していることがある。呼び出し側が先に範囲を確かめる)
+/// - 後: 続けた並びの `to..to + count` が、元の `from..from + count` になる。一度の写しは [`MOVE_BYTES`] 以下 @test(closing_a_gap_keeps_the_order_of_the_rest)
+/// - 変える: front, back
+fn move_toward_front<T: Copy>(front: &mut [T], back: &mut [T], from: usize, to: usize, count: usize) -> Option<()> {
+    if to >= from {
+        return None;
+    }
+    let step = move_window::<T>();
+    let cut = front.len();
+    let mut done = 0usize;
+    while done < count {
+        let source = from.checked_add(done)?;
+        let target = to.checked_add(done)?;
+        let mut run = step.min(count.checked_sub(done)?);
+        if source < cut {
+            run = run.min(cut.checked_sub(source)?);
+        }
+        if target < cut {
+            run = run.min(cut.checked_sub(target)?);
+        }
+        let source_end = source.checked_add(run)?;
+        match (target < cut, source < cut) {
+            (true, true) => {
+                front.get(source..source_end)?;
+                front.copy_within(source..source_end, target);
+            }
+            (true, false) => {
+                let from_back = back.get(source.checked_sub(cut)?..source_end.checked_sub(cut)?)?;
+                front.get_mut(target..target.checked_add(run)?)?.copy_from_slice(from_back);
+            }
+            (false, false) => {
+                let (start, end) = (source.checked_sub(cut)?, source_end.checked_sub(cut)?);
+                back.get(start..end)?;
+                back.copy_within(start..end, target.checked_sub(cut)?);
+            }
+            // 写し先が後ろの切れ目で写し元が前の切れ目なのは、写し先が写し元より後ろのときだけ。
+            (false, true) => return None,
+        }
+        done = done.checked_add(run)?;
+    }
+    Some(())
+}
+
+/// `front` に `back` を続けた並びで、`from` 番目から `count` 個を `to` 番目へ写す (`to` > `from`)。末尾の側から、
+/// 一度に [`move_window`] 個まで、二つの切れ目をまたがない区間ずつ写す。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `to` が `from` 以下か、範囲が並びを超えれば `None` (途中まで写していることがある。呼び出し側が先に範囲を確かめる)
+/// - 後: 続けた並びの `to..to + count` が、元の `from..from + count` になる。一度の写しは [`MOVE_BYTES`] 以下 @test(closing_a_gap_keeps_the_order_of_the_rest)
+/// - 変える: front, back
+fn move_toward_back<T: Copy>(front: &mut [T], back: &mut [T], from: usize, to: usize, count: usize) -> Option<()> {
+    if to <= from {
+        return None;
+    }
+    let step = move_window::<T>();
+    let cut = front.len();
+    let mut left = count;
+    while left > 0 {
+        let source_end = from.checked_add(left)?;
+        let target_end = to.checked_add(left)?;
+        let mut run = step.min(left);
+        if source_end > cut {
+            run = run.min(source_end.checked_sub(cut)?);
+        }
+        if target_end > cut {
+            run = run.min(target_end.checked_sub(cut)?);
+        }
+        let source = source_end.checked_sub(run)?;
+        let target = target_end.checked_sub(run)?;
+        match (target < cut, source < cut) {
+            (true, true) => {
+                front.get(source..source_end)?;
+                front.copy_within(source..source_end, target);
+            }
+            (false, true) => {
+                let from_front = front.get(source..source_end)?;
+                back.get_mut(target.checked_sub(cut)?..target_end.checked_sub(cut)?)?.copy_from_slice(from_front);
+            }
+            (false, false) => {
+                let (start, end) = (source.checked_sub(cut)?, source_end.checked_sub(cut)?);
+                back.get(start..end)?;
+                back.copy_within(start..end, target.checked_sub(cut)?);
+            }
+            // 写し先が前の切れ目で写し元が後ろの切れ目なのは、写し先が写し元より前のときだけ。
+            (true, false) => return None,
+        }
+        left = left.checked_sub(run)?;
+    }
+    Some(())
+}
+
 /// 順序を持つ列。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct List<T> {
@@ -160,8 +397,24 @@ impl<T> List<T> {
             return Err(Error::Broken(owner));
         }
         self.reserve(1)?;
-        self.items.insert(at, value);
+        self.put_in(at, value);
         Ok(())
+    }
+
+    /// `value` を `at` 番目へ入れ、元の `at` 番目以降を一つずつ後ろへずらす。一度に写すのは [`MOVE_BYTES`] まで
+    /// (`Vec::insert` は後ろ全体を一度の memmove で写し、長い列では距離の短い大きな写しになる)。
+    ///
+    /// # 契約
+    /// - 前: `at` は長さ以下で、容量に一つ空きがある @caller
+    /// - 後: `at` 番目が `value` で、元の `at` 番目以降が一つずつ後ろへずれる。確保しない
+    /// - 変える: self.items
+    fn put_in(&mut self, at: usize, value: T) {
+        let len = self.items.len();
+        self.items.push(value);
+        // 末尾へ足すとき (並べて入れる表で最もよくある) は、ずらす要素が無い。
+        if at < len {
+            rotate_one_right(tail_from(&mut self.items, at));
+        }
     }
 
     /// 確保済みの容量の中でだけ、`at` の位置へ挿入する。前もって [`List::reserve`] で場所を取った後に呼ぶ。
@@ -176,7 +429,7 @@ impl<T> List<T> {
         if at > self.items.len() || self.items.len() >= self.items.capacity() {
             return Err(Error::Broken(owner));
         }
-        self.items.insert(at, value);
+        self.put_in(at, value);
         Ok(())
     }
 
@@ -189,8 +442,11 @@ impl<T> List<T> {
     /// - 変える: self.items
     /// - 失敗: 何も変えない @test(insert_within_never_grows)
     pub(crate) fn push_reserved(&mut self, value: T, owner: Invariant) -> Result<(), Error> {
-        let end = self.items.len();
-        self.insert_within(end, value, owner)
+        if self.items.len() >= self.items.capacity() {
+            return Err(Error::Broken(owner));
+        }
+        self.items.push(value);
+        Ok(())
     }
 
     /// 全ての要素を取り除く。容量は残す。
@@ -210,7 +466,14 @@ impl<T> List<T> {
     /// - 変える: self.items
     #[must_use = "取り除けなかったこと (None) を呼び出し側が扱う"]
     pub(crate) fn remove(&mut self, at: usize) -> Option<T> {
-        if at < self.items.len() { Some(self.items.remove(at)) } else { None }
+        // `Vec::remove` は後ろ全体を一度の memmove で前へ写し、距離の短い大きな写しになる ([`MOVE_BYTES`])。
+        if at >= self.items.len() {
+            return None;
+        }
+        // 末尾の要素が `at` 番目へ来るので、それを末尾へ回せば、元の `at` 番目より後ろが一つずつ前へ詰まる。
+        let value = self.items.swap_remove(at);
+        rotate_one_left(tail_from(&mut self.items, at));
+        Some(value)
     }
 
     /// `keep` を満たす要素だけを残し、順序を保って前へ詰める。一度の走査で、手数は長さに比例する
@@ -451,23 +714,6 @@ impl<T> Queue<T> {
         Ok(())
     }
 
-    /// 先頭から `from` 番目から `to` 番目の手前までを取り除き、後ろを詰める。後ろの要素を一度ずつ動かすだけで、
-    /// 確保しない (一度の走査で外した要素の跡を、まとめて閉じる)。
-    ///
-    /// # 契約
-    /// - 前: なし
-    /// - 拒む: `from` が `to` より後か、`to` が長さより後なら `Broken(owner)` で、何も変えない
-    /// - 後: 長さが `to - from` 減り、`from` より前と `to` から後の要素は順序を保って残る。確保しない @test(closing_a_gap_keeps_the_order_of_the_rest)
-    /// - 変える: self.items
-    /// - 失敗: 何も変えない @test(closing_a_gap_keeps_the_order_of_the_rest)
-    pub(crate) fn close_gap(&mut self, from: usize, to: usize, owner: Invariant) -> Result<(), Error> {
-        if from > to || to > self.items.len() {
-            return Err(Error::Broken(owner));
-        }
-        self.items.drain(from..to);
-        Ok(())
-    }
-
     /// # 契約
     /// - 前: なし
     /// - 拒む: `at` が長さ以上なら `None`
@@ -498,7 +744,21 @@ impl<T> Queue<T> {
             return self.items.pop_front();
         }
         let at = self.items.iter().position(matches)?;
-        self.items.remove(at)
+        // 近い端の側をずらす (`VecDeque::remove` と同じ手数)。`VecDeque::remove` はずらす側を一度の memmove で
+        // 写し、距離の短い大きな写しになる ([`MOVE_BYTES`])。
+        let len = self.items.len();
+        if within_window::<T>(at.min(len.saturating_sub(at))) {
+            return self.items.remove(at);
+        }
+        if at < len.saturating_sub(at) {
+            let (front, back) = split_range(&mut self.items, 0, at.saturating_add(1));
+            rotate_one_right_split(front, back);
+            self.items.pop_front()
+        } else {
+            let (front, back) = split_range(&mut self.items, at, len);
+            rotate_one_left_split(front, back);
+            self.items.pop_back()
+        }
     }
 
     /// `keep` を満たさない要素を一度の走査で全て取り除き、取り除いた数を返す。残る要素の順序は変えない。確保しない。
@@ -515,6 +775,43 @@ impl<T> Queue<T> {
 }
 
 impl<T: Copy> Queue<T> {
+    /// 先頭から `from` 番目から `to` 番目の手前までを取り除き、後ろを詰める。後ろの要素を一度ずつ動かすだけで、
+    /// 確保しない (一度の走査で外した要素の跡を、まとめて閉じる)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `from` が `to` より後か、`to` が長さより後なら `Broken(owner)` で、何も変えない
+    /// - 後: 長さが `to - from` 減り、`from` より前と `to` から後の要素は順序を保って残る。確保しない @test(closing_a_gap_keeps_the_order_of_the_rest)
+    /// - 変える: self.items
+    /// - 失敗: 何も変えない @test(closing_a_gap_keeps_the_order_of_the_rest)
+    pub(crate) fn close_gap(&mut self, from: usize, to: usize, owner: Invariant) -> Result<(), Error> {
+        if from > to || to > self.items.len() {
+            return Err(Error::Broken(owner));
+        }
+        let gone = to.saturating_sub(from);
+        let len = self.items.len();
+        let after = len.saturating_sub(to);
+        // 近い端の側を、取り除く数だけずらして閉じる (`VecDeque::drain` と同じ手数)。`drain` はずらす側を
+        // 一度の memmove で写し、取り除く数が少ないと距離の短い大きな写しになる ([`MOVE_BYTES`])。
+        if gone == 0 {
+            return Ok(());
+        }
+        if within_window::<T>(after.min(from)) {
+            self.items.drain(from..to);
+            return Ok(());
+        }
+        if after <= from {
+            let (front, back) = self.items.as_mut_slices();
+            move_toward_front(front, back, to, from, after).ok_or(Error::Broken(owner))?;
+            self.items.truncate(len.saturating_sub(gone));
+        } else {
+            let (front, back) = self.items.as_mut_slices();
+            move_toward_back(front, back, 0, gone, from).ok_or(Error::Broken(owner))?;
+            self.items.drain(..gone);
+        }
+        Ok(())
+    }
+
     /// 確保済みの容量の中でだけ、末尾へ並べて追加する。入り切らなければ何も足さない。
     ///
     /// # 契約
@@ -755,6 +1052,118 @@ mod tests {
                     assert!(out.iter().skip(moved).all(|byte| *byte == 0), "写した数の後ろを書き換えた");
                     assert_eq!(queue.iter().copied().collect::<Vec<u8>>(), values.get(moved..).unwrap().to_vec());
                     assert_eq!(queue.capacity(), capacity, "取り出しで確保が変わった");
+                }
+            }
+        }
+    }
+
+    /// 窓ごとに回すのが、全体を一度に回すのと同じ並びになる。要素の大きさ (窓が 1024 個、16 個、2 個、1 個、
+    /// 大きさ 0) ごとに、窓の継ぎ目をまたぐ長さと、二つの切れ目の全ての分け方で比べる。
+    #[test]
+    fn shifting_in_windows_matches_one_rotation() {
+        fn check<T: Copy + PartialEq + core::fmt::Debug>(make: impl Fn(usize) -> T, lens: &[usize]) {
+            for &len in lens {
+                let values: Vec<T> = (0..len).map(&make).collect();
+                let mut left = values.clone();
+                rotate_one_left(&mut left);
+                let mut want_left = values.clone();
+                want_left.rotate_left(usize::from(len > 0));
+                assert_eq!(left, want_left, "左へ (長さ {len})");
+                let mut right = values.clone();
+                rotate_one_right(&mut right);
+                let mut want_right = values.clone();
+                want_right.rotate_right(usize::from(len > 0));
+                assert_eq!(right, want_right, "右へ (長さ {len})");
+                for cut in 0..=len {
+                    let mut split = values.clone();
+                    let (front, back) = split.split_at_mut(cut);
+                    rotate_one_left_split(front, back);
+                    assert_eq!(split, want_left, "左へ (長さ {len}、切れ目 {cut})");
+                    let mut split = values.clone();
+                    let (front, back) = split.split_at_mut(cut);
+                    rotate_one_right_split(front, back);
+                    assert_eq!(split, want_right, "右へ (長さ {len}、切れ目 {cut})");
+                }
+            }
+        }
+        assert_eq!(move_window::<u8>(), MOVE_BYTES);
+        assert_eq!(move_window::<[u8; 64]>(), 16);
+        assert_eq!(move_window::<[u8; 400]>(), 2);
+        assert_eq!(move_window::<[u8; 1500]>(), 1);
+        assert_eq!(move_window::<()>(), 1);
+        let byte = |at: usize| u8::try_from(at % 251).unwrap();
+        check(byte, &[0, 1, 2, 1024, 1025, 1026, 2049, 2050]);
+        check(|at| [byte(at); 64], &[0, 1, 16, 17, 18, 33, 34, 40]);
+        check(|at| [byte(at); 400], &[0, 1, 2, 3, 4, 5, 7]);
+        check(|at| [byte(at); 1500], &[0, 1, 2, 3, 5]);
+        check(|_| (), &[0, 1, 2, 5]);
+    }
+
+    /// 窓より長い列の途中へ入れ、途中から外しても、`Vec` のモデルと同じ並びになる (窓が 2 個の要素で、
+    /// 全ての位置)。
+    #[test]
+    fn a_list_inserts_and_removes_across_windows_like_a_vec() {
+        type Wide = [u16; 200];
+        let wide = |at: usize| [u16::try_from(at).unwrap(); 200];
+        for len in 0usize..9 {
+            for at in 0..=len {
+                let mut list: List<Wide> = List::new();
+                let mut model: Vec<Wide> = Vec::new();
+                for value in 0..len {
+                    list.push(wide(value)).unwrap();
+                    model.push(wide(value));
+                }
+                list.insert(at, wide(99), Invariant::MemLayout).unwrap();
+                model.insert(at, wide(99));
+                assert_eq!(list.as_slice(), model.as_slice(), "入れる (長さ {len}、位置 {at})");
+                list.reserve(1).unwrap();
+                list.insert_within(at, wide(98), Invariant::MemLayout).unwrap();
+                model.insert(at, wide(98));
+                assert_eq!(list.as_slice(), model.as_slice(), "容量の中で入れる (長さ {len}、位置 {at})");
+                let gone = at.min(model.len().saturating_sub(1));
+                assert_eq!(list.remove(gone), Some(model.remove(gone)));
+                assert_eq!(list.as_slice(), model.as_slice(), "外す (長さ {len}、位置 {gone})");
+            }
+        }
+    }
+
+    /// 窓より長い待機列で、中身が環状の容量の端をまたぐ全ての位置から、途中の要素や区間を外しても、`Vec` の
+    /// モデルと同じ並びになり、確保は変わらない (窓が 2 個の要素)。
+    #[test]
+    fn a_queue_closes_gaps_and_removes_across_windows_and_the_wrap() {
+        type Wide = [u16; 200];
+        let wide = |at: usize| [u16::try_from(at).unwrap(); 200];
+        let filled = |start: usize, len: usize| {
+            let mut queue: Queue<Wide> = Queue::new();
+            queue.reserve_total(8).unwrap();
+            for value in 0..start {
+                queue.push_reserved(wide(value), Invariant::WaitOnce).unwrap();
+            }
+            for _ in 0..start {
+                queue.pop_front().unwrap();
+            }
+            for value in 0..len {
+                queue.push_reserved(wide(value), Invariant::WaitOnce).unwrap();
+            }
+            queue
+        };
+        for start in 0usize..8 {
+            for len in 0usize..=8 {
+                for from in 0..=len {
+                    for to in from..=len {
+                        let mut queue = filled(start, len);
+                        let capacity = queue.capacity();
+                        queue.close_gap(from, to, Invariant::WaitOnce).unwrap();
+                        let want: Vec<Wide> = (0..from).chain(to..len).map(wide).collect();
+                        assert_eq!(queue.iter().copied().collect::<Vec<_>>(), want, "先頭 {start}、長さ {len}、{from}..{to}");
+                        assert_eq!(queue.capacity(), capacity, "確保し直した");
+                    }
+                    let mut queue = filled(start, len);
+                    if from < len {
+                        assert_eq!(queue.remove_first(|item| *item == wide(from)), Some(wide(from)));
+                    }
+                    let want: Vec<Wide> = (0..len).filter(|value| *value != from).map(wide).collect();
+                    assert_eq!(queue.iter().copied().collect::<Vec<_>>(), want, "先頭 {start}、長さ {len}、{from} を外す");
                 }
             }
         }
