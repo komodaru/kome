@@ -517,11 +517,17 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "due-heap",
-        about: "期限の列はヒープで、持ち主が位置を覚える。周期タイマの過ぎた周期は一度の取り出しでまとめて処理する (自前レビュー 538391c §P1 §S4)",
+        about: "期限の列はヒープで、持ち主が位置を覚える。周期タイマの過ぎた周期は、同じ時刻・同じ周期のタイマを組にして一度の取り出しでまとめて処理する (自前レビュー 538391c §P1 §S4、レビュー 3d324ba §4)",
         check: due_heap,
         keeps: &[
             Keep { path: AUDIT_RS, needle: "ensure(booking.is_some_and(|booking| booking.place == place), Invariant::TimeOrder,", why: "監査が、持ち主の覚えている位置と列の実際の位置を突き合わせる", broken: "ensure(true, Invariant::TimeOrder," },
-            Keep { path: TIMER_RS, needle: "            if still == waiting {", why: "起きた待機の無い周期の後は、残りの周期を一度に足す (過ぎた周期の数に比例する手数を掛けない)", broken: "            if false {" },
+            Keep { path: TIMER_RS, needle: "            if !woke {", why: "組のどの通知でも待機の起きない周期の後は、残りの周期を一度に足す (過ぎた周期の数に比例する手数を掛けない)", broken: "            if false {" },
+            Keep { path: TIMER_RS, needle: "                woke = woke || still != waiting;", why: "組の通知のどれか一つでも待機を起こした周期の後は、まとめて足さない (最後の通知だけを見ると、起きるはずの待機を飛ばす)", broken: "                woke = still != waiting;" },
+            Keep { path: TIMER_RS, needle: "                    let joins = self.booked(next, found)?.period == armed.period;\n                    joins.then_some(next)", why: "先頭に続く同じ時刻・同じ周期のタイマを組にする (二つ並ぶと互いが境界になり、過ぎた周期の数に比例して取り出す。レビュー 3d324ba §4)", broken: "                    let joins = self.booked(next, found).is_err();\n                    joins.then_some(next)" },
+            Keep { path: TIMER_RS, needle: "            member = record.chain.take();", why: "組の印は登録し直すときに外す (操作の後に残すと、次の通知で組が繋がったままになる)", broken: "            member = record.chain;" },
+            Keep { path: AUDIT_RS, needle: "ensure(timer.chain.is_none(), Invariant::TimeOrder,", why: "監査が、操作の後に残った組の印を見つける", broken: "ensure(true, Invariant::TimeOrder," },
+            Keep { path: TESTS_RS, needle: "fn timers_sharing_an_instant_and_a_period_catch_up_as_one_period_at_a_time() {", why: "組にした処理が、まとめも追いつきもしない一周期ずつの処理と同じ結果になる", broken: "fn timers_shared() {" },
+            Keep { path: TESTS_RS, needle: "fn timers_sharing_a_period_catch_up_in_one_step() {", why: "同じ周期のタイマが並んでも、遠い時刻へ一度の取り出しで追いつく", broken: "fn timers_one_step() {" },
             Keep { path: TESTS_RS, needle: "fn catching_up_many_periods_matches_one_period_at_a_time() {", why: "まとめた処理が一周期ずつの処理と同じ結果になる", broken: "fn catching_up() {" },
             Keep { path: TESTS_RS, needle: "fn the_deadline_heap_keeps_every_booking_at_its_place() {", why: "出し入れを混ぜても、ヒープの順序と位置の記録が保たれる", broken: "fn heap() {" },
         ],
@@ -566,7 +572,40 @@ pub const RULES: &[Rule] = &[
             Keep { path: HOST_TESTS_RS, needle: "fn a_restored_kernel_keeps_its_deadlines_under_a_manual_clock() {", why: "手で進める時計でも同じ", broken: "fn restored_manual() {" },
         ],
         breaks: &[
-            |repo| repo.edit(HOST_RS, |text| text.replace("        loop {\n            let advanced = state.kernel.advance(now)?;", "        if now >= state.kernel.now() {\n            let advanced = state.kernel.advance(now)?;")),
+            |repo| repo.edit(HOST_RS, |text| text.replace("        let advanced = state.kernel.advance(now)?;\n", "        if now < state.kernel.now() { return Ok(Fired { fired: false, more: false }); }\n        let advanced = state.kernel.advance(now)?;\n")),
+        ],
+    },
+    Rule {
+        id: "detectors",
+        about: "誤りの種類ごとに、それを見つける層 (lint・audit・独立モデル・bench) と証拠を docs/detectors.tsv に対応づけ、証拠が実在することを確かめる (レビュー 3d324ba §7 の 4)",
+        check: detectors,
+        keeps: &[],
+        breaks: &[
+            |repo| repo.append(DETECTORS_TSV, "試験の無い誤り\tmodel\ttest:a_test_nobody_wrote\tなし\n"),
+            |repo| repo.append(DETECTORS_TSV, "規則の無い誤り\tlint\tlint:no-such-rule\tなし\n"),
+            |repo| repo.append(DETECTORS_TSV, "層と証拠が食い違う誤り\tlint\ttest:long_runs_hold_every_property\tなし\n"),
+            |repo| repo.append(DETECTORS_TSV, "監査に無い文\taudit\taudit:誰も書いていない監査の文\tなし\n"),
+            |repo| repo.append(DETECTORS_TSV, "記録に無い測定\tbench\tbench:誰も測っていない操作\tなし\n"),
+            |repo| repo.append(DETECTORS_TSV, "定理の無い誤り\tmodel\tlean:no_such_theorem\tなし\n"),
+            |repo| repo.append(DETECTORS_TSV, "欄の足りない行\tmodel\n"),
+            |repo| repo.edit(DETECTORS_TSV, |text| text.lines().filter(|line| line.starts_with('#') || line.contains("\tlint\t")).map(|line| format!("{line}\n")).collect()),
+        ],
+    },
+    Rule {
+        id: "host-turns",
+        about: "参照ホストは錠を一度持つ間に kome の目安の分の期限だけを処理し、残りは錠を譲って取り直してから続ける。錠を持つ時間が期限の数や過ぎた周期の数によらない (レビュー 3d324ba §4)",
+        check: host_turns,
+        keeps: &[
+            Keep { path: HOST_RS, needle: "                return Ok(Settled { changed, more: true });", why: "settle は区切って返った期限が残れば、錠の中で続けずに返る", broken: "                continue;" },
+            Keep { path: HOST_RS, needle: "        while self.queued.load(Ordering::SeqCst) != 0 && self.entries.load(Ordering::SeqCst) == seen {", why: "錠を放したとき待っていた者がいれば、誰かが取るまで取り直さない (標準の錠は順番を守らないので、すぐ取り直すと待っている者が入れない)", broken: "        while false {" },
+            Keep { path: HOST_TESTS_RS_INNER, needle: "fn one_settle_fires_at_most_one_batch_of_deadlines() {", why: "一度の settle が目安の分だけを処理する", broken: "fn one_settle() {" },
+            Keep { path: HOST_TESTS_RS_INNER, needle: "fn settling_in_turns_lets_another_entry_take_the_lock_between_batches() {", why: "区切りの間に、待っている別の入口が錠を取れる", broken: "fn turns() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(HOST_RS, |text| text.replace("        let advanced = state.kernel.advance(now)?;\n        Ok(Fired {", "        let mut advanced = state.kernel.advance(now)?;\n        while advanced.more() { advanced = state.kernel.advance(now)?; }\n        Ok(Fired {")),
+            |repo| repo.edit(HOST_RS, |text| text.replace("            guard = self.hand_over(guard)?;\n        }\n    }", "            drop(guard);\n            guard = self.admit(self.lock(self.arrive()))?;\n        }\n    }")),
+            |repo| repo.edit(HOST_RS, |text| text.replace("                guard = self.hand_over(guard)?;\n                continue;", "                drop(guard);\n                guard = self.admit(self.lock(self.arrive()))?;\n                continue;")),
+            |repo| repo.edit(HOST_RS, |text| text.replacen("let mut guard = self.admit(self.lock(self.arrive()))?;", "let mut guard = self.lock(self.arrive())?;", 1)),
         ],
     },
     Rule {
@@ -706,12 +745,18 @@ pub const RULES: &[Rule] = &[
         check: hot_paths,
         keeps: &[
             Keep { path: "crates/kome/src/store.rs", needle: "        if self.items.front().is_some_and(&matches) {\n            return self.items.pop_front();\n        }", why: "両端キューの先頭を外す安い道が無い", broken: "" },
-            Keep { path: "crates/kome/src/wait.rs", needle: "self.finish_wait_except(thread, outcome, Some(object))?;", why: "待機を確定する道が、確定した待機を走査中の待機列から一本ずつ外している (成立しない待機が先頭に残ると二乗の手数、レビュー 40582d5 §4)", broken: "self.finish_wait(thread, outcome)?;" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "self.finish_wait_except(thread, outcome, Leave::Later { settling: object, swept: &mut swept })?;", why: "待機を確定する道が、確定した待機を走査中の待機列から一本ずつ外している (成立しない待機が先頭に残ると二乗の手数、レビュー 40582d5 §4)", broken: "self.finish_wait(thread, outcome)?;" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "                for target in wait.targets.iter().filter(|target| **target != settling) {\n                    self.mark_stale(*target, swept)?;\n                }", why: "確定した待機を、他の対象の待機列から一本ずつ探して外している (その列の先頭に成立しない待機が残ると二乗の手数、レビュー 3d324ba §3)", broken: "                for target in wait.targets.iter().filter(|target| **target != settling) {\n                    self.leave_wait(*target, thread)?;\n                }" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "        self.sweep_stale(swept)?;\n", why: "他の対象の待機列に残した跡を、settle の最後に詰めていない", broken: "" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "let removed = entry.waiters.retain(", why: "跡を、資源ごとに一度の走査で詰めていない", broken: "let removed = entry.waiters.remove_first(" },
+            Keep { path: "crates/kome/src/audit.rs", needle: "ensure(object.sweep.is_none(), Invariant::WaitOnce,", why: "操作の後に詰め残した跡の印を監査が見つけない", broken: "ensure(true, Invariant::WaitOnce," },
+            Keep { path: "crates/kome/src/tests.rs", needle: "fn waking_many_waits_that_share_another_target_compacts_that_queue_once() {", why: "他の資源も待つ待機をまとめて起こす試験が無い", broken: "fn shared_wake() {" },
             Keep { path: "crates/kome/src/wait.rs", needle: "entry.waiters.close_gap(kept, read, Invariant::WaitOnce)?;", why: "確定した待機の跡を、走査の後でまとめて閉じていない", broken: "" },
             Keep { path: "crates/kome/src/wait.rs", needle: "self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.put(kept, thread, Invariant::WaitOnce)?;", why: "成立しない待機を、登録順のまま前へ寄せていない", broken: "" },
             Keep { path: "crates/kome/src/store.rs", needle: "        self.items.extend(values);\n", why: "通信路へ足す中身を、要素ごとの反復で写している", broken: "        self.items.extend(values.iter().copied());\n" },
             Keep { path: "crates/kome/src/store.rs", needle: "    fn draining_copies_the_front_in_order_even_across_the_wrap() {", why: "環状の端をまたぐ取り出しの試験が無い", broken: "    fn drain_wrap() {" },
             Keep { path: BENCH_RS, needle: "\"待機者 1024 本を通知一回で起こす\"", why: "多くの待機者を一度に起こす手数を測り、二乗に戻る退行を判定で捕まえる", broken: "\"待機者を起こす\"" },
+            Keep { path: BENCH_RS, needle: "\"待機者 2048 本の前半が成立しないまま、同じ資源も待つ後半を通知一回で起こす\"", why: "成立しない WaitAll が他の資源の待機列の先頭に残るとき、後ろを起こす手数を測り、二乗に戻る退行を判定で捕まえる (レビュー 3d324ba §3)", broken: "\"共有の待機\"" },
             Keep { path: BENCH_RS, needle: "\"待機者 2048 本の前半が成立しないまま後半を通知一回で起こす\"", why: "成立しない WaitAll が先頭に残る待機列で後ろの WaitAny を起こす手数を測り、二乗に戻る退行を判定で捕まえる (レビュー 40582d5 §4)", broken: "\"混ざった待機\"" },
         ],
         breaks: &[
@@ -1471,7 +1516,7 @@ pub const RULES: &[Rule] = &[
             // guard を通して書いた後に失敗で抜けるのに「失敗: 何も変えない」。
             |repo| repo.append(HOST_RS, "struct Locked { value: Mutex<u32> }\nimpl Locked {\n    /// 断る。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: いつも `Err`\n    /// - 後: 断った\n    /// - 変える: self.value\n    /// - 失敗: 何も変えない\n    fn reject(&self) -> Result<(), &'static str> {\n        let mut guard = self.value.lock().map_err(|_| \"poisoned\")?;\n        *guard = 2;\n        Err(\"rejected\")\n    }\n}"),
             // ホストの錠の中身 (`self.lock()?.closed = true`) を変えるのに「変える」から落とす。
-            |repo| repo.edit(HOST_RS, |text| text.replacen("    /// - 変える: self.inner\n    /// - 失敗: 何も変えない @test(a_poisoned_host_refuses_every_entry)\n    pub fn close(", "    pub fn close(", 1)),
+            |repo| repo.edit(HOST_RS, |text| text.replacen("    /// - 変える: self.inner\n    /// - 失敗: 変えうる self.inner — 錠の入口の数えだけが進み、段階は変えない @test(a_poisoned_host_refuses_every_entry)\n    pub fn close(", "    pub fn close(", 1)),
             // `pop_if` の述語は要素を `&mut` で受け取り、取り出さずに (`None` で) 書き換えられる (レビュー 21f94c7 §3)。
             |repo| repo.append(STORE_RS, "struct Stack { items: alloc::vec::Vec<u32> }\nimpl Stack {\n    /// 取り出す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: 取り出せなければ `None` で、何も変えない\n    /// - 後: 取り出した値\n    /// - 変える: self.items\n    fn take(&mut self) -> Option<u32> {\n        let value = self.items.pop_if(|value| {\n            *value = 2;\n            false\n        })?;\n        Some(value)\n    }\n}"),
             // `iter_mut()` から取り出した要素 (`find`) を通して、入れ物の欄を書く。
@@ -1596,10 +1641,85 @@ fn code_changes(repo: &Repo, report: &mut Report) {
     }
 }
 
+/// 誤りの種類と、それを見つける層の対応 (レビュー 3d324ba §7 の 4)。
+const DETECTORS_TSV: &str = "docs/detectors.tsv";
+
+fn detectors(repo: &Repo, report: &mut Report) {
+    let table = repo.text(DETECTORS_TSV);
+    let audit = repo.text(AUDIT_RS);
+    let gate = repo.text("docs/bench-gate.tsv");
+    let mut layers = BTreeSet::new();
+    for (at, line) in table.lines().enumerate() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let row = at.saturating_add(1);
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [_, layer, evidence, _] = fields.as_slice() else {
+            report.add(DETECTORS_TSV, row, "欄は 誤り・層・証拠・見つけないもの の四つ");
+            continue;
+        };
+        let Some((kind, name)) = evidence.split_once(':') else {
+            report.add(DETECTORS_TSV, row, "証拠は 種類:名前 で書く");
+            continue;
+        };
+        let fits = matches!((*layer, kind), ("lint", "lint") | ("audit", "audit") | ("bench", "bench") | ("model", "test" | "lean"));
+        if !fits {
+            report.add(DETECTORS_TSV, row, format!("層 {layer} の証拠に {kind} は使えない (lint→lint、audit→audit、bench→bench、model→test か lean)"));
+            continue;
+        }
+        layers.insert(*layer);
+        let real = match kind {
+            "lint" => RULES.iter().any(|rule| rule.id == name),
+            "audit" => audit.contains(&format!("\"{name}\"")),
+            "bench" => gate.lines().any(|line| line.split('\t').next() == Some(name)),
+            "test" => repo.under("crates/", ".rs").any(|(_, text)| text.contains(&format!("fn {name}("))),
+            _ => repo.under("lean/", ".lean").any(|(_, text)| text.contains(&format!("theorem {name} "))),
+        };
+        if !real {
+            report.add(DETECTORS_TSV, row, format!("証拠 {evidence} が見つからない"));
+        }
+    }
+    for layer in ["lint", "audit", "model", "bench"] {
+        if !layers.contains(layer) {
+            report.add(DETECTORS_TSV, 1, format!("層 {layer} が受け持つ誤りが一つも無い"));
+        }
+    }
+}
+
+/// 参照ホストの関数 `name` の本体 (次の、字下げ 4 の閉じ括弧まで)。
+fn host_fn<'a>(text: &'a str, name: &str) -> &'a str {
+    text.split(name).nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or_default()
+}
+
+fn host_turns(repo: &Repo, report: &mut Report) {
+    let text = repo.text(HOST_RS);
+    // 期限の処理は kome の advance を一度だけ呼ぶ。繰り返すと、錠を持つ時間が期限の数に比例する。
+    let fire = host_fn(text, "fn fire_due(");
+    if fire.matches(".advance(").count() != 1 || fire.contains("loop {") || fire.contains("while ") {
+        report.add_at(repo, HOST_RS, "fn fire_due(", "fire_due は kome の advance を一度だけ呼ぶ (錠の中で繰り返すと、錠を持つ時間が期限の数に比例する)");
+    }
+    // 錠を取る所は全て、入口の数えを前後で進める (`self.admit(self.lock(self.arrive()))`)。数えない入口は、
+    // 譲る側から見えず、いつまでも入れない。
+    for (at, line) in text.lines().enumerate() {
+        let calls = line.matches("self.lock(").count();
+        if calls != 0 && !line.trim_start().starts_with("//") && line.matches("self.admit(self.lock(self.arrive()))").count() != calls {
+            report.add(HOST_RS, at.saturating_add(1), "錠を取る所が、入口の数えを前後で進めていない (self.admit(self.lock(self.arrive())) で取る。譲る側から見えない入口は、区切りの間に入れない)");
+        }
+    }
+    // 錠を区切る所 (settle を続きから呼ぶ所) は、放して取り直すのではなく譲る。
+    for name in ["fn settle_in_turns<", "fn work_until_closed<"] {
+        let body = host_fn(text, name);
+        if body.contains("drop(guard);\n") && body.contains("more") && !body.contains("self.hand_over(guard)?") {
+            report.add_at(repo, HOST_RS, name, "期限を区切って処理する所が、錠を譲らずに取り直している (待っている者が入れない)");
+        }
+    }
+}
+
 fn clock_follows_kernel(repo: &Repo, report: &mut Report) {
     // 時計が Kernel より遅れていたら何もしない、という分岐は、復元した Kernel の期限を止める。
     let text = repo.text(HOST_RS);
-    let fire = text.split("fn fire_due(").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or_default();
+    let fire = host_fn(text, "fn fire_due(");
     if fire.contains("state.kernel.now()") {
         report.add_at(repo, HOST_RS, "fn fire_due(", "期限の処理は、時計が Kernel より遅れているかで分けない (時計は Clock::at_least で追いついている)");
     }
@@ -2806,7 +2926,7 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
         }
     }
     let kept = [
-        ("            drop(guard);\n            let lent = run.permit().run();\n            let (permit, context) = run.parts();\n            let stopped = match catch_unwind(AssertUnwindSafe(|| executor.run(permit, context))) {\n                Ok(stopped) => stopped,\n                Err(_panic) => return Err(self.give_up(worker, lent, run)),\n            };\n            guard = self.lock()?;\n", "ゲストは錠を放してから実行し、戻ったら取り直す。実行器の panic は捕まえて、実行を kome から取り戻す"),
+        ("            drop(guard);\n            let lent = run.permit().run();\n            let (permit, context) = run.parts();\n            let stopped = match catch_unwind(AssertUnwindSafe(|| executor.run(permit, context))) {\n                Ok(stopped) => stopped,\n                Err(_panic) => return Err(self.give_up(worker, lent, run)),\n            };\n            guard = self.admit(self.lock(self.arrive()))?;\n", "ゲストは錠を放してから実行し、戻ったら取り直す。実行器の panic は捕まえて、実行を kome から取り戻す"),
         ("            let started = start_run(&mut state.kernel, permit, &mut state.contexts);\n            let mut run = state.checked(started)?;", "文脈は start_run で取り出す"),
         ("            let finished = finish_run(&mut state.kernel, run, stopped, &mut state.contexts);\n            let ran = state.checked(finished)?;", "実行権は finish_run で返す"),
     ];
@@ -3318,6 +3438,8 @@ fn hot_paths(repo: &Repo, report: &mut Report) {
         ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", ".waiters.iter()", "待機を確定する道が待機列の全体を見ている (一度に起きる待機者の数の二乗になる)"),
         ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", ".remove_first(", "待機を確定する道が、待機列から一本ずつ探して外している (成立しない待機が先頭に残ると二乗になる)"),
         ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", "self.leave_wait(", "待機を確定する道が、走査中の待機列から一本ずつ外している (成立しない待機が先頭に残ると二乗になる)"),
+        ("crates/kome/src/wait.rs", "    fn mark_stale(", ".remove_first(", "跡を数える道が、待機列から一本ずつ探して外している (レビュー 3d324ba §3)"),
+        ("crates/kome/src/wait.rs", "    fn mark_stale(", ".waiters.", "跡を数える道が待機列に触れている (詰めるのは sweep_stale が一度だけ)"),
         ("crates/kome/src/wait.rs", "    pub(crate) fn settle(", "self.finish_wait(", "待機を確定する道が、走査中の待機列からも外す finish_wait を呼んでいる (finish_wait_except で走査中の列を除く)"),
         ("crates/kome/src/store.rs", "    pub(crate) fn drain_into(", "self.items.iter()", "通信路の中身を、両端キューを一つずつたどって写している (要素ごとの分岐になる)"),
     ] {

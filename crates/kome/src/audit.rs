@@ -438,6 +438,7 @@ impl Kernel {
                 )
             });
             ensure(real, Invariant::WaitOnce, "待機列に、この資源を待っていないスレッドがある")?;
+            ensure(object.sweep.is_none(), Invariant::WaitOnce, "待機列に詰め残した跡の印が、操作の後に残っている")?;
         }
         Ok(())
     }
@@ -478,6 +479,7 @@ impl Kernel {
                 Invariant::TimeOrder,
                 "タイマが、存在しないプロセスまたは資源を指している",
             )?;
+            ensure(timer.chain.is_none(), Invariant::TimeOrder, "まとめて通知する組の印が、操作の後に残っている")?;
         }
         Ok(())
     }

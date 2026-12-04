@@ -89,7 +89,7 @@ fn crowded_wait(bench: &Bench) {
     let (mut k, p) = kernel();
     let gate = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
     let waiters: Vec<ThreadId> = (0..WAITERS).map(|_| parked(&mut k, p)).collect();
-    bench.measure("待機者 1024 本を通知一回で起こす", || wake_all(&mut k, p, gate, &waiters));
+    bench.measure("待機者 1024 本を通知一回で起こす", || wake_all(&mut k, p, &[gate], &waiters));
 }
 
 /// 待機を始めずに実行権を返したスレッドを一本作る。
@@ -100,10 +100,11 @@ fn parked(k: &mut Kernel, p: ProcessId) -> ThreadId {
     thread
 }
 
-/// `waiters` の全員が `gate` だけを「どれか」で待ち、通知一回で全員が起き、数を 0 に戻す。
-fn wake_all(k: &mut Kernel, p: ProcessId, gate: ObjectId, waiters: &[ThreadId]) {
+/// `waiters` の全員が `targets` (先頭は `gate`) を「どれか」で待ち、`gate` の通知一回で全員が起き、数を 0 に戻す。
+fn wake_all(k: &mut Kernel, p: ProcessId, targets: &[ObjectId], waiters: &[ThreadId]) {
+    let gate = some(targets.first().copied());
     for thread in waiters {
-        let started = must(k.wait(*thread, &[gate], WaitMode::Any, Deadline::Never, Interruptible::No));
+        let started = must(k.wait(*thread, targets, WaitMode::Any, Deadline::Never, Interruptible::No));
         assert_eq!(started, WaitStart::Blocked);
     }
     must(k.signal(p, gate, SignalOp::Set(1)));
@@ -120,16 +121,30 @@ fn wake_all(k: &mut Kernel, p: ProcessId, gate: ObjectId, waiters: &[ThreadId]) 
 /// 二乗になる。一回の測定で、後ろの 1024 本が待機を始め、通知一回で起き、数を戻す。先頭の 1024 本は
 /// 測定の前に登録したまま残る。
 fn mixed_wait(bench: &Bench) {
+    blocked_ahead(bench, "待機者 2048 本の前半が成立しないまま後半を通知一回で起こす", [0, 1], &[0]);
+}
+
+/// 成立しない「すべて」の待機 WaitAll([z, y]) が z の待機列の先頭に残り、後ろの WaitAny([x, z]) が x の
+/// 通知一回で起きるとき (レビュー 3d324ba §3)。起きた待機を z の列から一本ずつ探して外すと、毎回先頭の
+/// 成立しない待機を通り、手数が待機者の数の二乗になる。
+fn shared_wait(bench: &Bench) {
+    blocked_ahead(bench, "待機者 2048 本の前半が成立しないまま、同じ資源も待つ後半を通知一回で起こす", [2, 1], &[0, 2]);
+}
+
+/// 資源 x・y・z (番号 0・1・2) を作り、前半の 1024 本が `ahead` を「すべて」で待って残る。一回の測定で、後半の
+/// 1024 本が `behind` (先頭は x) を「どれか」で待ち始め、x の通知一回で起き、数を戻す。
+fn blocked_ahead(bench: &Bench, name: &str, ahead: [usize; 2], behind: &[usize]) {
     const HALF: usize = 1024;
     let (mut k, p) = kernel();
-    let x = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
-    let y = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
+    let objects = [0; 3].map(|_| must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1))));
     let blocked: Vec<ThreadId> = (0..HALF).map(|_| parked(&mut k, p)).collect();
     let woken: Vec<ThreadId> = (0..HALF).map(|_| parked(&mut k, p)).collect();
+    let ahead = ahead.map(|at| objects[at]);
     for thread in &blocked {
-        assert_eq!(must(k.wait(*thread, &[x, y], WaitMode::All, Deadline::Never, Interruptible::No)), WaitStart::Blocked);
+        assert_eq!(must(k.wait(*thread, &ahead, WaitMode::All, Deadline::Never, Interruptible::No)), WaitStart::Blocked);
     }
-    bench.measure("待機者 2048 本の前半が成立しないまま後半を通知一回で起こす", || wake_all(&mut k, p, x, &woken));
+    let behind: Vec<ObjectId> = behind.iter().map(|at| objects[*at]).collect();
+    bench.measure(name, || wake_all(&mut k, p, &behind, &woken));
 }
 
 fn channels(bench: &Bench) {
@@ -213,6 +228,28 @@ fn timers(bench: &Bench) {
     let timer = must(k.create_timer(p, object));
     let mut now = 0u64;
     bench.measure("タイマを仕掛けて期限まで進める", || fire_next(&mut k, p, timer, object, &mut now));
+}
+
+/// 同じ時刻・同じ周期の周期タイマ 2 つを、百万周期先まで一度に進める。組にして追いつくので、列から
+/// 取り出すのは 2 つだけで、手数は過ぎた周期の数によらない (レビュー 3d324ba §4。組にしないと、互いが
+/// 次の境界になって百万回ずつ取り出した)。
+fn shared_period_timers(bench: &Bench) {
+    let limits = Limits::DEFAULT.with_min_period(kome::Period::MIN);
+    let mut k = must(Kernel::new(InstanceId::new(1), limits));
+    let (p, _) = must(k.create_process(AddrWidth::Bits64, some(PageSize::new(PAGE))));
+    let objects = [0, 1].map(|_| must(k.create_object(p, SignalSpec::new(SignalMode::Keep, u64::MAX))));
+    let timers = objects.map(|object| must(k.create_timer(p, object)));
+    const PERIODS: u64 = 1_000_000;
+    let mut now = 0u64;
+    bench.measure("同じ時刻・同じ周期のタイマ 2 つを百万周期先まで一度に進める", || {
+        let start = now.saturating_add(1);
+        for timer in timers {
+            must(k.arm_timer(timer, Instant::from_nanos(start), Some(kome::Period::MIN)));
+        }
+        now = start.saturating_add(PERIODS);
+        let advanced = must(k.advance(Instant::from_nanos(now)));
+        assert!(!advanced.more() && advanced.taken() == 2, "組にせずに取り出した: {advanced:?}");
+    });
 }
 
 /// 上限の近くまで使ったときの大きさ。小さな表だけを測ると、大きさに比例して遅くなる退行が判定に
@@ -395,6 +432,7 @@ fn main() {
     channels(&bench);
     memory(&bench);
     timers(&bench);
+    shared_period_timers(&bench);
     crowded_timers(&bench);
     crowded_memory(&bench);
     snapshots(&bench);
@@ -402,6 +440,7 @@ fn main() {
     // 2048 本の待機者の状態を作って捨てると、C ライブラリの確保器の状態が変わり、後の測定 (写しを取って
     // 復元する) の確保が二倍ほど遅くなる (2026-12-02 の CI で 50 倍の比が 165 倍。手元でも、この測定を後ろへ回すと戻ることを確かめた)。他の測定を乱さないよう最後に測る。
     mixed_wait(&bench);
+    shared_wait(&bench);
     if let Err(why) = bench.finish() {
         eprintln!("kome-bench: {why}");
         std::process::exit(1);

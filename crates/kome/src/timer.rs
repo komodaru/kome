@@ -9,8 +9,13 @@
 //!
 //! 時刻を大きく進めると、周期タイマは過ぎた回数だけ通知する。通知を間引いたりはしない。待機の起床の
 //! 順序と、消費する資源の数が変わってしまうからである。ただし、ある周期で起きる待機が一つも無ければ、
-//! それ以後の周期は数を足すだけなので、残りの周期を一度に足す (結果は一周期ずつと同じ)。過ぎた周期の
-//! 数に比例する手数は掛からない (自前レビュー 538391c S4)。
+//! それ以後の周期は数を足すだけなので、残りの周期を一度に足す (結果は一周期ずつと同じ。自前レビュー
+//! 538391c S4)。同じ時刻・同じ周期のタイマは組にして一緒に追いつく (レビュー 3d324ba §4)。
+//!
+//! 手数が過ぎた周期の数によらないのは、追いつく間に他の期限が挟まらないときである: 周期タイマが一つだけ
+//! のとき、または同じ時刻・同じ周期のタイマだけのとき。位相のずれた (時刻の違う) 周期タイマや期限つきの
+//! 待機が交互に来る間は、それらの期限ごとに一つずつ処理するので、手数はその間に来る期限の数に比例する。
+//! そのときも、一度の `advance` の仕事は目安 ([`crate::Limits::advance_batch`]) で区切られる。
 //!
 //! 一度の `advance` が期限の列から取り出す数には目安 ([`crate::Limits::advance_batch`]) がある。
 //! `advance` は目安の数を取り出したところで返り、どこまで進んだかと、まだ残っているかを返す
@@ -90,6 +95,8 @@ pub(crate) struct Timer {
     pub(crate) process: ProcessId,
     pub(crate) object: ObjectId,
     pub(crate) armed: Option<Armed>,
+    /// 同じ時刻・同じ周期でまとめて通知する組の、次のタイマ ([`Kernel::fire`] の中だけ使う。操作の後は `None`)。
+    pub(crate) chain: Option<TimerId>,
 }
 
 impl Kernel {
@@ -110,7 +117,7 @@ impl Kernel {
         let charged = charged.ok_or(Error::Exhausted(Resource::Timers))?;
         self.ceiling(process, Metered::Timers).admit(u64::from(before), u64::from(charged), Resource::Timers)?;
         self.timers.reserve()?;
-        let timer = self.timers.insert_reserved(Timer { process, object, armed: None })?;
+        let timer = self.timers.insert_reserved(Timer { process, object, armed: None, chain: None })?;
         self.pin(object)?;
         self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?.charged.timers = charged;
         Ok(timer)
@@ -194,7 +201,10 @@ impl Kernel {
     /// 真になる。残りは、同じ `to` でもう一度呼ぶと続きから処理する。
     ///
     /// 一度の呼び出しが列から取り出す数は、目安の数に、一つの時刻に並ぶ期限の数 (待機とタイマの数以下) を
-    /// 足した数を超えない。一つの取り出しの仕事は、起きる待機の数と列の長さの対数に比例し、過ぎた周期の数によらない。
+    /// 足した数を超えない。待機の期限一つの仕事は、起きる待機の数と列の長さの対数に比例する。タイマの組
+    /// (同じ時刻・同じ周期で並ぶタイマ。[`Kernel::fire`]) 一つの仕事は、組の大きさ × (待機を起こした周期の数 + 1)
+    /// と列の長さの対数に比例し、他の期限に挟まれずに過ぎた周期の数によらない。他の期限と交互に来る周期は、
+    /// 一つずつ取り出す (列から取り出す数に数え、目安で区切る)。
     ///
     /// # 契約
     /// - 前: なし
@@ -242,8 +252,9 @@ impl Kernel {
                     self.finish_wait(thread, WaitOutcome::TimedOut)?;
                 }
                 Due::Timer(timer) => {
-                    let Fired { periods, at } = self.fire(timer, entry, to)?;
+                    let Fired { periods, at, joined } = self.fire(timer, entry, to)?;
                     last = Some(at);
+                    taken = taken.saturating_add(joined);
                     fired = fired.saturating_add(u32::try_from(periods).unwrap_or(u32::MAX));
                 }
             }
@@ -267,50 +278,88 @@ impl Kernel {
     /// 期限の来たタイマを通知する。周期タイマが `to` までに何周期も過ぎていれば (過去の時刻に設定したか、
     /// 時刻を大きく進めた)、他の期限より前に来る周期を、この一度の呼び出しでまとめて処理する。
     ///
-    /// 結果は一周期ずつ処理したのと同じである。一周期ごとに数を一つ増やして待機を確定し、ある周期で
-    /// 起きた待機が一つも無ければ、それ以後の周期でも起きる待機は無い (成立は数が 0 でないかだけで決まり、
-    /// 数は既に 0 でない。他の資源の数も、待機の登録も、この間は変わらない)。そこから先の周期は、
-    /// 数を残りの周期の数だけ (上限で止めて) 一度に足す。手数は、起きた待機の数と、周期の数を割り算で
-    /// 出す一手で済み、過ぎた周期の数によらない (自前レビュー 538391c S4)。
+    /// 期限の列の先頭に、同じ時刻・同じ周期のタイマが続いて並んでいれば (待機の期限も他の周期のタイマも
+    /// 間に挟まない)、それらも列から外して一つの組にする。一周期ずつ処理すると、組のタイマは毎周期
+    /// 同じ順で並び直し、その間に他の期限は入らないからである (レビュー 3d324ba §4)。組は周期ごとに
+    /// 登録順に通知する。
+    ///
+    /// 結果は一周期ずつ処理したのと同じである。一周期ごとに組の各タイマが数を一つ増やして待機を確定し、
+    /// ある周期で組のどの通知でも起きた待機が一つも無ければ、それ以後の周期でも起きる待機は無い (成立は
+    /// 数が 0 でないかだけで決まり、組の資源の数は既に 0 でない。その周期の中で後から通知した資源の待機も、
+    /// その通知で確かめ直している。他の資源の数も、待機の登録も、この間は変わらない)。そこから先の周期は、
+    /// 組の各資源へ数を残りの周期の数だけ (上限で止めて) 一度に足す。手数は、組の大きさ × (待機を起こした
+    /// 周期の数 + 1) と、周期の数を割り算で出す一手で、過ぎた周期の数によらない。位相のずれた (時刻の違う)
+    /// 周期タイマは組にならないので、それらが交互に来る間は周期ごとに一つずつ処理する。
     ///
     /// # 契約
     /// - 前: `entry` は期限の列の先頭から外したばかりの `timer` の期限で、`entry.at <= to`
-    /// - 拒む: `timer` が無いか設定が `entry` と食い違えば `Broken(TimeOrder)`。他は呼んだ関数の `Broken`
-    /// - 後: 他の期限より前で `to` までに来る周期をすべて処理し、その数と最後の周期の時刻を返す。周期があり次回が表せれば次回を登録し、なければ止める。通知先の数は処理した周期の数だけ増える (上限で止まる) @test(periodic_timer_refires_and_stops_when_disarmed) @test(a_period_that_leaves_the_time_range_stops_the_timer) @test(catching_up_many_periods_matches_one_period_at_a_time)
+    /// - 拒む: `timer` や組に加えるタイマが無いか、設定が列の項目と食い違えば `Broken(TimeOrder)`。他は呼んだ関数の `Broken`
+    /// - 後: 組の各タイマについて、他の期限より前で `to` までに来る周期をすべて処理し、組全体で処理した周期の数、最後の周期の時刻、組に加えて列から外した数を返す。周期があり次回が表せれば組の順で次回を登録し、なければ止める。通知先の数は処理した周期の数だけ増える (上限で止まる) @test(periodic_timer_refires_and_stops_when_disarmed) @test(a_period_that_leaves_the_time_range_stops_the_timer) @test(catching_up_many_periods_matches_one_period_at_a_time) @test(timers_sharing_an_instant_and_a_period_catch_up_as_one_period_at_a_time) @test(timers_sharing_a_period_catch_up_in_one_step)
     /// - 変える: self.now, self.timers, self.due, self.seq, self.threads, self.objects, self.effects
     /// - 失敗: 何も変えない
-    /// - 不変: 期限の列はタイマと一対一 @inv(TIME-1) @inv(WAIT-2)
+    /// - 不変: 期限の列はタイマと一対一で、操作の後は組の印が残らない @inv(TIME-1) @inv(WAIT-2)
     fn fire(&mut self, timer: TimerId, entry: DueEntry, to: Instant) -> Result<Fired, Error> {
-        let record = self.timers.get(timer).ok_or(Error::Broken(Invariant::TimeOrder))?;
-        let object = record.object;
-        let Some(armed) = record.armed.filter(|armed| armed.booking.at == entry.at && armed.booking.seq == entry.seq) else {
-            return Err(Error::Broken(Invariant::TimeOrder));
-        };
-        // 一周期ずつ処理したとき、他の期限より前に来る周期 (後から登録する周期は、同じ時刻の他の期限より後になる)。
-        let bound = match self.due_first().filter(|head| head.at <= to) {
-            Some(head) => Bound::Before(head.at),
-            None => Bound::UpTo(to),
+        let armed = self.booked(timer, entry)?;
+        // 先頭に続く、同じ時刻・同じ周期のタイマを組に加える。組にならない先頭が、まとめて処理してよい範囲を決める
+        // (一周期ずつ処理したとき、後から登録する周期は、同じ時刻の他の期限より後になる)。
+        let (mut last, mut joined, mut size) = (timer, 0u32, 1u64);
+        let bound = loop {
+            let head = self.due_first();
+            let member = match head {
+                Some(found @ DueEntry { what: Due::Timer(next), .. }) if found.at == entry.at => {
+                    let joins = self.booked(next, found)?.period == armed.period;
+                    joins.then_some(next)
+                }
+                Some(_) | None => None,
+            };
+            let Some(next) = member else {
+                break match head.filter(|head| head.at <= to) {
+                    Some(head) => Bound::Before(head.at),
+                    None => Bound::UpTo(to),
+                };
+            };
+            if self.due_pop()? != head {
+                return Err(Error::Broken(Invariant::TimeOrder));
+            }
+            self.timers.get_mut(last).ok_or(Error::Broken(Invariant::TimeOrder))?.chain = Some(next);
+            last = next;
+            joined = joined.saturating_add(1);
+            size = size.saturating_add(1);
         };
         let extra = armed.period.map_or(0, |period| bound.periods_after(entry.at, period));
         let mut at = entry.at;
         let mut left = extra;
         let mut periods = 0u64;
         loop {
-            let waiting = self.objects.get(object).ok_or(Error::Broken(Invariant::TimeOrder))?.waiters.len();
-            self.raise(object)?;
-            periods = periods.saturating_add(1);
-            let still = self.objects.get(object).ok_or(Error::Broken(Invariant::TimeOrder))?.waiters.len();
+            let mut woke = false;
+            let mut member = Some(timer);
+            while let Some(current) = member {
+                let record = self.timers.get(current).ok_or(Error::Broken(Invariant::TimeOrder))?;
+                let (object, next) = (record.object, record.chain);
+                let waiting = self.objects.get(object).ok_or(Error::Broken(Invariant::TimeOrder))?.waiters.len();
+                self.raise(object)?;
+                let still = self.objects.get(object).ok_or(Error::Broken(Invariant::TimeOrder))?.waiters.len();
+                woke = woke || still != waiting;
+                member = next;
+            }
+            periods = periods.saturating_add(size);
             if left == 0 {
                 break;
             }
             let period = armed.period.ok_or(Error::Broken(Invariant::TimeOrder))?.get();
-            if still == waiting {
+            if !woke {
                 // この周期で起きた待機が無い。残りの周期は数を足すだけで、待機も他の資源も変わらない。
-                let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::TimeOrder))?;
-                entry.count = entry.count.saturating_add(left).min(entry.max);
+                let mut member = Some(timer);
+                while let Some(current) = member {
+                    let record = self.timers.get(current).ok_or(Error::Broken(Invariant::TimeOrder))?;
+                    let (object, next) = (record.object, record.chain);
+                    let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::TimeOrder))?;
+                    entry.count = entry.count.saturating_add(left).min(entry.max);
+                    member = next;
+                }
                 let span = period.nanos().checked_mul(left).ok_or(Error::Broken(Invariant::TimeOrder))?;
                 at = Instant::from_nanos(at.nanos().checked_add(span).ok_or(Error::Broken(Invariant::TimeOrder))?);
-                periods = periods.saturating_add(left);
+                periods = periods.saturating_add(left.saturating_mul(size));
                 break;
             }
             at = at.checked_add(period).ok_or(Error::Broken(Invariant::TimeOrder))?;
@@ -319,18 +368,34 @@ impl Kernel {
         }
         self.now = self.now.max(at);
         // 周期の次回。周期は 0 でないので、次回は必ず今回より後になる (証明 a_period_moves_the_deadline_forward)。時刻が表現できなくなったら
-        // 止まる。列からは一つ外したばかりなので確保しない。
+        // 止まる。組の順で登録し直すので、次の周期も同じ順に並ぶ。列からは組の数だけ外したばかりなので確保しない。
         let next = armed.period.and_then(|period| at.checked_add(period.get()));
-        match next {
-            Some(next) => {
-                let seq = self.next_seq();
-                let booking = Booking { at: next, seq, place: self.due.len() };
-                self.timers.get_mut(timer).ok_or(Error::Broken(Invariant::TimeOrder))?.armed = Some(Armed { booking, period: armed.period });
-                self.due_insert(next, seq, Due::Timer(timer))?;
+        let mut member = Some(timer);
+        while let Some(current) = member {
+            let record = self.timers.get_mut(current).ok_or(Error::Broken(Invariant::TimeOrder))?;
+            member = record.chain.take();
+            match next {
+                Some(next) => {
+                    let seq = self.next_seq();
+                    let booking = Booking { at: next, seq, place: self.due.len() };
+                    self.timers.get_mut(current).ok_or(Error::Broken(Invariant::TimeOrder))?.armed = Some(Armed { booking, period: armed.period });
+                    self.due_insert(next, seq, Due::Timer(current))?;
+                }
+                None => record.armed = None,
             }
-            None => self.timers.get_mut(timer).ok_or(Error::Broken(Invariant::TimeOrder))?.armed = None,
         }
-        Ok(Fired { periods, at })
+        Ok(Fired { periods, at, joined })
+    }
+
+    /// `timer` の設定を、期限の列から外した (または先頭にある) `entry` と照らして返す。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `timer` が無いか、設定が `entry` の時刻・登録順と食い違えば `Broken(TimeOrder)`
+    /// - 後: `timer` の設定 @test(periodic_timer_refires_and_stops_when_disarmed)
+    fn booked(&self, timer: TimerId, entry: DueEntry) -> Result<Armed, Error> {
+        let record = self.timers.get(timer).ok_or(Error::Broken(Invariant::TimeOrder))?;
+        record.armed.filter(|armed| armed.booking.at == entry.at && armed.booking.seq == entry.seq).ok_or(Error::Broken(Invariant::TimeOrder))
     }
 
     /// 終了するプロセスのタイマをすべて破棄する。
@@ -360,10 +425,12 @@ impl Kernel {
 /// [`Kernel::fire`] が処理したもの。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fired {
-    /// 処理した周期の数 (一つ目を含む)。
+    /// 組全体で処理した周期の数 (一つ目を含む)。
     periods: u64,
     /// 最後に処理した周期の時刻。
     at: Instant,
+    /// 組に加えるために期限の列から外した数 (最初の一つを除く)。
+    joined: u32,
 }
 
 /// 周期をまとめて処理してよい範囲。

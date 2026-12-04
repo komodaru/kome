@@ -106,7 +106,7 @@ pub enum SignalOp {
 
 impl TryClone for Object {
     fn try_clone(&self) -> Result<Object, Error> {
-        let Object { mode, count, max, handles, pins, driven, waiters } = self;
+        let Object { mode, count, max, handles, pins, driven, waiters, sweep } = self;
         Ok(Object {
             mode: *mode,
             count: *count,
@@ -115,6 +115,7 @@ impl TryClone for Object {
             pins: *pins,
             driven: *driven,
             waiters: waiters.try_clone()?,
+            sweep: *sweep,
         })
     }
 }
@@ -130,6 +131,18 @@ pub(crate) struct Object {
     pub(crate) driven: bool,
     /// この資源を対象に持つ待機中のスレッド。登録順。
     pub(crate) waiters: Queue<ThreadId>,
+    /// [`Kernel::settle`] の間だけ: 別の資源の通知で確定した待機が、この資源の待機列に残した跡の数と、
+    /// 跡を持つ次の資源。settle が最後にまとめて詰める。操作の外では `None` (監査が確かめる)。
+    pub(crate) sweep: Option<Sweep>,
+}
+
+/// 待機列にまとめて詰める跡 ([`Object::sweep`])。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sweep {
+    /// 跡 (確定した待機のスレッド) の数。
+    pub(crate) stale: u32,
+    /// 跡を持つ次の資源。
+    pub(crate) next: Option<ObjectId>,
 }
 
 impl Object {
@@ -142,7 +155,7 @@ impl Object {
     /// - 前: なし
     /// - 後: 数が `spec` の最初の数で、保持 1、固定 0、待機者の無い、外から数を変えられる資源
     pub(crate) const fn guest(spec: SignalSpec) -> Object {
-        Object { mode: spec.mode, count: spec.initial, max: spec.max, handles: 1, pins: 0, driven: false, waiters: Queue::new() }
+        Object { mode: spec.mode, count: spec.initial, max: spec.max, handles: 1, pins: 0, driven: false, waiters: Queue::new(), sweep: None }
     }
 
     /// kome が数を決める資源: スレッドとプロセスの終了の通知、通信路の読める・書けるの通知。数は 0 か 1 で、
@@ -153,7 +166,7 @@ impl Object {
     /// - 前: なし
     /// - 後: 数が `on` なら 1、でなければ 0 で、上限 1、固定 1 の、kome が数を決める資源
     pub(crate) const fn driven(on: bool) -> Object {
-        Object { mode: SignalMode::Keep, count: if on { 1 } else { 0 }, max: 1, handles: 0, pins: 1, driven: true, waiters: Queue::new() }
+        Object { mode: SignalMode::Keep, count: if on { 1 } else { 0 }, max: 1, handles: 0, pins: 1, driven: true, waiters: Queue::new(), sweep: None }
     }
 
     /// 固定を一つ足す。足してよいかは [`Kernel::can_pin`] で確かめてある。
@@ -426,7 +439,7 @@ impl Kernel {
     /// - 変える: self.objects, self.effects
     /// - 失敗: 何も変えない
     /// - 不変: 使用中の資源を破棄しない @inv(OBJ-1) @inv(FX-1)
-    fn reclaim_object(&mut self, object: ObjectId) -> Result<(), Error> {
+    pub(crate) fn reclaim_object(&mut self, object: ObjectId) -> Result<(), Error> {
         let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
         if entry.handles != 0 || entry.pins != 0 {
             return Err(Error::Broken(Invariant::ObjectRefs));

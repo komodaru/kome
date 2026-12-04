@@ -500,6 +500,18 @@ impl<T> Queue<T> {
         let at = self.items.iter().position(matches)?;
         self.items.remove(at)
     }
+
+    /// `keep` を満たさない要素を一度の走査で全て取り除き、取り除いた数を返す。残る要素の順序は変えない。確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: `keep` を満たす要素だけが元の順に残り、取り除いた数を返す。確保しない @test(retain_keeps_the_order_of_the_rest)
+    /// - 変える: self.items
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&T) -> bool) -> usize {
+        let before = self.items.len();
+        self.items.retain(keep);
+        before.saturating_sub(self.items.len())
+    }
 }
 
 impl<T: Copy> Queue<T> {
@@ -679,24 +691,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn remove_first_keeps_the_order_of_the_rest() {
-        // 長さ 0..6 の全ての列で、全ての値を外してみる (値は位置から作るので重複も含む)。
+    /// 長さ 0..6 の全ての列 (値は位置から作るので重複も含む) と、0..8 の全ての `pick` で、`act` が列を変えた
+    /// 結果を、要素の列の上の `model` と比べる。どちらも確保を変えない。
+    fn each_small_queue<R: PartialEq + core::fmt::Debug>(act: impl Fn(&mut Queue<u8>, u8) -> R, model: impl Fn(&mut Vec<u8>, u8) -> R) {
         for len in 0u8..6 {
-            for target in 0u8..4 {
+            for pick in 0u8..8 {
                 let mut queue: Queue<u8> = Queue::new();
                 queue.reserve_total(usize::from(len)).unwrap();
-                let values: Vec<u8> = (0..len).map(|at| at % 3).collect();
+                let mut values: Vec<u8> = (0..len).map(|at| at % 3).collect();
                 queue.extend_within(&values).unwrap();
                 let capacity = queue.capacity();
-                let removed = queue.remove_first(|value| *value == target);
-                let mut expected = values.clone();
-                let found = expected.iter().position(|value| *value == target).map(|at| expected.remove(at));
-                assert_eq!(removed, found);
-                assert_eq!(queue.iter().copied().collect::<Vec<u8>>(), expected);
+                assert_eq!(act(&mut queue, pick), model(&mut values, pick));
+                assert_eq!(queue.iter().copied().collect::<Vec<u8>>(), values);
                 assert_eq!(queue.capacity(), capacity, "外しても確保は変わらない");
             }
         }
+    }
+
+    #[test]
+    fn retain_keeps_the_order_of_the_rest() {
+        // `pick` のビットが立った値を全て外す。
+        each_small_queue(
+            |queue, pick| queue.retain(|value| pick & (1 << value) == 0),
+            |values, pick| {
+                let before = values.len();
+                values.retain(|value| pick & (1 << value) == 0);
+                before - values.len()
+            },
+        );
+    }
+
+    #[test]
+    fn remove_first_keeps_the_order_of_the_rest() {
+        // `pick` と等しい最初の値を外す。
+        each_small_queue(
+            |queue, pick| queue.remove_first(|value| *value == pick),
+            |values, pick| values.iter().position(|value| *value == pick).map(|at| values.remove(at)),
+        );
     }
 
     /// 中身が環状の容量の端をまたいでいても、先頭から順に写して取り除く。容量 8 の列で、先頭の位置

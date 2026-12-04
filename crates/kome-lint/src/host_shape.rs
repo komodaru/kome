@@ -15,8 +15,8 @@ const GATE: &str = "Live";
 const MAKER: (&str, &str) = ("State", "live");
 /// worker の一周。中の `?` は、錠の中で得た失敗を確定する呼び出しにだけ付ける。
 const LOOP_FN: &str = "work_until_closed";
-/// worker の一周の中で `?` を付けてよい呼び出し (錠を取る、眠る、仕事を処理する、確定する)。
-const LOOP_TRIES: [&str; 4] = ["lock", "sleep", "settle", "checked"];
+/// worker の一周の中で `?` を付けてよい呼び出し (錠を取る、錠を譲って取り直す、眠る、仕事を処理する、確定する)。
+const LOOP_TRIES: [&str; 5] = ["admit", "hand_over", "sleep", "settle", "checked"];
 
 /// `trait Personality` のメソッドの名前。
 fn personality_methods(file: &syn::File) -> Vec<String> {

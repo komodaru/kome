@@ -715,6 +715,54 @@ fn a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order() {
     }
 }
 
+/// レビュー 3d324ba §3: 成立しない WaitAll([z, y]) が z の待機列の先頭に N 本残り、後ろの N 本の
+/// WaitAny([x, z]) が x の通知一回で起きる。z の列からは一本ずつ外さず、跡を数えて最後に一度だけ詰める。
+/// 残る待機の登録順・固定の数・跡の印が消えること、閉じた資源が最後の待機者の WaitDone の後に破棄される
+/// ことを確かめる。跡の数が待機列と食い違えば内部の障害として拒む。
+#[test]
+fn waking_many_waits_that_share_another_target_compacts_that_queue_once() {
+    const N: usize = 48;
+    let mut k = kernel_with(Limits::DEFAULT.with_threads(u32::try_from(2 * N + 4).unwrap()).with_workers(2));
+    let (p, _) = process(&mut k);
+    let made = [SignalMode::Keep, SignalMode::Keep, SignalMode::Keep, SignalMode::Keep].map(|mode| k.create_object(p, SignalSpec::new(mode, 1)));
+    let [x, y, z, lone] = made.map(|object| ok!(k, object));
+    let park = |k: &mut Kernel, targets: &[ObjectId], mode: WaitMode| {
+        let (t, _) = thread(k, p);
+        assert_eq!(trap(k, W0), t);
+        assert_eq!(ok!(k, k.wait(t, targets, mode, Deadline::Never, Interruptible::No)), WaitStart::Blocked);
+        t
+    };
+    let heads: Vec<ThreadId> = (0..N).map(|_| park(&mut k, &[z, y], WaitMode::All)).collect();
+    let tails: Vec<ThreadId> = (0..N).map(|_| park(&mut k, &[x, z], WaitMode::Any)).collect();
+    // `lone` を待つのは後ろの待機だけ。閉じておくと、最後の待機者が去ったところで破棄される。
+    let lonely: Vec<ThreadId> = (0..4).map(|_| park(&mut k, &[x, lone], WaitMode::Any)).collect();
+    ok!(k, k.release_object(p, lone));
+    assert!(drain(&mut k).is_empty());
+    ok!(k, k.signal(p, x, SignalOp::Set(1)));
+    let effects = drain(&mut k);
+    let woken: Vec<ThreadId> = effects.iter().filter_map(|effect| {
+        if let Effect::WaitDone { thread, outcome: WaitOutcome::Signaled { index: 0 } } = effect { Some(*thread) } else { None }
+    }).collect();
+    assert_eq!(woken, tails.iter().chain(&lonely).copied().collect::<Vec<ThreadId>>(), "登録順に起きる");
+    assert_eq!(effects.last(), Some(&Effect::ObjectReclaimed { object: lone }), "破棄は全ての WaitDone の後");
+    assert!(!k.objects.contains(lone));
+    for (object, waiting) in [(z, &heads), (y, &heads), (x, &Vec::new())] {
+        let entry = k.objects.get(object).unwrap();
+        assert_eq!(entry.waiters.iter().copied().collect::<Vec<ThreadId>>(), *waiting, "残る待機は登録順のまま");
+        assert_eq!(entry.pins, u32::try_from(waiting.len()).unwrap());
+        assert_eq!(entry.sweep, None, "跡の印が残っている");
+    }
+    assert_eq!(k.audit(), Ok(()));
+    // 跡の数が待機列と食い違う (跡を二つと数えたのに一つしか無い) なら、詰めずに内部の障害として拒む。
+    let t = tails[0];
+    assert_eq!(ok!(k, k.wait(t, &[x, z], WaitMode::All, Deadline::Never, Interruptible::No)), WaitStart::Blocked);
+    let thread = k.threads.get_mut(t).unwrap();
+    let Run::Blocked(wait) = core::mem::replace(&mut thread.run, Run::Servicing) else { panic!("待機していない") };
+    drop(wait);
+    k.objects.get_mut(z).unwrap().sweep = Some(crate::object::Sweep { stale: 2, next: None });
+    assert_eq!(k.sweep_stale(Some(z)), Err(Error::Broken(Invariant::WaitOnce)));
+}
+
 #[test]
 fn wait_all_takes_everything_at_once_or_nothing() {
     let mut k = kernel();
@@ -2274,6 +2322,10 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             (
+                "待機列に詰め残した跡の印が、操作の後に残っている",
+                bent(|w| w.k.objects.get_mut(w.event).unwrap().sweep = Some(crate::object::Sweep { stale: 0, next: None })),
+            ),
+            (
                 "期限の列が (時刻, 登録順) のヒープの順序でない",
                 bent(|w| {
                     let first = w.k.due.remove(0).unwrap();
@@ -2281,6 +2333,7 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             ("期限の列に、対応する待機もタイマも無い項目がある", bent(|w| w.k.due.get_mut(1).unwrap().seq += 1)),
+            ("まとめて通知する組の印が、操作の後に残っている", bent(|w| w.k.timers.get_mut(w.timer).unwrap().chain = Some(w.timer))),
             (
                 "期限を持つものが覚えている列の位置が、実際の位置と違う",
                 bent(|w| w.k.timers.get_mut(w.timer).unwrap().armed.as_mut().unwrap().booking.place += 1),
@@ -3661,6 +3714,29 @@ fn catching_up_a_timer_set_in_the_past_takes_one_step() {
     k.audit().unwrap();
 }
 
+/// `threads` をそれぞれ `waits` の待機で止め、時刻 3000 (Miri の下では 1300) まで進めて、その時刻を返す。`stepwise` なら
+/// 期限の時刻ごとに advance を呼んで一つずつ進め、そうでなければ一度に進める。
+fn park_and_advance(k: &mut Kernel, threads: &[ThreadId], waits: &[(&[ObjectId], WaitMode, Deadline)], stepwise: bool) -> Instant {
+    for (thread, (targets, mode, deadline)) in threads.iter().copied().zip(waits.iter().copied()) {
+        assert_eq!(trap(k, W0), thread);
+        let started = k.wait(thread, targets, mode, deadline, Interruptible::No);
+        assert_eq!(ok!(k, started), WaitStart::Blocked);
+    }
+    let _ = drain(k);
+    // Miri の下では、追いつく一歩と待機の確定が全て起きる 1300 までで比べる (rounds_or と同じ理由)。
+    let to = at(if cfg!(miri) { 1_300 } else { 3_000 });
+    if stepwise {
+        while let Some(next) = k.next_deadline().filter(|next| *next <= to) {
+            let next = next.max(k.now());
+            while ok!(k, k.advance(next)).more() {}
+            k.audit().unwrap();
+        }
+    }
+    while ok!(k, k.advance(to)).more() {}
+    k.audit().unwrap();
+    to
+}
+
 /// 時刻 `to` まで一周期ずつ進めたとき (advance を各周期の時刻で呼ぶ) と、一度に進めたときの、起きたことを返す。
 fn periodic_run(stepwise: bool) -> (Vec<Effect>, [u64; 2], Option<Instant>, Instant) {
     let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
@@ -3678,23 +3754,8 @@ fn periodic_run(stepwise: bool) -> (Vec<Effect>, [u64; 2], Option<Instant>, Inst
         (&[a], WaitMode::Any, Deadline::At(at(1_100))),
         (&[b], WaitMode::Any, Deadline::At(at(2_000))),
     ];
-    for (thread, (targets, mode, deadline)) in threads.into_iter().zip(waits) {
-        assert_eq!(trap(&mut k, W0), thread);
-        let started = k.wait(thread, targets, mode, deadline, Interruptible::No);
-        assert_eq!(ok!(k, started), WaitStart::Blocked);
-    }
-    let _ = drain(&mut k);
-    // Miri の下では、追いつく一歩と待機の確定が全て起きる 1300 までで比べる (rounds_or と同じ理由)。
-    let to = at(if cfg!(miri) { 1_300 } else { 3_000 });
-    if stepwise {
-        while let Some(next) = k.next_deadline().filter(|next| *next <= to) {
-            let next = next.max(k.now());
-            while ok!(k, k.advance(next)).more() {}
-            k.audit().unwrap();
-        }
-    }
-    while ok!(k, k.advance(to)).more() {}
-    k.audit().unwrap();
+    let to = park_and_advance(&mut k, &threads, &waits, stepwise);
+    assert_eq!(k.now(), to);
     (drain(&mut k), [k.signal_count(a).unwrap(), k.signal_count(b).unwrap()], k.next_deadline(), k.now())
 }
 
@@ -3705,6 +3766,104 @@ fn catching_up_many_periods_matches_one_period_at_a_time() {
     let at_once = periodic_run(false);
     assert_eq!(at_once, stepwise);
     assert!(stepwise.0.len() >= 4, "待機が四つとも確定していない: {:?}", stepwise.0);
+}
+
+/// [`shared_period_run`] が返すもの: 起きたこと、五つの資源の数、次の期限の (時刻, タイマ) の並び、最後の時刻。
+type SharedRun = (Vec<Effect>, [u64; 5], Vec<(Instant, TimerId)>, Instant);
+
+/// 同じ時刻・同じ周期のタイマ 4 つ (二つは同じ消費する資源へ、一つは起こしても消費しない資源へ、最後の一つは
+/// 誰も待たない資源へ通知)、同じ周期で位相のずれたタイマ 1 つ、同じ時刻で周期の違うタイマ 1 つ、期限つきの
+/// 待機を、一周期ずつ進めたとき (advance を各期限の時刻で呼ぶ) と一度に進めたときの、起きたことを返す。
+/// 起床の順序と結果、数、次の期限の (時刻, タイマ) の並びを比べる (レビュー 3d324ba §4)。
+fn shared_period_run(stepwise: bool) -> SharedRun {
+    let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
+    let (p, _) = process(&mut k);
+    let threads: Vec<ThreadId> = (0..6).map(|_| thread(&mut k, p).0).collect();
+    let [a, b, c, d, e] =
+        [semaphore(&mut k, p, 0, 4), event(&mut k, p), semaphore(&mut k, p, 0, 1_000_000), semaphore(&mut k, p, 0, 2), semaphore(&mut k, p, 0, 1_000_000)];
+    let timers = [a, a, b, c, d, e].map(|object| ok!(k, k.create_timer(p, object)));
+    assert!(!ok!(k, k.advance(at(1_000))).more());
+    let seven = Period::new(Duration::from_nanos(7));
+    // 4 つは組になって追いつく。c (同じ周期で位相がずれる) と d (周期が違う) は 2003 から加わる。一周期ずつ進める側は、各時刻で
+    // 一周期だけを処理する (追いつきもまとめもしない) ので、まとめる処理と独立した基準になる。
+    ok!(k, k.arm_timer(timers[4], at(2_003), Period::new(Duration::from_nanos(5))));
+    ok!(k, k.arm_timer(timers[0], at(1_003), seven));
+    ok!(k, k.arm_timer(timers[2], at(1_003), seven));
+    ok!(k, k.arm_timer(timers[1], at(1_003), seven));
+    ok!(k, k.arm_timer(timers[5], at(1_003), seven));
+    ok!(k, k.arm_timer(timers[3], at(2_004), seven));
+    let waits: [(&[ObjectId], WaitMode, Deadline); 6] = [
+        (&[a], WaitMode::Any, Deadline::Never),
+        (&[a, b], WaitMode::All, Deadline::At(at(1_200))),
+        (&[a], WaitMode::Any, Deadline::At(at(1_100))),
+        (&[b, d], WaitMode::All, Deadline::At(at(2_000))),
+        (&[d], WaitMode::Any, Deadline::Never),
+        (&[a, c], WaitMode::All, Deadline::At(at(1_500))),
+    ];
+    let to = park_and_advance(&mut k, &threads, &waits, stepwise);
+    let mut due: Vec<(u64, Instant, TimerId)> = k.due.iter().filter_map(|entry| match entry.what {
+        Due::Timer(timer) => Some((entry.seq, entry.at, timer)),
+        Due::Wait(_) => None,
+    }).collect();
+    due.sort_by_key(|(seq, at, _)| (*at, *seq));
+    let counts = [a, b, c, d, e].map(|object| k.signal_count(object).unwrap());
+    // 次回の時刻は各タイマ自身の周期で決まる (組にしても、周期の違うタイマを巻き込まない)。
+    let next = |start: u64, period: u64| match to.nanos().checked_sub(start) {
+        Some(gone) => at(gone.checked_div(period).and_then(|whole| whole.checked_add(1)).and_then(|count| count.checked_mul(period)).and_then(|span| start.checked_add(span)).unwrap()),
+        None => at(start),
+    };
+    let mut expected: Vec<(Instant, TimerId)> = vec![(next(2_003, 5), timers[4])];
+    expected.extend([0, 1, 2, 5].map(|i| (next(1_003, 7), timers[i])));
+    expected.push((next(2_004, 7), timers[3]));
+    let mut seen: Vec<(Instant, TimerId)> = due.iter().map(|(_, at, timer)| (*at, *timer)).collect();
+    seen.sort();
+    expected.sort();
+    assert_eq!(seen, expected, "次回の時刻が周期と合わない");
+    (drain(&mut k), counts, due.into_iter().map(|(_, at, timer)| (at, timer)).collect(), k.now())
+}
+
+#[test]
+fn timers_sharing_an_instant_and_a_period_catch_up_as_one_period_at_a_time() {
+    let stepwise = shared_period_run(true);
+    let at_once = shared_period_run(false);
+    assert_eq!(at_once, stepwise);
+    assert!(stepwise.0.len() >= 6, "待機が六つとも確定していない: {:?}", stepwise.0);
+}
+
+#[test]
+fn timers_sharing_a_period_catch_up_in_one_step() {
+    // 再現例 (レビュー 3d324ba §4): 同じ時刻・同じ周期のタイマが二つあると、一つずつ取り出すたびに
+    // 他方が次の境界になり、過ぎた周期の数に比例する回数だけ列から取り出した。組にすれば一度で済む。
+    let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
+    let (p, _) = process(&mut k);
+    let sems = [semaphore(&mut k, p, 0, u64::MAX), semaphore(&mut k, p, 0, u64::MAX), semaphore(&mut k, p, 0, u64::MAX)];
+    let timers = sems.map(|sem| ok!(k, k.create_timer(p, sem)));
+    for timer in timers {
+        ok!(k, k.arm_timer(timer, at(0), Some(Period::MIN)));
+    }
+    let advanced = ok!(k, k.advance(at(1_000_000)));
+    assert_eq!((advanced.fired(), advanced.taken(), advanced.reached(), advanced.more()), (3_000_003, 3, at(1_000_000), false));
+    assert_eq!(sems.map(|sem| k.signal_count(sem)), [Ok(1_000_001); 3]);
+    // 次回は組の順 (設定した順) で並ぶ。
+    let mut due: Vec<(u64, TimerId)> = k.due.iter().map(|entry| match entry.what {
+        Due::Timer(timer) => (entry.seq, timer),
+        Due::Wait(_) => panic!("待機の期限は無い"),
+    }).collect();
+    due.sort_by_key(|(seq, _)| *seq);
+    assert_eq!(due.into_iter().map(|(_, timer)| timer).collect::<Vec<TimerId>>(), timers.to_vec());
+    assert_eq!(k.next_deadline(), Some(at(1_000_001)));
+    k.audit().unwrap();
+    // 同じ周期でも位相がずれていれば組にならない (周期ごとに一つずつ処理する。文書の保証どおり)。
+    let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
+    let (p, _) = process(&mut k);
+    let sems = [semaphore(&mut k, p, 0, u64::MAX), semaphore(&mut k, p, 0, u64::MAX)];
+    let [first, second] = sems.map(|sem| ok!(k, k.create_timer(p, sem)));
+    let two = Period::new(Duration::from_nanos(2));
+    ok!(k, k.arm_timer(first, at(0), two));
+    ok!(k, k.arm_timer(second, at(1), two));
+    let advanced = ok!(k, k.advance(at(99)));
+    assert_eq!((advanced.fired(), advanced.taken()), (100, 100));
+    k.audit().unwrap();
 }
 
 #[test]

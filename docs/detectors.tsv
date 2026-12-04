@@ -1,0 +1,22 @@
+# 誤りの種類と、それを見つける層の対応 (レビュー 3d324ba §7「受理条件のモデル化」)。
+# 層は四つ: lint (構文の形)、audit (操作の後の状態)、model (独立した答えとの比較: DST・参照モデル・Lean)、bench (手数の記録)。
+# 証拠は 種類:名前 で書く。lint:規則の id、audit:監査の文、test:試験の関数名、lean:定理名、bench:docs/bench-gate.tsv の行名。
+# 「見つけないもの」は、その層の外にある誤り。別の行の層が受け持つ。kome-lint の detectors が、証拠が実在することを確かめる。
+# 誤り	層	証拠	見つけないもの
+割り当てを下げた後、保持の和を増やさない送信・自己受信を拒む	model	test:a_lowered_quota_refuses_only_operations_that_grow_the_count	16 通りの外の組み合わせ (DST が受け持つ)
+割り当てを下げた後、保持の和を増やさない送信・自己受信を拒む	model	test:long_runs_hold_every_property	受理条件をモデルが決めない終了中の受け手
+割り当てを直接読む・割り当ての判定を Ceiling 以外で書く	lint	lint:process-quota	判定の数の意味 (model が受け持つ)
+同じ変更の番号の別のコードの頁の集まりへ差し替えても、知らせ忘れた表から書ける	model	lean:ok_run	Lean の模型の外の実装の細部 (実装との照合と試験が受け持つ)
+同じ変更の番号の別のコードの頁の集まりへ差し替えても、知らせ忘れた表から書ける	model	test:a_table_notices_a_code_set_swapped_for_another_with_the_same_change_number	差し替えの他の順序 (DST が受け持つ)
+表が集まりを番号だけで比べる・コードの頁を mem.rs 以外で発行する	lint	lint:code-changes	比べた結果の使い方
+複数の資源を待つ待機を起こすたびに、他の資源の待機列を先頭から探す	bench	bench:待機者 2048 本の前半が成立しないまま、同じ資源も待つ後半を通知一回で起こす	記録の 2 倍に収まる退行 (前のコミットとの比較が受け持つ)
+複数の資源を待つ待機を起こすたびに、他の資源の待機列を先頭から探す	lint	lint:hot-paths	探す以外の形の二乗 (bench が受け持つ)
+待機列に詰め残した跡の印が操作の後に残る	audit	audit:待機列に詰め残した跡の印が、操作の後に残っている	跡を数え違えたまま詰め終える誤り (詰めた後の待機の順序を試験が比べる)
+待機列から跡を詰めた後、残る待機の順序や固定の数が変わる	model	test:waking_many_waits_that_share_another_target_compacts_that_queue_once	待機者の他の並び (DST が受け持つ)
+同じ時刻・同じ周期のタイマが並ぶと、追いつく手数が過ぎた周期の数に比例する	bench	bench:同じ時刻・同じ周期のタイマ 2 つを百万周期先まで一度に進める	位相のずれた周期タイマ (文書で手数を限っている)
+タイマを組にした追いつきが、一周期ずつの処理と違う起床・数・次の期限になる	model	test:timers_sharing_an_instant_and_a_period_catch_up_as_one_period_at_a_time	組の他の並び
+組の通知のどれか一つが起こした周期の後もまとめて足す・組の印を外さない	lint	lint:due-heap	同じ意味の別の書き方 (model が受け持つ)
+まとめて通知する組の印が操作の後に残る	audit	audit:まとめて通知する組の印が、操作の後に残っている	組の順序の誤り (model が受け持つ)
+参照ホストが期限を全て処理し終えるまで錠を持ち続ける	model	test:one_settle_fires_at_most_one_batch_of_deadlines	錠を放した後に取り直す順序 (次の行が受け持つ)
+錠を放してすぐ取り直し、待っている入口が区切りの間に入れない	model	test:settling_in_turns_lets_another_entry_take_the_lock_between_batches	入口を数えない錠の取り方 (lint が受け持つ)
+fire_due が advance を繰り返す・錠を譲らずに取り直す・入口を数えずに錠を取る	lint	lint:host-turns	並行の進み方の全体 (Shuttle と Loom が受け持つ)

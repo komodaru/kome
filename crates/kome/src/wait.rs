@@ -14,7 +14,7 @@ use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ThreadId};
 use crate::due::Booking;
 use crate::kernel::{Due, Kernel};
-use crate::object::SignalMode;
+use crate::object::{SignalMode, Sweep};
 use crate::store::{List, TryClone};
 use crate::thread::Run;
 use crate::time::Deadline;
@@ -71,6 +71,20 @@ impl TryClone for Wait {
         let Wait { targets, mode, due, interruptible } = self;
         Ok(Wait { targets: targets.try_clone()?, mode: *mode, due: *due, interruptible: *interruptible })
     }
+}
+
+/// 確定した待機を、待機列からいつ外すか。
+pub(crate) enum Leave<'a> {
+    /// 全ての対象の待機列から、今外す (一本の待機を確定・取り消す操作)。
+    Now,
+    /// [`Kernel::settle`] の走査の中: 通知した資源 `settling` の待機列には触れず、他の対象には跡を数えて
+    /// `swept` の列につなぐ。settle が最後に資源ごとに一度だけ詰める。
+    Later {
+        /// 走査している (通知した) 資源。
+        settling: ObjectId,
+        /// 跡を持つ資源の列の先頭。
+        swept: &'a mut Option<ObjectId>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -249,25 +263,84 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 登録は対象・期限と一対一 @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1)
     pub(crate) fn detach_wait(&mut self, thread: ThreadId, wait: &Wait) -> Result<(), Error> {
-        self.detach_wait_except(thread, wait, None)
+        self.detach_wait_except(thread, wait, Leave::Now)
     }
 
-    /// [`Kernel::detach_wait`] と同じく外す。ただし `settling` の資源の待機列と固定には触れない (その列は
-    /// [`Kernel::settle`] が一度の走査の後でまとめて詰め、固定もまとめて外す)。
+    /// [`Kernel::detach_wait`] と同じく外す。`leave` が [`Leave::Later`] なら、待機列からはここで外さない:
+    /// 通知した資源 (`settling`) の待機列は [`Kernel::settle`] が一度の走査の後で詰め、他の対象の待機列には
+    /// 跡を数えて `swept` の列につなぎ、settle が最後に一度ずつ詰める (レビュー 3d324ba §3)。
     ///
     /// # 契約
-    /// - 前: `wait` は `thread` の登録済みの待機。`settling` があれば、それは `wait` の対象の一つで、呼ぶのは `settle` だけ @caller
-    /// - 拒む: 対象の待機列や期限の列に登録が無ければ `Broken(WaitOnce)` か `Broken(DueList)`、固定が食い違えば `Broken(..)`
-    /// - 後: 待機が `settling` 以外の対象の待機列・期限の列・固定のどこにも残らない。確保しない @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
+    /// - 前: `wait` は `thread` の登録済みの待機。`leave` が `Later` なら、`settling` は `wait` の対象の一つで、呼ぶのは `settle` だけ @caller
+    /// - 拒む: 対象の待機列や期限の列に登録が無ければ `Broken(WaitOnce)` か `Broken(DueList)`、固定が食い違えば `Broken(..)`。跡の数が溢れれば `Broken(ObjectRefs)`
+    /// - 後: `Now` なら、待機が対象の待機列・期限の列・固定のどこにも残らない。`Later` なら、期限の列には残らず、`settling` 以外の対象には跡の数が一つ増えてその資源が `swept` の列にある。確保しない @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order) @test(waking_many_waits_that_share_another_target_compacts_that_queue_once)
     /// - 変える: self.objects, self.due, self.effects, self.timers, self.threads
     /// - 失敗: 何も変えない
-    /// - 不変: 登録は対象・期限と一対一 (`settling` の分は settle が戻す) @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1)
-    fn detach_wait_except(&mut self, thread: ThreadId, wait: &Wait, settling: Option<ObjectId>) -> Result<(), Error> {
+    /// - 不変: 登録は対象・期限と一対一 (`Later` の分は settle が戻す) @inv(WAIT-1) @inv(TIME-1) @inv(OBJ-1)
+    fn detach_wait_except(&mut self, thread: ThreadId, wait: &Wait, leave: Leave<'_>) -> Result<(), Error> {
         if let Some(booking) = wait.due {
             self.due_remove(booking, Due::Wait(thread))?;
         }
-        for target in wait.targets.iter().filter(|target| Some(**target) != settling) {
-            self.leave_wait(*target, thread)?;
+        match leave {
+            Leave::Now => {
+                for target in wait.targets.iter() {
+                    self.leave_wait(*target, thread)?;
+                }
+            }
+            Leave::Later { settling, swept } => {
+                for target in wait.targets.iter().filter(|target| **target != settling) {
+                    self.mark_stale(*target, swept)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 確定した待機が `object` の待機列に残した跡を一つ数え、`object` を `swept` の列につなぐ (初めてなら)。
+    /// 待機列には触れない。確保しない。
+    ///
+    /// # 契約
+    /// - 前: 確定した待機が `object` の待機列に一つ残っている。呼ぶのは settle の中だけ @caller
+    /// - 拒む: `object` が無ければ `Broken(WaitOnce)`、跡の数が溢れれば `Broken(ObjectRefs)`
+    /// - 後: `object` の跡の数が一つ増え、`object` は `swept` から始まる列にちょうど一度ある @test(waking_many_waits_that_share_another_target_compacts_that_queue_once)
+    /// - 変える: self.objects, swept
+    /// - 失敗: 何も変えない
+    /// - 不変: 跡の印を持つ資源は、`swept` から始まる列にちょうど一度ずつある @inv(WAIT-1)
+    fn mark_stale(&mut self, object: ObjectId, swept: &mut Option<ObjectId>) -> Result<(), Error> {
+        let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
+        match &mut entry.sweep {
+            Some(sweep) => sweep.stale = sweep.stale.checked_add(1).ok_or(Error::Broken(Invariant::ObjectRefs))?,
+            None => {
+                entry.sweep = Some(Sweep { stale: 1, next: *swept });
+                *swept = Some(object);
+            }
+        }
+        Ok(())
+    }
+
+    /// `swept` から始まる列の資源ごとに、確定した待機の跡を待機列から一度の走査で取り除き (残る待機の
+    /// 登録順は変えない)、跡の数だけ固定を外す。保持も固定も無くなった資源は破棄する。確保しない。
+    ///
+    /// # 契約
+    /// - 前: 列の資源の待機列で、待機中でないスレッドの項目は、その資源に数えた跡だけ。呼ぶのは settle の最後だけ @caller
+    /// - 拒む: 列の資源が無いか跡の印が無ければ `Broken(WaitOnce)`、取り除いた数が跡の数と違えば `Broken(WaitOnce)`、固定の数が足りなければ `Broken(ObjectRefs)`。破棄の失敗は呼んだ関数の `Broken`
+    /// - 後: 列の全ての資源で跡の印が消え、待機列には待機中のスレッドだけが登録順に残り、跡の数だけ固定が減る。保持も固定も無くなった資源は破棄して `ObjectReclaimed` を出す @test(waking_many_waits_that_share_another_target_compacts_that_queue_once) @test(a_released_object_is_reclaimed_when_its_last_waiter_is_woken)
+    /// - 変える: self.objects, self.effects
+    /// - 失敗: 変えうる self.objects, self.effects — 途中の資源で食い違えば、それまでの資源を詰めたまま `Broken` を返す (内部の障害で、状態はもう信用できない)
+    /// - 不変: 待機列と待機の対象は一致し、固定の数と固定している者の数が一致する @inv(WAIT-1) @inv(OBJ-1)
+    pub(crate) fn sweep_stale(&mut self, mut swept: Option<ObjectId>) -> Result<(), Error> {
+        while let Some(object) = swept {
+            let Kernel { objects, threads, .. } = self;
+            let entry = objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
+            let sweep = entry.sweep.take().ok_or(Error::Broken(Invariant::WaitOnce))?;
+            swept = sweep.next;
+            let removed = entry.waiters.retain(|waiter| threads.get(*waiter).is_some_and(|thread| matches!(thread.run, Run::Blocked(_))));
+            if u32::try_from(removed).ok() != Some(sweep.stale) {
+                return Err(Error::Broken(Invariant::WaitOnce));
+            }
+            if entry.drop_pins(sweep.stale)? {
+                self.reclaim_object(object)?;
+            }
         }
         Ok(())
     }
@@ -282,20 +355,19 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 待機の結果は一つだけ確定し、その通知は対象の破棄の通知より先に出る @inv(WAIT-1) @inv(FX-1)
     pub(crate) fn finish_wait(&mut self, thread: ThreadId, outcome: WaitOutcome) -> Result<(), Error> {
-        self.finish_wait_except(thread, outcome, None)
+        self.finish_wait_except(thread, outcome, Leave::Now)
     }
 
-    /// [`Kernel::finish_wait`] と同じく確定する。ただし `settling` の資源の待機列と固定には触れない
-    /// ([`Kernel::detach_wait_except`])。
+    /// [`Kernel::finish_wait`] と同じく確定する。待機列からの外し方は `leave` ([`Kernel::detach_wait_except`])。
     ///
     /// # 契約
-    /// - 前: `outcome` は `thread` の待機について成立した結果か時間切れ。`settling` があれば、それは待機の対象の一つで、呼ぶのは `settle` だけ @caller
+    /// - 前: `outcome` は `thread` の待機について成立した結果か時間切れ。`leave` が `Later` なら、`settling` は待機の対象の一つで、呼ぶのは `settle` だけ @caller
     /// - 拒む: `thread` が待機中でなければ `Broken(WaitOnce)`。他は呼んだ関数の `Broken`
-    /// - 後: 対象を消費し、`WaitDone` を予約した席で出し、`settling` 以外の登録を外して、スレッドがサービス中に戻る @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order) @test(waiters_are_woken_in_registration_order)
+    /// - 後: 対象を消費し、`WaitDone` を予約した席で出し、期限の列から外して (`Now` なら全ての待機列からも外し、`Later` なら他の対象に跡を数えて)、スレッドがサービス中に戻る @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order) @test(waiters_are_woken_in_registration_order)
     /// - 変える: self.threads, self.objects, self.due, self.effects, self.timers
     /// - 失敗: 何も変えない
     /// - 不変: 待機の結果は一つだけ確定し、その通知は対象の破棄の通知より先に出る @inv(WAIT-1) @inv(FX-1)
-    fn finish_wait_except(&mut self, thread: ThreadId, outcome: WaitOutcome, settling: Option<ObjectId>) -> Result<(), Error> {
+    fn finish_wait_except(&mut self, thread: ThreadId, outcome: WaitOutcome, leave: Leave<'_>) -> Result<(), Error> {
         let entry = self.threads.get_mut(thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
         if !matches!(entry.run, Run::Blocked(_)) {
             return Err(Error::Broken(Invariant::WaitOnce));
@@ -306,7 +378,7 @@ impl Kernel {
         self.consume(wait.targets.as_slice(), outcome)?;
         // 結果の通知を、対象の破棄の通知より先に出す。
         self.effects.emit(Effect::WaitDone { thread, outcome })?;
-        self.detach_wait_except(thread, &wait, settling)?;
+        self.detach_wait_except(thread, &wait, leave)?;
         self.keep_spare(thread, wait)
     }
 
@@ -328,9 +400,11 @@ impl Kernel {
 
     /// 資源の数が変わった後、その資源を待つ待機を登録順に評価して確定する。
     ///
-    /// 待機列を先頭から一度だけ走査する。成立した待機は確定し (他の対象の列からは外す)、成立しない待機は
-    /// 前へ寄せて残し、走査の後で跡をまとめて閉じ、成立した数だけ固定を外す。成立しない待機が先頭に残っても、
-    /// 後ろの待機を起こすたびに先頭から探し直さないので、手数は待機列の長さに比例する (レビュー 40582d5 §4)。
+    /// 待機列を先頭から一度だけ走査する。成立した待機は確定し、成立しない待機は前へ寄せて残し、走査の後で
+    /// 跡をまとめて閉じ、成立した数だけ固定を外す。成立しない待機が先頭に残っても、後ろの待機を起こすたびに
+    /// 先頭から探し直さない (レビュー 40582d5 §4)。確定した待機が他の資源も対象にしていれば、その資源の待機列
+    /// からはここで一本ずつ外さず、跡を数えて、最後に資源ごとに一度だけ走査して詰める (レビュー 3d324ba §3)。
+    /// 手数は、この資源の待機列の長さと、確定した待機が対象にした他の資源の待機列の長さの和に比例する。
     /// 確保しない。
     ///
     /// # 契約
@@ -350,6 +424,8 @@ impl Kernel {
         }
         // `kept` より前は残す待機、`kept` から `read` の手前は確定した待機の跡、`read` から後はまだ見ていない待機。
         let (mut kept, mut read, mut released) = (0usize, 0usize, 0u32);
+        // 確定した待機の跡を持つ、他の資源の列 (資源の `sweep` でつなぐ)。
+        let mut swept = None;
         while read < len {
             let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
             if entry.count == 0 {
@@ -360,7 +436,7 @@ impl Kernel {
             let Run::Blocked(wait) = &waiter.run else { return Err(Error::Broken(Invariant::WaitOnce)) };
             match self.evaluate(wait.targets.as_slice(), wait.mode)? {
                 Some(outcome) => {
-                    self.finish_wait_except(thread, outcome, Some(object))?;
+                    self.finish_wait_except(thread, outcome, Leave::Later { settling: object, swept: &mut swept })?;
                     released = released.checked_add(1).ok_or(Error::Broken(Invariant::ObjectRefs))?;
                 }
                 None => {
@@ -375,6 +451,7 @@ impl Kernel {
         if released == 0 {
             return Ok(());
         }
+        self.sweep_stale(swept)?;
         let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
         entry.waiters.close_gap(kept, read, Invariant::WaitOnce)?;
         // 数を変えた側 (保持者の signal、固定を持つタイマ・I/O・終了の通知、通信路) が保持か固定を持つので、
