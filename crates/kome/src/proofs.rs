@@ -13,7 +13,7 @@ use core::num::NonZeroU32;
 use crate::addr::{GuestAddr, GuestRange, PageSize};
 use crate::effect::{Effect, Effects, Seats};
 use crate::sched::RunGen;
-use crate::error::{Error, Refusal};
+use crate::error::{Error, Refusal, Resource};
 use crate::fast::{CodePages, TlbEntry, TlbPage, TlbWord, landing, page_base};
 use crate::id::{Arena, IoId, ThreadId, kind};
 use crate::ipc::ChannelSpec;

@@ -307,14 +307,14 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 跡の印を持つ資源は、`swept` から始まる列にちょうど一度ずつある @inv(WAIT-1)
     fn mark_stale(&mut self, object: ObjectId, swept: &mut Option<ObjectId>) -> Result<(), Error> {
-        let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
-        let marked = match entry.sweep {
-            Some(Sweep { stale, next }) => stale.checked_add(1).map(|stale| Sweep { stale, next }),
-            None => Some(Sweep { stale: 1, next: *swept }),
+        let carried = *swept;
+        let current = self.objects.get(object).ok_or(Error::Broken(Invariant::WaitOnce))?.sweep;
+        let (stale, next, first) = match current {
+            Some(sweep) => (sweep.stale.checked_add(1), sweep.next, false),
+            None => (Some(1), carried, true),
         };
-        let marked = marked.ok_or(Error::Broken(Invariant::ObjectRefs))?;
-        let first = entry.sweep.is_none();
-        entry.sweep = Some(marked);
+        let stale = stale.ok_or(Error::Broken(Invariant::ObjectRefs))?;
+        self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?.sweep = Some(Sweep { stale, next });
         if first {
             *swept = Some(object);
         }
