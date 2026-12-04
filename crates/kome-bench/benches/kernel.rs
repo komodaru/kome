@@ -178,10 +178,16 @@ fn memory(bench: &Bench) {
     });
     let mut store = FlatStore::new();
     must(store.create(backing, 256 * PAGE));
-    let mut buffer = [0u8; 4096];
+    // 写し先を 64 バイトずつ 64 通りにずらしながら読む。写し元と写し先の番地の差の 4096 での余りが小さいと、
+    // CPU によって写しが二倍ほど遅い (4K の別名)。写し先が一か所だと、その差がプロセスごとの番地の配置で決まり、
+    // CI の時間の判定がまれに落ちた (2026-12-04、AMD EPYC 9V74 の 9 回のうち 1 回が記録の 2.2 倍)。64 通りを巡ると、
+    // どの配置でも遅い位置にちょうど 1 回当たり、測る時間が配置によらない。
+    let mut buffer = vec![0u8; 2 * 4096];
+    let mut shift = 0usize;
     let start = GuestAddr::new((16 + 76) * PAGE + 100);
     bench.measure("ゲストのアドレスで 4096 バイト読む (二つのマッピングをまたぐ)", || {
-        must(guest_read(&k, &store, p, start, &mut buffer))
+        shift = shift.wrapping_add(64) % 4096;
+        must(guest_read(&k, &store, p, start, some(buffer.get_mut(shift..shift.saturating_add(4096)))))
     });
     // 速い経路: 同じアドレス空間の一バイトを、表に当てて読む。外れた項目を埋める。
     let mut layout = LinearLayout::new(1024 * PAGE, some(PageSize::new(PAGE)));
@@ -313,6 +319,7 @@ impl kome::CodeCache for Dropped {
 
 /// マッピングが `CROWD` 個あるとき。先頭へ置いて外すのは、整列済みの表の後ろをずらす分だけ表の大きさに
 /// 比例する (確保に失敗しうる表で、上限が 4096 なので受け入れている。比例の傾きが変われば判定が落ちる)。
+/// ずらす写しは一度に 1 KiB まで (一度の大きな写しは、CPU によって十倍遅い。docs/bench.md)。
 /// 監視つきの書き込みは、実行できる見え方が無ければ表を探さない。
 fn crowded_memory(bench: &Bench) {
     let (mut k, p) = roomy();
