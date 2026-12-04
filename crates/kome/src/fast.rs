@@ -1601,7 +1601,7 @@ mod tests {
         let mut written: SoftTlb<u32> = SoftTlb::new(writer, page(), 8).unwrap();
         let mut running: SoftTlb<u32> = SoftTlb::new(runner, page(), 8).unwrap();
         map_observed(&mut kernel, &mut written, writer, range(0x5000, 2 * PAGE), backed(backing, PAGE), Prot::READ_WRITE).unwrap();
-        map_observed(&mut kernel, &mut running, runner, range(0x1000, run * PAGE), backed(backing, PAGE), Prot::READ_EXECUTE).unwrap();
+        map_observed(&mut kernel, &mut running, runner, range(0x1000, run.checked_mul(PAGE).unwrap()), backed(backing, PAGE), Prot::READ_EXECUTE).unwrap();
         TwoTables { kernel, writer, runner, backing, layout, written, running }
     }
 
