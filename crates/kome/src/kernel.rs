@@ -187,6 +187,8 @@ pub struct Kernel {
     pub(crate) backing_bytes: u64,
     /// 通信路が持てるバイト数の合計。
     pub(crate) channel_bytes: u64,
+    /// 発行したコードの頁の集まり ([`crate::CodePages`]) の数。集まりの識別の通し番号になる。
+    pub(crate) code_sets: u64,
 }
 
 impl Kernel {
@@ -221,6 +223,7 @@ impl Kernel {
             effects: Effects::new(limits.effects())?,
             backing_bytes: 0,
             channel_bytes: 0,
+            code_sets: 0,
         })
     }
 
@@ -287,9 +290,9 @@ impl Kernel {
     /// - 後: `Kernel` の欄の全てを宣言の順に一度ずつ挙げ、写しと等しくない欄だけが `true` @test(changed_fields_name_every_field_once_and_flag_only_the_moved_ones)
     /// - 順序: なし
     #[must_use]
-    pub fn changed_fields(&self, before: &Snapshot) -> [(&'static str, bool); 17] {
-        let Kernel { lineage, limits, now, seq, processes, threads, objects, backings, timers, ios, channels, ready, running, due, effects, backing_bytes, channel_bytes } = self;
-        let Kernel { lineage: was_lineage, limits: was_limits, now: was_now, seq: was_seq, processes: was_processes, threads: was_threads, objects: was_objects, backings: was_backings, timers: was_timers, ios: was_ios, channels: was_channels, ready: was_ready, running: was_running, due: was_due, effects: was_effects, backing_bytes: was_backing_bytes, channel_bytes: was_channel_bytes } = &before.state;
+    pub fn changed_fields(&self, before: &Snapshot) -> [(&'static str, bool); 18] {
+        let Kernel { lineage, limits, now, seq, processes, threads, objects, backings, timers, ios, channels, ready, running, due, effects, backing_bytes, channel_bytes, code_sets } = self;
+        let Kernel { lineage: was_lineage, limits: was_limits, now: was_now, seq: was_seq, processes: was_processes, threads: was_threads, objects: was_objects, backings: was_backings, timers: was_timers, ios: was_ios, channels: was_channels, ready: was_ready, running: was_running, due: was_due, effects: was_effects, backing_bytes: was_backing_bytes, channel_bytes: was_channel_bytes, code_sets: was_code_sets } = &before.state;
         [
             ("lineage", lineage != was_lineage),
             ("limits", limits != was_limits),
@@ -308,6 +311,7 @@ impl Kernel {
             ("effects", effects != was_effects),
             ("backing_bytes", backing_bytes != was_backing_bytes),
             ("channel_bytes", channel_bytes != was_channel_bytes),
+            ("code_sets", code_sets != was_code_sets),
         ]
     }
 
@@ -348,6 +352,7 @@ impl Kernel {
             effects,
             backing_bytes,
             channel_bytes,
+            code_sets,
         } = self;
         let mut copy = Kernel {
             lineage,
@@ -367,6 +372,7 @@ impl Kernel {
             effects: effects.try_clone()?,
             backing_bytes: *backing_bytes,
             channel_bytes: *channel_bytes,
+            code_sets: *code_sets,
         };
         copy.processes.reissue(instance);
         copy.threads.reissue(instance);

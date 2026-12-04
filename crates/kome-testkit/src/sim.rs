@@ -14,7 +14,7 @@ use kome::{
 };
 use kome_host_std::InterruptSlot;
 
-use crate::fast::{Fast, Reached};
+use crate::fast::{Discard, Fast, Reached};
 use crate::frame::{self, Verdict};
 use crate::pages::{Expect, Pages, Perm, Touch};
 use crate::pipes::{Got, Pipe, Put, Shape};
@@ -344,7 +344,9 @@ impl Sim {
     }
 
     fn new(probe: Probe) -> Result<Sim, String> {
-        let k = Kernel::new(InstanceId::new(1), limits()).map_err(|error| format!("{error:?}"))?;
+        let mut k = Kernel::new(InstanceId::new(1), limits()).map_err(|error| format!("{error:?}"))?;
+        let granule = PageSize::new(PAGE).ok_or("頁の大きさ")?;
+        let fast = Fast::new(PAGE, k.code_pages(granule).map_err(|error| format!("{error:?}"))?)?;
         Ok(Sim {
             k,
             probe,
@@ -380,7 +382,7 @@ impl Sim {
             gone_backings: BTreeSet::new(),
             spaces: BTreeMap::new(),
             shadow: Shadow::new(PAGE),
-            fast: Fast::new(PAGE)?,
+            fast,
             store: Store::default(),
             content: Store::default(),
             effects: Vec::new(),
@@ -1158,8 +1160,14 @@ impl Sim {
         match len % 4 {
             0 => {
                 let expected = self.spaces.get(&process).map_or(Expect::Unmapped, |model| model.expect(start / PAGE, start % PAGE, Touch::Execute));
-                let translated = self.fast.translate_code(&self.k, process, start, expected)?;
-                self.reached.insert(if translated { "fast:code-translated" } else { "fast:code-fault" });
+                // 二つに一つは、他の表へ知らせない (使う前に合わせるときに気づく。レビュー 3d324ba §2)。
+                let tell = (start / PAGE).is_multiple_of(2);
+                let translated = self.fast.translate_code(&self.k, process, start, expected, tell)?;
+                self.reached.insert(match (translated, tell) {
+                    (true, true) => "fast:code-translated",
+                    (true, false) => "fast:code-untold",
+                    (false, _) => "fast:code-fault",
+                });
                 if translated {
                     // 変換した直後のコードの頁へ書き込みを試す。書ける頁でも速い経路に載ってはならない。
                     let write = self.spaces.get(&process).map_or(Expect::Unmapped, |model| model.expect(start / PAGE, start % PAGE, Touch::Write));
@@ -1173,8 +1181,23 @@ impl Sim {
                 }
             }
             1 => {
-                let taken = self.fast.take_dirty(process)?;
+                let taken = self.fast.take_dirty(&self.k, process)?;
                 self.reached.insert(if taken == 0 { "fast:dirty-none" } else { "fast:dirty-taken" });
+            }
+            2 if self.fast.release_code(start / PAGE)? => {
+                self.reached.insert("fast:code-released");
+            }
+            // 全てのコードを捨てる。同じ集まりを空にするか、新しい集まりに差し替える。
+            _ if (start / PAGE).is_multiple_of(3) => {
+                let (how, tag) = if start.is_multiple_of(2) {
+                    (Discard::Clear, "fast:code-cleared")
+                } else {
+                    let granule = self.fast.granule();
+                    let fresh = self.quiet("code_pages", |k| k.code_pages(granule)).map_err(|error| format!("集まりを作れない: {error:?}"))?;
+                    (Discard::Replace(fresh), "fast:code-replaced")
+                };
+                self.fast.discard_code(how)?;
+                self.reached.insert(tag);
             }
             _ if self.fast.release_code(start / PAGE)? => {
                 self.reached.insert("fast:code-released");
@@ -2270,6 +2293,7 @@ impl Sim {
         self.check_interrupts()?;
         self.check_pipes()?;
         self.check_waits()?;
+        self.fast.catch_up(&self.k);
         self.fast.check(&self.spaces, PAGES.saturating_add(4))?;
         self.note_ready();
         self.steps = self.steps.saturating_add(1);

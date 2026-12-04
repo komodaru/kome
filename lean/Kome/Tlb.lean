@@ -46,15 +46,17 @@ structure State where
   dirty : Nat → Nat → Bool
   /-- プロセスの表の頁の大きさが、コードの頁の粒度と同じか。 -/
   fast : Nat → Bool
-  /-- コードの頁を加えた回数 (`CodePages::changes`)。 -/
+  /-- コードの頁の集まりの番号 (`Kernel::code_pages` が集まりごとに発行する識別子)。 -/
+  set : Nat
+  /-- 今の集まりにコードの頁を加えた回数 (`CodePages::changes`)。新しい集まりは 0 から数える。 -/
   changes : Nat
-  /-- プロセスの表が書き込みの側を合わせた、コードの頁を加えた回数 (`SoftTlb::code_seen`)。 -/
-  seen : Nat → Option Nat
+  /-- プロセスの表が書き込みの側を合わせた、集まりの番号と頁を加えた回数 (`SoftTlb::code_seen`)。 -/
+  seen : Nat → Option (Nat × Nat)
 
 /-- 何も無い状態。 -/
 def State.empty : State :=
   { space := fun _ _ => none, table := fun _ _ => none, code := fun _ => false, dirty := fun _ _ => false,
-    fast := fun _ => true, changes := 0, seen := fun _ => none }
+    fast := fun _ => true, set := 0, changes := 0, seen := fun _ => none }
 
 /-- 操作。`slots` (項目の数) は `step` の引数で、操作には入らない。 -/
 inductive Op where
@@ -66,10 +68,15 @@ inductive Op where
   | protect (p first count : Nat) (r w x : Bool)
   /-- `page` の項目を、読み出し (`write = false`) か書き込みで埋める。 -/
   | fill (p page : Nat) (write : Bool)
-  /-- `page` のコードを変換する。その実体の頁は、全ての表で書けなくなる。 -/
-  | translate (p page : Nat)
+  /-- `page` のコードを変換する。その実体の頁は `p` の表で書けなくなり、`tell` なら全ての表で書けなくなる
+  (`tell` でない表は、次に合わせるときに気づく)。 -/
+  | translate (p page : Nat) (tell : Bool)
   /-- 実体の頁 `spot` のコードを捨てる。 -/
   | release (spot : Nat)
+  /-- 集まりの全てのコードを捨てる。集まりの番号と頁を加えた回数は変わらない (`CodePages::clear`)。 -/
+  | clearCode
+  /-- 集まりを、カーネルが発行した新しい集まりに替える。番号は新しく、頁を加えた回数は 0 から (`Kernel::code_pages`)。 -/
+  | replaceCode
   /-- 書かれた頁を取り出す。 -/
   | take (p : Nat)
   /-- 表を空にする。 -/
@@ -118,11 +125,11 @@ def barAll (table : Nat → Option Entry) : Nat → Option Entry :=
 /-- 表の書き込みの側を、コードの頁を加えた回数に合わせる。覚えた回数と違えば (他の表を通して頁が加わった)、
 全ての項目の書き込みの側を空けて回数を覚える (`SoftTlb::align_code`。自前レビュー 538391c S5)。 -/
 def alignCode (s : State) (p : Nat) : State :=
-  if s.seen p = some s.changes then s
+  if s.seen p = some (s.set, s.changes) then s
   else
     { s with
       table := fun q => if q = p then barAll (s.table p) else s.table q
-      seen := fun q => if q = p then some s.changes else s.seen q }
+      seen := fun q => if q = p then some (s.set, s.changes) else s.seen q }
 
 /-- `page` の項目を埋める。許されないアクセスと、コードの頁への書き込みは、何も変えない。 -/
 def fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) : State :=
@@ -141,20 +148,22 @@ def fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) : State :=
                    write := v.writable && !s.code v.spot && (write || s.dirty p v.spot) }
           else s.table q i }
 
-/-- `page` のコードを変換する。実行できる頁だけが通り、その実体の頁は全ての表で書けなくなる。
-新しく加えた頁なら加えた回数が一つ増え、変換した表が直前の回数に合っていたなら、その表は新しい回数に合う
-(増えたのは、全ての表で空けた今の頁だけである)。 -/
-def translate (s : State) (p page : Nat) : State :=
+/-- `page` のコードを変換する。実行できる頁だけが通り、その実体の頁は `p` の表で書けなくなる。`tell` なら
+全ての表で書けなくなる (`SoftTlb::bar_writes` を全ての表に呼ぶ)。新しく加えた頁なら加えた回数が一つ増え、
+変換した表が直前の集まりと回数に合っていたなら、その表は新しい回数に合う (増えたのは、その表で空けた
+今の頁だけである)。 -/
+def translate (s : State) (p page : Nat) (tell : Bool) : State :=
   match s.space p page with
   | none => s
   | some v =>
     if v.executable = true then
       { s with
         code := fun spot => if spot = v.spot then true else s.code spot
-        table := fun q => barWrites (s.table q) v.spot
+        table := fun q => if tell = true ∨ q = p then barWrites (s.table q) v.spot else s.table q
         changes := if s.code v.spot = false then s.changes + 1 else s.changes
         seen := fun q =>
-          if q = p ∧ s.code v.spot = false ∧ s.seen p = some s.changes then some (s.changes + 1) else s.seen q }
+          if q = p ∧ s.code v.spot = false ∧ s.seen p = some (s.set, s.changes) then some (s.set, s.changes + 1)
+          else s.seen q }
     else s
 
 /-- `first` から `count` 頁の権限を変える。見え方の無い頁が範囲にあれば拒み、何も変えない。
@@ -204,8 +213,10 @@ def step (slots : Nat) (s : State) : Op → State
       table := fun q => if q = p then dropRange (s.table p) first count else s.table q }
   | .protect p first count r w x => protect s p first count r w x
   | .fill p page write => fill slots (alignCode s p) p page write
-  | .translate p page => translate s p page
+  | .translate p page tell => translate s p page tell
   | .release spot => { s with code := fun other => if other = spot then false else s.code other }
+  | .clearCode => { s with code := fun _ => false }
+  | .replaceCode => { s with code := fun _ => false, set := s.set + 1, changes := 0 }
   | .take p =>
     { s with
       dirty := fun q spot => if q = p then false else s.dirty q spot
@@ -233,11 +244,18 @@ def probe (slots : Nat) (s : State) (p page : Nat) (write : Bool) : Option Nat :
   | some e => if e.page = page ∧ (if write then e.write else e.read) = true then some e.spot else none
   | none => none
 
-/-- 項目が、今のアドレス空間と合っている。 -/
+/-- 項目が、今のアドレス空間と合っている。書き込みの側がコードの頁でないことは、表が今の集まりと回数に
+合っているときに限る (合っていなければ、使う前の `alignCode` が全ての書き込みの側を空ける)。 -/
 def Entry.Agrees (s : State) (p : Nat) (e : Entry) : Prop :=
   ∃ v, s.space p e.page = some v ∧ e.spot = v.spot ∧
     (e.read = true → v.readable = true) ∧
-    (e.write = true → v.writable = true ∧ s.code v.spot = false ∧ s.dirty p v.spot = true)
+    (e.write = true → v.writable = true ∧ (s.seen p = some (s.set, s.changes) → s.code v.spot = false) ∧
+      s.dirty p v.spot = true)
+
+/-- 表が覚えた集まりと回数は、今より古い集まりか、今の集まりの今以下の回数である。集まりを替えても、
+古い集まりで覚えた表が新しい集まりに合っているとは見なされない (レビュー 3d324ba の 2)。 -/
+def Behind (s : State) : Prop :=
+  ∀ q a c, s.seen q = some (a, c) → a < s.set ∨ (a = s.set ∧ c ≤ s.changes)
 
 /-- 全ての項目が、今のアドレス空間と合っている。 -/
 def Ok (s : State) : Prop :=
@@ -343,7 +361,7 @@ theorem ok_fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) (h : Ok 
           refine ⟨v, hv, rfl, fun hr => hr, ?_⟩
           intro hw
           simp only [Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true] at hw
-          refine ⟨hw.1.1, hw.1.2, ?_⟩
+          refine ⟨hw.1.1, fun _ => hw.1.2, ?_⟩
           show (if q = q ∧ v.spot = v.spot ∧ write = true then true else s.dirty q v.spot) = true
           cases hw.2 with
           | inl hwrite => simp [hwrite]
@@ -362,7 +380,7 @@ theorem ok_fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) (h : Ok 
 
 theorem ok_alignCode (s : State) (p : Nat) (h : Ok s) : Ok (alignCode s p) := by
   unfold alignCode
-  by_cases hseen : s.seen p = some s.changes
+  by_cases hseen : s.seen p = some (s.set, s.changes)
   · rw [pick_then hseen]
     exact h
   · rw [pick_else hseen]
@@ -378,7 +396,43 @@ theorem ok_alignCode (s : State) (p : Nat) (h : Ok s) : Ok (alignCode s p) := by
       rw [hwrite] at hw
       cases hw
     · simp only [pick_else hq] at he
-      exact h q i e he
+      obtain ⟨v, hv, hspot, hread, hwrite⟩ := h q i e he
+      refine ⟨v, hv, hspot, hread, fun hw => ?_⟩
+      obtain ⟨h1, h2, h3⟩ := hwrite hw
+      refine ⟨h1, fun hs => h2 ?_, h3⟩
+      have hs' : (if q = p then some (s.set, s.changes) else s.seen q) = some (s.set, s.changes) := hs
+      rwa [pick_else hq] at hs'
+
+theorem alignCode_keeps (s : State) (p : Nat) :
+    (alignCode s p).space = s.space ∧ (alignCode s p).code = s.code ∧ (alignCode s p).dirty = s.dirty ∧
+      (alignCode s p).set = s.set ∧ (alignCode s p).changes = s.changes := by
+  unfold alignCode
+  split <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- 合わせた後の表は、今の集まりと回数を覚えている。 -/
+theorem alignCode_seen (s : State) (p : Nat) : (alignCode s p).seen p = some (s.set, s.changes) := by
+  unfold alignCode
+  by_cases hseen : s.seen p = some (s.set, s.changes)
+  · rw [pick_then hseen]
+    exact hseen
+  · rw [pick_else hseen]
+    show (if p = p then some (s.set, s.changes) else s.seen p) = some (s.set, s.changes)
+    rw [pick_then rfl]
+
+theorem behind_alignCode (s : State) (p : Nat) (hb : Behind s) : Behind (alignCode s p) := by
+  unfold alignCode
+  by_cases hseen : s.seen p = some (s.set, s.changes)
+  · rw [pick_then hseen]
+    exact hb
+  · rw [pick_else hseen]
+    intro q a c hq
+    have hq' : (if q = p then some (s.set, s.changes) else s.seen q) = some (a, c) := hq
+    by_cases hp : q = p
+    · rw [pick_then hp] at hq'
+      cases hq'
+      exact Or.inr ⟨rfl, Nat.le_refl _⟩
+    · rw [pick_else hp] at hq'
+      exact hb q a c hq'
 
 theorem alignCode_fast (s : State) (p : Nat) : (alignCode s p).fast = s.fast := by
   unfold alignCode
@@ -438,7 +492,8 @@ theorem a_fill_that_reports_filled_hits (slots : Nat) (s : State) (p page : Nat)
           simp only [↓reduceIte, Bool.not_eq_false] at hallowed
           simp [hallowed, hcode]
 
-theorem ok_translate (s : State) (p page : Nat) (h : Ok s) : Ok (translate s p page) := by
+theorem ok_translate (s : State) (p page : Nat) (tell : Bool) (h : Ok s) (hb : Behind s) :
+    Ok (translate s p page tell) := by
   unfold translate
   cases hv : s.space p page with
   | none => exact h
@@ -448,21 +503,159 @@ theorem ok_translate (s : State) (p page : Nat) (h : Ok s) : Ok (translate s p p
     · rw [pick_then hx]
       intro q i e he
       dsimp only at he
-      obtain ⟨e0, ht, hpage, hspot, hread, hwrite⟩ := barWrites_some he
+      have hstep : ∃ e0, s.table q i = some e0 ∧ e.page = e0.page ∧ e.spot = e0.spot ∧ e.read = e0.read ∧
+          (e.write = true → e0.write = true ∧ ((tell = true ∨ q = p) → e0.spot ≠ v.spot)) := by
+        by_cases hbar : tell = true ∨ q = p
+        · rw [pick_then hbar] at he
+          obtain ⟨e0, ht, hpage, hspot, hread, hwrite⟩ := barWrites_some he
+          exact ⟨e0, ht, hpage, hspot, hread, fun hw => ⟨(hwrite hw).1, fun _ => (hwrite hw).2⟩⟩
+        · rw [pick_else hbar] at he
+          exact ⟨e, he, rfl, rfl, rfl, fun hw => ⟨hw, fun hc => absurd hc hbar⟩⟩
+      obtain ⟨e0, ht, hpage, hspot, hread, hwrite⟩ := hstep
       obtain ⟨v0, hv0, hspot0, hread0, hwrite0⟩ := h q i e0 ht
       refine ⟨v0, by rw [hpage]; exact hv0, by rw [hspot]; exact hspot0, fun hr => hread0 (hread ▸ hr), ?_⟩
       intro hw
       obtain ⟨hw0, hne⟩ := hwrite hw
       obtain ⟨h1, h2, h3⟩ := hwrite0 hw0
       refine ⟨h1, ?_, h3⟩
+      intro hseen
+      have hseen' : (if q = p ∧ s.code v.spot = false ∧ s.seen p = some (s.set, s.changes)
+          then some (s.set, s.changes + 1) else s.seen q) =
+          some (s.set, if s.code v.spot = false then s.changes + 1 else s.changes) := hseen
       show (if v0.spot = v.spot then true else s.code v0.spot) = false
-      rw [pick_else (by rw [← hspot0]; exact hne)]
-      exact h2
+      by_cases hadd : s.code v.spot = false
+      · rw [pick_then hadd] at hseen'
+        by_cases hc : q = p ∧ s.code v.spot = false ∧ s.seen p = some (s.set, s.changes)
+        · obtain ⟨hq, _, hsp⟩ := hc
+          subst hq
+          have hother : ¬ v0.spot = v.spot := by
+            rw [← hspot0]
+            exact hne (Or.inr rfl)
+          rw [pick_else hother]
+          exact h2 hsp
+        · rw [pick_else hc] at hseen'
+          rcases hb q _ _ hseen' with hlt | ⟨_, hle⟩
+          · exact absurd hlt (Nat.lt_irrefl _)
+          · exact absurd hle (Nat.not_succ_le_self _)
+      · rw [pick_else hadd, pick_else (fun hc => hadd hc.2.1)] at hseen'
+        by_cases hsame : v0.spot = v.spot
+        · have hcode := h2 hseen'
+          rw [hsame] at hcode
+          exact absurd hcode hadd
+        · rw [pick_else hsame]
+          exact h2 hseen'
     · rw [pick_else hx]
       exact h
 
+theorem behind_translate (s : State) (p page : Nat) (tell : Bool) (hb : Behind s) :
+    Behind (translate s p page tell) := by
+  unfold translate
+  cases hv : s.space p page with
+  | none => exact hb
+  | some v =>
+    dsimp only
+    by_cases hx : v.executable = true
+    · rw [pick_then hx]
+      intro q a c hq
+      have hq' : (if q = p ∧ s.code v.spot = false ∧ s.seen p = some (s.set, s.changes)
+          then some (s.set, s.changes + 1) else s.seen q) = some (a, c) := hq
+      show a < s.set ∨ (a = s.set ∧ c ≤ (if s.code v.spot = false then s.changes + 1 else s.changes))
+      by_cases hc : q = p ∧ s.code v.spot = false ∧ s.seen p = some (s.set, s.changes)
+      · rw [pick_then hc] at hq'
+        obtain ⟨_, hadd, _⟩ := hc
+        rw [pick_then hadd]
+        cases hq'
+        exact Or.inr ⟨rfl, Nat.le_refl _⟩
+      · rw [pick_else hc] at hq'
+        rcases hb q a c hq' with hlt | ⟨heq, hle⟩
+        · exact Or.inl hlt
+        · refine Or.inr ⟨heq, ?_⟩
+          by_cases hadd : s.code v.spot = false
+          · rw [pick_then hadd]
+            exact Nat.le_succ_of_le hle
+          · rw [pick_else hadd]
+            exact hle
+    · rw [pick_else hx]
+      exact hb
+
+theorem fill_keeps (slots : Nat) (s : State) (p page : Nat) (write : Bool) :
+    (fill slots s p page write).seen = s.seen ∧ (fill slots s p page write).set = s.set ∧
+      (fill slots s p page write).changes = s.changes := by
+  unfold fill
+  cases s.space p page with
+  | none => exact ⟨rfl, rfl, rfl⟩
+  | some v =>
+    dsimp only
+    by_cases ha : (if write then v.writable else v.readable) = false
+    · rw [pick_then ha]
+      exact ⟨rfl, rfl, rfl⟩
+    · rw [pick_else ha]
+      by_cases hf : s.fast p = false
+      · rw [pick_then hf]
+        exact ⟨rfl, rfl, rfl⟩
+      · rw [pick_else hf]
+        by_cases hc : write = true ∧ s.code v.spot = true
+        · rw [pick_then hc]
+          exact ⟨rfl, rfl, rfl⟩
+        · rw [pick_else hc]
+          exact ⟨rfl, rfl, rfl⟩
+
+theorem behind_fill (slots : Nat) (s : State) (p page : Nat) (write : Bool) (hb : Behind s) :
+    Behind (fill slots s p page write) := by
+  obtain ⟨hseen, hset, hchanges⟩ := fill_keeps slots s p page write
+  intro q a c hq
+  rw [hseen] at hq
+  rw [hset, hchanges]
+  exact hb q a c hq
+
+/-- どの操作も、覚えた集まりと回数が今より先へ行かないことを保つ。 -/
+theorem behind_step (slots : Nat) (s : State) (op : Op) (hb : Behind s) : Behind (step slots s op) := by
+  cases op with
+  | map p first count spot r w x =>
+    simp only [step]
+    split
+    · exact hb
+    · exact hb
+  | unmap p first count => exact hb
+  | protect p first count r w x =>
+    simp only [step]
+    unfold protect
+    split
+    · exact hb
+    · exact hb
+  | fill p page write => exact behind_fill slots (alignCode s p) p page write (behind_alignCode s p hb)
+  | translate p page tell => exact behind_translate s p page tell hb
+  | release spot => exact hb
+  | clearCode => exact hb
+  | replaceCode =>
+    intro q a c hq
+    refine Or.inl ?_
+    rcases hb q a c hq with hlt | ⟨heq, _⟩
+    · exact Nat.lt_succ_of_lt hlt
+    · show a < s.set + 1
+      rw [heq]
+      exact Nat.lt_succ_self _
+  | take p => exact hb
+  | flush p => exact hb
+  | cleared p =>
+    intro q a c hq
+    have hq' : (if q = p then none else s.seen q) = some (a, c) := hq
+    by_cases hp : q = p
+    · rw [pick_then hp] at hq'
+      cases hq'
+    · rw [pick_else hp] at hq'
+      exact hb q a c hq'
+  | wide p =>
+    intro q a c hq
+    have hq' : (if q = p then none else s.seen q) = some (a, c) := hq
+    by_cases hp : q = p
+    · rw [pick_then hp] at hq'
+      cases hq'
+    · rw [pick_else hp] at hq'
+      exact hb q a c hq'
+
 /-- どの操作も、項目とアドレス空間の一致を保つ。 -/
-theorem ok_step (slots : Nat) (s : State) (op : Op) (h : Ok s) : Ok (step slots s op) := by
+theorem ok_step (slots : Nat) (s : State) (op : Op) (h : Ok s) (hb : Behind s) : Ok (step slots s op) := by
   cases op with
   | map p first count spot r w x =>
     simp only [step]
@@ -498,18 +691,30 @@ theorem ok_step (slots : Nat) (s : State) (op : Op) (h : Ok s) : Ok (step slots 
       simp [hq, hv]
   | protect p first count r w x => exact ok_protect s p first count r w x h
   | fill p page write => exact ok_fill slots (alignCode s p) p page write (ok_alignCode s p h)
-  | translate p page => exact ok_translate s p page h
+  | translate p page tell => exact ok_translate s p page tell h hb
   | release spot =>
     intro q i e he
     obtain ⟨v, hv, hspot, hread, hwrite⟩ := h q i e he
     refine ⟨v, hv, hspot, hread, ?_⟩
     intro hw
     obtain ⟨h1, h2, h3⟩ := hwrite hw
-    refine ⟨h1, ?_, h3⟩
+    refine ⟨h1, fun hs => ?_, h3⟩
     show (if v.spot = spot then false else s.code v.spot) = false
     split
     · rfl
-    · exact h2
+    · exact h2 hs
+  | clearCode =>
+    intro q i e he
+    obtain ⟨v, hv, hspot, hread, hwrite⟩ := h q i e he
+    refine ⟨v, hv, hspot, hread, fun hw => ?_⟩
+    obtain ⟨h1, _, h3⟩ := hwrite hw
+    exact ⟨h1, fun _ => rfl, h3⟩
+  | replaceCode =>
+    intro q i e he
+    obtain ⟨v, hv, hspot, hread, hwrite⟩ := h q i e he
+    refine ⟨v, hv, hspot, hread, fun hw => ?_⟩
+    obtain ⟨h1, _, h3⟩ := hwrite hw
+    exact ⟨h1, fun _ => rfl, h3⟩
   | take p =>
     intro q i e he
     simp only [step] at he
@@ -551,38 +756,56 @@ theorem ok_step (slots : Nat) (s : State) (op : Op) (h : Ok s) : Ok (step slots 
         exact hv
       · intro hw
         obtain ⟨h1, h2, h3⟩ := hwrite hw
-        refine ⟨h1, h2, ?_⟩
-        show (if q = p then false else s.dirty q v.spot) = true
-        rw [pick_else hq]
-        exact h3
+        refine ⟨h1, fun hs => h2 ?_, ?_⟩
+        · have hs' : (if q = p then none else s.seen q) = some (s.set, s.changes) := hs
+          rwa [pick_else hq] at hs'
+        · show (if q = p then false else s.dirty q v.spot) = true
+          rw [pick_else hq]
+          exact h3
   | wide p =>
     intro q i e he
     simp only [step] at he
     by_cases hq : q = p
     · simp [hq] at he
     · simp only [pick_else hq] at he
-      exact h q i e he
+      obtain ⟨v, hv, hspot, hread, hwrite⟩ := h q i e he
+      refine ⟨v, hv, hspot, hread, fun hw => ?_⟩
+      obtain ⟨h1, h2, h3⟩ := hwrite hw
+      refine ⟨h1, fun hs => h2 ?_, h3⟩
+      have hs' : (if q = p then none else s.seen q) = some (s.set, s.changes) := hs
+      rwa [pick_else hq] at hs'
 
-/-- 操作をどんな順に何回行っても、全ての項目は今のアドレス空間と合っている。 -/
-theorem ok_run (slots : Nat) (ops : List Op) : Ok (run slots ops) := by
-  have from_ok : ∀ (ops : List Op) (s : State), Ok s → Ok (ops.foldl (step slots) s) := by
+theorem behind_empty : Behind State.empty := by
+  intro q a c h
+  simp [State.empty] at h
+
+/-- 操作をどんな順に何回行っても、全ての項目は今のアドレス空間と合っていて、表が覚えた集まりと回数は
+今より先へ行かない。 -/
+theorem ok_run (slots : Nat) (ops : List Op) : Ok (run slots ops) ∧ Behind (run slots ops) := by
+  have from_ok : ∀ (ops : List Op) (s : State), Ok s ∧ Behind s → Ok (ops.foldl (step slots) s) ∧
+      Behind (ops.foldl (step slots) s) := by
     intro ops
     induction ops with
     | nil => intro s h; exact h
-    | cons op rest ih => intro s h; exact ih (step slots s op) (ok_step slots s op h)
-  exact from_ok ops State.empty ok_empty
+    | cons op rest ih =>
+      intro s h
+      exact ih (step slots s op) ⟨ok_step slots s op h.1 h.2, behind_step slots s op h.2⟩
+  exact from_ok ops State.empty ⟨ok_empty, behind_empty⟩
 
-/-- 表に当たるアクセスは、操作をどんな順に何回行った後でも、今のアドレス空間で許されている。
-読み出しで当たれば、その頁は読める。書き込みで当たれば、その頁は書けて、変換したコードの頁ではなく、
-書かれた頁に入っている。当たった実体の頁は、今その頁が見せているものである。 -/
+/-- 表に当たるアクセスは、操作をどんな順に何回行った後でも、表を合わせれば (`SoftTlb::sync`。実行を始める
+たびに呼ぶ) 今のアドレス空間で許されている。読み出しで当たれば読める。書き込みで当たれば書けて、今の集まりの
+変換したコードの頁ではなく、書かれた頁に入っている。当たった実体の頁は、今その頁が見せているものである。
+他の表を通して加えたコードの頁も、集まりを捨てたり替えたりした後 (回数が同じ集まりへの差し替えを含む) も同じ。 -/
 theorem a_hit_is_allowed_after_any_operations (slots : Nat) (ops : List Op) (p page : Nat) (write : Bool)
-    (spot : Nat) (hit : probe slots (run slots ops) p page write = some spot) :
+    (spot : Nat) (hit : probe slots (alignCode (run slots ops) p) p page write = some spot) :
     ∃ v, (run slots ops).space p page = some v ∧ v.spot = spot ∧
       (write = false → v.readable = true) ∧
       (write = true → v.writable = true ∧ (run slots ops).code spot = false ∧
         (run slots ops).dirty p spot = true) := by
+  obtain ⟨hspace, hcode, hdirty, hset, hchanges⟩ := alignCode_keeps (run slots ops) p
+  have hok := ok_alignCode (run slots ops) p (ok_run slots ops).1
   unfold probe at hit
-  cases ht : (run slots ops).table p (page % slots) with
+  cases ht : (alignCode (run slots ops) p).table p (page % slots) with
   | none => simp [ht] at hit
   | some e =>
     simp only [ht] at hit
@@ -590,7 +813,8 @@ theorem a_hit_is_allowed_after_any_operations (slots : Nat) (ops : List Op) (p p
     · rw [pick_then hmatch] at hit
       obtain ⟨hpage, hside⟩ := hmatch
       have hspot : e.spot = spot := Option.some.inj hit
-      obtain ⟨v, hv, hes, hread, hwrite⟩ := ok_run slots ops p (page % slots) e ht
+      obtain ⟨v, hv, hes, hread, hwrite⟩ := hok p (page % slots) e ht
+      rw [hspace] at hv
       refine ⟨v, by rw [← hpage]; exact hv, by rw [← hes]; exact hspot, ?_, ?_⟩
       · intro hw
         rw [hw] at hside
@@ -598,8 +822,11 @@ theorem a_hit_is_allowed_after_any_operations (slots : Nat) (ops : List Op) (p p
       · intro hw
         rw [hw] at hside
         obtain ⟨h1, h2, h3⟩ := hwrite hside
+        have hc := h2 (by rw [alignCode_seen, hset, hchanges])
+        rw [hcode] at hc
+        rw [hdirty] at h3
         rw [← hspot, hes]
-        exact ⟨h1, h2, h3⟩
+        exact ⟨h1, hc, h3⟩
     · rw [pick_else hmatch] at hit
       cases hit
 
@@ -678,7 +905,7 @@ theorem protect_fast (s : State) (p first count : Nat) (r w x : Bool) :
   unfold protect
   split <;> rfl
 
-theorem translate_fast (s : State) (p page : Nat) : (translate s p page).fast = s.fast := by
+theorem translate_fast (s : State) (p page : Nat) (tell : Bool) : (translate s p page tell).fast = s.fast := by
   unfold translate
   split
   · rfl
@@ -720,7 +947,7 @@ theorem quiet_step (slots : Nat) (s : State) (op : Op) (h : Quiet s) : Quiet (st
   | fill p page write =>
     simp only [step]
     exact quiet_fill slots (alignCode s p) p page write (alignCode_quiet s p h) q i (by simpa [step] using hq)
-  | translate p page =>
+  | translate p page tell =>
     have hs : s.fast q = false := by simpa [step, translate_fast] using hq
     simp only [step]
     unfold translate
@@ -728,10 +955,22 @@ theorem quiet_step (slots : Nat) (s : State) (op : Op) (h : Quiet s) : Quiet (st
     · exact h q i hs
     · split
       · dsimp only
-        unfold barWrites
-        rw [h q i hs]
+        by_cases hbar : tell = true ∨ q = p
+        · rw [pick_then hbar]
+          unfold barWrites
+          rw [h q i hs]
+        · rw [pick_else hbar]
+          exact h q i hs
       · exact h q i hs
   | release spot =>
+    have hs : s.fast q = false := by simpa [step] using hq
+    simp only [step]
+    exact h q i hs
+  | clearCode =>
+    have hs : s.fast q = false := by simpa [step] using hq
+    simp only [step]
+    exact h q i hs
+  | replaceCode =>
     have hs : s.fast q = false := by simpa [step] using hq
     simp only [step]
     exact h q i hs

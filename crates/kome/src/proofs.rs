@@ -640,7 +640,7 @@ fn pages_of_any_granules_overlap_exactly_when_they_share_a_byte() {
     let backing = backing.unwrap();
     let (a, b): (u64, u64) = (kani::any(), kani::any());
     kani::assume(a < 1u64 << 48 && b < 1u64 << 48);
-    let (left, right) = (CodePages::new(one).page_of(backing, crate::BackingOffset::new(a)), CodePages::new(two).page_of(backing, crate::BackingOffset::new(b)));
+    let (left, right) = (CodePages::of(one).page_of(backing, crate::BackingOffset::new(a)), CodePages::of(two).page_of(backing, crate::BackingOffset::new(b)));
     let byte: u64 = kani::any();
     let inside = |page: &crate::BackingPage, at: u64| at >= page.offset().get() && at - page.offset().get() < page.granule().bytes();
     if inside(&left, byte) && inside(&right, byte) {

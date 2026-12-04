@@ -14,6 +14,7 @@
 use crate::addr::{AddrWidth, GuestRange, PageSize, Prot};
 use crate::effect::{Completion, Effect};
 use crate::error::Error;
+use crate::fast::CodePages;
 use crate::id::{BackingId, ChannelId, IoId, ObjectId, ProcessId, ThreadId, TimerId};
 use crate::io::{CancelReply, IoLinks, IoOutcome, IoSettled};
 use crate::ipc::{ChannelCreated, ChannelSpec, End, Parcel, Received, Sent};
@@ -114,6 +115,8 @@ pub enum Input<'a> {
     Send(ProcessId, ChannelId, &'a [u8], Option<Parcel>),
     /// [`Kernel::receive`]
     Receive(ProcessId, ChannelId, &'a mut [u8]),
+    /// [`Kernel::code_pages`]
+    CodePages(PageSize),
     /// [`Kernel::poll_effect`]
     PollEffect,
 }
@@ -169,6 +172,8 @@ pub enum Reply {
     Sent(Sent),
     /// 受信の結果。
     Received(Received),
+    /// 発行したコードの頁の集まり。
+    CodePages(CodePages),
 }
 
 impl Kernel {
@@ -246,6 +251,7 @@ impl Kernel {
             }
             Input::Send(process, channel, bytes, parcel) => Reply::Sent(self.send(process, channel, bytes, parcel)?),
             Input::Receive(process, channel, buffer) => Reply::Received(self.receive(process, channel, buffer)?),
+            Input::CodePages(granule) => Reply::CodePages(self.code_pages(granule)?),
             Input::PollEffect => Reply::Effect(self.poll_effect()),
         })
     }

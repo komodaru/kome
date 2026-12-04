@@ -28,8 +28,10 @@ def parseOp : List String → Option Op
   | ["protect", p, first, count, r, w, x] => do
     pure (.protect (← p.toNat?) (← first.toNat?) (← count.toNat?) (← flag r) (← flag w) (← flag x))
   | ["fill", p, page, write] => do pure (.fill (← p.toNat?) (← page.toNat?) (← flag write))
-  | ["translate", p, page] => do pure (.translate (← p.toNat?) (← page.toNat?))
+  | ["translate", p, page, tell] => do pure (.translate (← p.toNat?) (← page.toNat?) (← flag tell))
   | ["release", spot] => do pure (.release (← spot.toNat?))
+  | ["clear-code"] => some .clearCode
+  | ["replace-code"] => some .replaceCode
   | ["take", p] => do pure (.take (← p.toNat?))
   | ["flush", p] => do pure (.flush (← p.toNat?))
   | ["cleared", p] => do pure (.cleared (← p.toNat?))
@@ -55,13 +57,13 @@ def verdict (shape : Shape) (s : State) : Op → String
     | .filled => "filled"
     | .fault => "fault"
     | .slow => "slow"
-  | .translate p page =>
+  | .translate p page _ =>
     match s.space p page with
     | some v => if v.executable then "translated" else "fault"
     | none => "fault"
   | .take p =>
     "dirty " ++ " ".intercalate (((List.range shape.spots).filter fun spot => s.dirty p spot).map toString)
-  | .unmap .. | .release .. | .flush .. | .cleared .. | .wide .. => "done"
+  | .unmap .. | .release .. | .clearCode | .replaceCode | .flush .. | .cleared .. | .wide .. => "done"
 
 def main (args : List String) : IO UInt32 := do
   let [path] := args | do

@@ -78,7 +78,7 @@ const BENCH_COUNTS_RS: &str = "crates/kome-bench/src/counts.rs";
 const HOST_TESTS_RS: &str = "crates/kome-host-std/tests/host.rs";
 const HOST_TESTS_RS_INNER: &str = "crates/kome-host-std/src/tests.rs";
 const FAST_RS: &str = "crates/kome/src/fast.rs";
-const CODE_SEEN_DIFFERS: &str = "        if self.code_seen != Some(code.changes()) {";
+const CODE_SEEN_DIFFERS: &str = "        if self.code_seen != Some(now) {";
 const CODE_SEEN_FOLLOWS: &str = "        if added && self.code_seen == Some(before) {";
 const WASM32_SH: &str = "scripts/ci/wasm32.sh";
 const FAST_MODEL_RS: &str = "crates/kome-testkit/src/fast.rs";
@@ -540,6 +540,14 @@ pub const RULES: &[Rule] = &[
             Keep { path: FAST_RS, needle: "        self.align(Some((kernel.instance(), generation)));\n        self.align_code(code);", why: "埋める操作も、コードの頁の変更の番号に合わせてから埋める", broken: "        self.align(Some((kernel.instance(), generation)));" },
             Keep { path: FAST_RS, needle: "        if added {\n            self.changes = changes;\n        }", why: "頁を新しく加えたら変更の番号を進める", broken: "        let _ = changes;" },
             Keep { path: FAST_RS, needle: "fn a_table_notices_code_pages_added_through_another_table() {", why: "別の表を通して加えたコードの頁へ、bar_writes を呼ばない表からも書けない", broken: "fn code_pages_added() {" },
+            Keep { path: FAST_RS, needle: "        let now = (code.set, code.changes());", why: "表は集まりの識別と変更の番号の組で比べる。番号だけでは、同じ番号の別の集まりへの差し替えに気づかない (レビュー 3d324ba §2)", broken: "        let now = (self.code_seen.map_or(code.set, |seen| seen.0), code.changes());" },
+            Keep { path: FAST_RS, needle: "        let before = (code.set, code.changes());", why: "コードを変換した表が番号を進めてよいのは、同じ集まりの直前の番号に合っていたときだけ", broken: "        let before = (self.code_seen.map_or(code.set, |seen| seen.0), code.changes());" },
+            Keep { path: FAST_RS, needle: "    pub fn code_pages(&mut self, granule: PageSize) -> Result<CodePages, Error> {", why: "コードの頁の集まりはカーネルだけが発行し、二つの集まりが同じ識別を持たない", broken: "    pub fn code_pages(granule: PageSize) -> CodePages {" },
+            Keep { path: FAST_RS, needle: "    pub fn clear(&mut self) {\n        self.pages.clear();\n    }", why: "全てのコードを捨てるときは作り直さずに空にし、識別と番号を続ける", broken: "    pub fn clear(&mut self) {\n        self.pages.clear();\n        self.changes = 0;\n    }" },
+            Keep { path: FAST_RS, needle: "fn a_table_notices_a_code_set_swapped_for_another_with_the_same_change_number() {", why: "同じ番号の別の集まりへ差し替えても、知らせ忘れた表から書けない", broken: "fn code_set_swapped() {" },
+            Keep { path: "lean/Kome/Tlb.lean", needle: "  if s.seen p = some (s.set, s.changes) then s", why: "Lean のモデルも、集まりと回数の組で合っているかを決める (実装と照合する)", broken: "  if (s.seen p).map Prod.snd = some s.changes then s" },
+            Keep { path: "lean/Kome/Tlb.lean", needle: "  | .replaceCode => { s with code := fun _ => false, set := s.set + 1, changes := 0 }", why: "Lean のモデルが、回数を 0 から数え直す新しい集まりへの差し替えを持つ", broken: "  | .replaceCode => { s with code := fun _ => false }" },
+            Keep { path: "crates/kome-testkit/tests/lean.rs", needle: "                self.code = self.kernel.code_pages(page_size()).unwrap();", why: "実装との照合が、集まりの差し替えを操作の列に含む", broken: "                self.code.clear();" },
             Keep { path: "lean/Kome/Tlb.lean", needle: "  | .fill p page write => fill slots (alignCode s p) p page write", why: "Lean のモデルも、埋める前に表をコードの頁を加えた回数に合わせる (実装と照合する。2026-12-03 の CI で、合わせないモデルが実装と食い違った)", broken: "  | .fill p page write => fill slots s p page write" },
             Keep { path: "lean/Kome/Tlb.lean", needle: "        changes := if s.code v.spot = false then s.changes + 1 else s.changes", why: "Lean のモデルが、新しく加えたコードの頁で回数を進める", broken: "        changes := s.changes" },
         ],
@@ -3646,8 +3654,9 @@ fn channel_model(repo: &Repo, report: &mut Report) {
     }
 }
 
-const QUIET_OPS: [&str; 27] = [
+const QUIET_OPS: [&str; 28] = [
     "grant",
+    "code_pages",
     "set_quota",
     "grant_thread",
     "preempt_thread",

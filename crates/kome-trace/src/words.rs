@@ -358,6 +358,7 @@ pub(crate) fn write_input(tables: &Tables, input: &Input<'_>) -> Option<String> 
         Input::Receive(receiver, through, buffer) => {
             format!("Receive {} {} {}", process(*receiver)?, channel(*through)?, buffer.len())
         }
+        Input::CodePages(granule) => format!("CodePages {}", granule.bytes()),
         Input::PollEffect => "PollEffect".to_owned(),
     })
 }
@@ -905,6 +906,11 @@ pub(crate) fn apply_input(
             let result = kernel.apply(Input::Receive(process, channel, &mut buffer));
             received = crate::received(&result, &buffer).map(<[u8]>::to_vec);
             result
+        }
+        "CodePages" => {
+            let granule = PageSize::new(w.number()?).ok_or("ページの大きさではない")?;
+            w.end()?;
+            kernel.apply(Input::CodePages(granule))
         }
         "PollEffect" => {
             w.end()?;

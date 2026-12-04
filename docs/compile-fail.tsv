@@ -1,9 +1,10 @@
 # compile_fail 試験の数 (ファイルごと)。kome-lint の compile-fail-kept が照合する。
+crates/kome-host-std/src/lib.rs	3
 crates/kome/src/addr.rs	3
+crates/kome/src/exec.rs	4
+crates/kome/src/fast.rs	1
 crates/kome/src/id.rs	2
 crates/kome/src/kernel.rs	2
+crates/kome/src/object.rs	1
 crates/kome/src/sched.rs	3
 crates/kome/src/time.rs	2
-crates/kome/src/exec.rs	4
-crates/kome/src/object.rs	1
-crates/kome-host-std/src/lib.rs	3

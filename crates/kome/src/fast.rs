@@ -55,7 +55,7 @@
 
 use crate::addr::{Access, BackingOffset, GuestAddr, GuestRange, PageSize};
 use crate::backend::{Contents, MapChange, SpaceObserver};
-use crate::error::{Error, Invariant, Refusal};
+use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{BackingId, ProcessId};
 use crate::io::HostError;
 use crate::kernel::{InstanceId, Kernel};
@@ -583,27 +583,75 @@ fn insert_sorted(list: &mut List<BackingPage>, page: BackingPage) -> Result<bool
 /// 頁の大きさ (粒度) を一つ持つ。この集まりと一緒に使う表 ([`SoftTlb`]) は、頁の大きさがこの粒度と
 /// 同じでなければ何も載せない ([`SoftTlb::fill`] が [`NotFast::Slow`] を返す)。
 ///
-/// 頁を加えた回数 (変更の番号) を持つ。表は最後に合わせた番号を覚え、[`SoftTlb::sync`] と
-/// [`SoftTlb::fill`] が番号の違いに気づくと、全ての項目の書き込みの側を空ける。他の表へ
-/// [`SoftTlb::bar_writes`] を呼び忘れても、次に合わせたときに変換済みのコードの頁へは書けなくなる
-/// (自前レビュー 538391c S5)。
+/// 集まりの識別と、頁を加えた回数 (変更の番号) を持つ。表は最後に合わせた識別と番号を覚え、
+/// [`SoftTlb::sync`] と [`SoftTlb::fill`] がどちらかの違いに気づくと、全ての項目の書き込みの側を空ける。
+/// 他の表へ [`SoftTlb::bar_writes`] を呼び忘れても、次に合わせたときに変換済みのコードの頁へは書けなくなる
+/// (自前レビュー 538391c S5)。番号だけを比べると、別の集まりへ差し替えて同じ番号まで頁を加えたことを
+/// 見分けられない (レビュー 3d324ba §2)。集まりは [`Kernel::code_pages`] だけが作り、識別は発行した
+/// 実行インスタンスとその中の通し番号なので、二つの集まりが同じ識別を持つことはない。全てのコードを
+/// 捨てるときは、作り直さずに [`CodePages::clear`] で空にする (識別と番号は続く)。
+///
+/// 外から作れないことは、次の試験が確かめる。
+///
+/// ```compile_fail
+/// let _ = kome::CodePages::new(kome::PageSize::new(4096).unwrap());
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct CodePages {
     granule: PageSize,
     pages: List<BackingPage>,
+    /// 集まりの識別。
+    set: CodeSet,
     /// 頁を加えた回数。
     changes: u64,
 }
 
-impl CodePages {
-    /// 粒度 `granule` の、空の集まり。
+/// コードの頁の集まりの識別: 発行した実行インスタンスと、その中の通し番号 ([`Kernel::code_pages`])。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodeSet {
+    instance: InstanceId,
+    serial: u64,
+}
+
+impl Kernel {
+    /// 粒度 `granule` の、空のコードの頁の集まりを作る。集まりは、それまでに発行したどの集まりとも違う
+    /// 識別を持つ (表は、合わせた集まりと違う集まりを渡されたことに気づく。レビュー 3d324ba §2)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 粒度 `granule` の空の集まり @test(a_page_holding_translated_code_is_never_written_through_the_table)
-    #[must_use]
-    pub const fn new(granule: PageSize) -> CodePages {
-        CodePages { granule, pages: List::new(), changes: 0 }
+    /// - 拒む: 発行した数が `u64` で表せなくなれば `Exhausted(Identifiers)` @test(a_table_notices_a_code_set_swapped_for_another_with_the_same_change_number)
+    /// - 後: 粒度 `granule` の空の集まり。識別は、この実行インスタンスと、それまでに発行した数より一つ大きい通し番号 @test(a_table_notices_a_code_set_swapped_for_another_with_the_same_change_number)
+    /// - 変える: self.code_sets
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
+    /// - 順序: なし
+    /// - 不変: 二つの集まりが同じ識別を持たない @inv(MEM-4)
+    pub fn code_pages(&mut self, granule: PageSize) -> Result<CodePages, Error> {
+        let serial = self.code_sets.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
+        self.code_sets = serial;
+        Ok(CodePages { granule, pages: List::new(), set: CodeSet { instance: self.instance(), serial }, changes: 0 })
+    }
+}
+
+impl CodePages {
+    /// Kani の証明だけが、識別を問わない集まりを作る (頁の区切り方だけを示す)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 粒度 `granule` の空の集まり @kani(a_code_page_is_the_one_granule_that_holds_the_byte)
+    #[cfg(kani)]
+    pub(crate) const fn of(granule: PageSize) -> CodePages {
+        CodePages { granule, pages: List::new(), set: CodeSet { instance: InstanceId::new(1), serial: 0 }, changes: 0 }
+    }
+
+    /// 全ての頁を外す (全てのコードを捨てた後)。集まりを作り直さないので、識別と変更の番号は続き、表の
+    /// 覚えた番号と合わなくなることはない (外すだけで、書き込みの側を空ける必要は無い)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 頁が一つも無く、識別と変更の番号は変わらない。確保しない @test(clearing_code_pages_keeps_their_identity_and_change_number)
+    /// - 変える: self.pages
+    pub fn clear(&mut self) {
+        self.pages.clear();
     }
 
     /// 頁の大きさ (粒度)。
@@ -758,8 +806,8 @@ pub struct SoftTlb<W: TlbWord> {
     /// 項目が合っているアドレス空間: 実行インスタンスと世代。分からなければ `None` (項目は空)。
     /// 通知の世代が続いていなければ、通知を取りこぼしたので全てを空にする (レビュー 38ccff8 §B)。
     seen: Option<(InstanceId, MapGen)>,
-    /// 書き込みの側が合っているコードの頁の変更の番号 ([`CodePages::changes`])。分からなければ `None`。
-    code_seen: Option<u64>,
+    /// 書き込みの側が合っているコードの頁の集まりの識別と変更の番号 ([`CodePages::changes`])。分からなければ `None`。
+    code_seen: Option<(CodeSet, u64)>,
 }
 
 impl<W: TlbWord> SoftTlb<W> {
@@ -939,13 +987,13 @@ impl<W: TlbWord> SoftTlb<W> {
         let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;
         let span = kernel.translate(self.process, one, Access::Execute).map_err(NotFast::Kernel)?.map_err(NotFast::Fault)?;
         let page = code.page_of(span.backing(), span.offset());
-        let before = code.changes();
+        let before = (code.set, code.changes());
         let added = code.protect(page).map_err(NotFast::Kernel)?;
         self.bar_writes(page);
-        // この表が直前の番号に合っていたなら、増えたのは今加えた頁だけで、それは空けた。合っていなければ、
+        // この表が直前の集まりと番号に合っていたなら、増えたのは今加えた頁だけで、それは空けた。合っていなければ、
         // 次に合わせるときに全ての書き込みの側を空ける。
         if added && self.code_seen == Some(before) {
-            self.code_seen = Some(code.changes());
+            self.code_seen = Some((code.set, code.changes()));
         }
         Ok(page)
     }
@@ -1010,11 +1058,12 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 後: 番号が覚えたものと違えば全ての項目の書き込みの側が当たらない。どちらも番号を覚える @test(a_table_notices_code_pages_added_through_another_table)
     /// - 変える: self.entries, self.code_seen
     fn align_code(&mut self, code: &CodePages) {
-        if self.code_seen != Some(code.changes()) {
+        let now = (code.set, code.changes());
+        if self.code_seen != Some(now) {
             for entry in self.entries.iter_mut() {
                 entry.write = W::NEVER;
             }
-            self.code_seen = Some(code.changes());
+            self.code_seen = Some(now);
         }
     }
 
@@ -1238,7 +1287,7 @@ mod tests {
     #[test]
     fn a_filled_page_is_hit_with_the_position_of_the_reference_path() {
         let (mut kernel, process, backing, layout) = world();
-        let code = CodePages::new(page());
+        let code = kernel.code_pages(page()).unwrap();
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 4).unwrap();
         assert_eq!((tlb.process(), tlb.page(), tlb.entries().len()), (process, page(), 4));
         // 実体の 2 頁めから 2 頁ぶんを、0x7000 へ読み書きできるように見せる。
@@ -1270,7 +1319,7 @@ mod tests {
     #[test]
     fn a_table_that_missed_a_change_empties_itself_before_it_is_used() {
         let (mut kernel, process, backing, layout) = world();
-        let code = CodePages::new(page());
+        let code = kernel.code_pages(page()).unwrap();
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 4).unwrap();
         map_observed(&mut kernel, &mut tlb, process, range(0x7000, 3 * PAGE), backed(backing, PAGE), Prot::READ_WRITE).unwrap();
         let addr = GuestAddr::new(0x8123);
@@ -1340,7 +1389,7 @@ mod tests {
         let backing = kernel.create_backing(process, 8 * PAGE).unwrap();
         let mut layout = LinearLayout::new(16 * PAGE, page());
         assert_eq!(layout.place(backing, 8 * PAGE), Ok(LinearOffset::new(0)));
-        let code = CodePages::new(page());
+        let code = kernel.code_pages(page()).unwrap();
         // 頁の番号が 32 ビットを超える番地。2^44 は、レビューで Wasm32 の上で項目 7 に入った番地。
         for base in [1u64 << 44, (1u64 << 32) * PAGE + 3 * PAGE, (1u64 << 47) - 8 * PAGE, 0x7000] {
             let mut tlb: SoftTlb<u64> = SoftTlb::new(process, page(), 8).unwrap();
@@ -1367,7 +1416,7 @@ mod tests {
     #[test]
     fn a_fill_fails_exactly_as_the_reference_path_does() {
         let (mut kernel, process, backing, layout) = world();
-        let code = CodePages::new(page());
+        let code = kernel.code_pages(page()).unwrap();
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
         map_observed(&mut kernel, &mut tlb, process, range(0x1000, PAGE), backed(backing, 0), Prot::READ).unwrap();
         map_observed(&mut kernel, &mut tlb, process, range(0x2000, PAGE), MapSource::Reserved, Prot::NONE).unwrap();
@@ -1393,13 +1442,14 @@ mod tests {
         kernel.exit_process(process, crate::process::ExitCode::new(0)).unwrap();
         while kernel.poll_effect().is_some() {}
         assert!(matches!(gone.fill(&kernel, &layout, &code, GuestAddr::new(0x1010), Access::Read), Err(NotFast::Kernel(Error::Stale(_)))));
-        assert!(matches!(gone.protect_code(&kernel, &mut CodePages::new(page()), GuestAddr::new(0x1010)), Err(NotFast::Kernel(Error::Stale(_)))));
+        let mut spare = kernel.code_pages(page()).unwrap();
+        assert!(matches!(gone.protect_code(&kernel, &mut spare, GuestAddr::new(0x1010)), Err(NotFast::Kernel(Error::Stale(_)))));
     }
 
     #[test]
     fn what_the_table_cannot_hold_goes_to_the_slow_path() {
         let (mut kernel, process, backing, mut layout) = world();
-        let code = CodePages::new(page());
+        let code = kernel.code_pages(page()).unwrap();
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
         // 線形領域に置いていない実体。
         let loose = kernel.create_backing(process, PAGE).unwrap();
@@ -1432,7 +1482,7 @@ mod tests {
         // 表の頁がプロセスの頁より大きいとき、頁の全体が一つのマッピングの中に無ければ載せない
         // (前半だけ、後半だけ)。全体が一つのマッピングの中にあれば、同じ粒度のコードの頁と使うときに載る。
         let mut big: SoftTlb<u32> = SoftTlb::new(process, PageSize::new(2 * PAGE).unwrap(), 8).unwrap();
-        let code = CodePages::new(PageSize::new(2 * PAGE).unwrap());
+        let code = kernel.code_pages(PageSize::new(2 * PAGE).unwrap()).unwrap();
         map_observed(&mut kernel, &mut big, process, range(0x10000, PAGE), backed(backing, 0), Prot::READ).unwrap();
         map_observed(&mut kernel, &mut big, process, range(0x13000, PAGE), backed(backing, PAGE), Prot::READ).unwrap();
         map_observed(&mut kernel, &mut big, process, range(0x14000, 2 * PAGE), backed(backing, 2 * PAGE), Prot::READ).unwrap();
@@ -1450,7 +1500,7 @@ mod tests {
     #[test]
     fn a_change_of_the_address_space_empties_exactly_the_pages_it_covers() {
         let (mut kernel, process, backing, layout) = world();
-        let code = CodePages::new(page());
+        let code = kernel.code_pages(page()).unwrap();
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
         map_observed(&mut kernel, &mut tlb, process, range(0x1000, 4 * PAGE), backed(backing, 0), Prot::READ_WRITE).unwrap();
         let pages = [0x1000u64, 0x2000, 0x3000, 0x4000];
@@ -1493,7 +1543,7 @@ mod tests {
     #[test]
     fn a_page_holding_translated_code_is_never_written_through_the_table() {
         let (mut kernel, process, backing, layout) = world();
-        let mut code = CodePages::new(page());
+        let mut code = kernel.code_pages(page()).unwrap();
         assert_eq!((code.len(), code.is_empty()), (0, true));
         let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
         // 同じ実体の頁を、実行できる範囲 (0x1000) と書ける範囲 (0x5000) の二か所に見せる。
@@ -1532,16 +1582,33 @@ mod tests {
     /// 自前レビュー 538391c S5 の再現例: 別のプロセスの表を通してコードの頁を加え、書いている側の表に
     /// `bar_writes` を呼び忘れると、その表は変換済みのコードの頁へ速い経路で書けた (`sync` は合っていると答えた)。
     /// 表はコードの頁の変更の番号を覚え、合わせるときに番号が違えば書き込みの側を全て空ける。
-    #[test]
-    fn a_table_notices_code_pages_added_through_another_table() {
+    /// 書く側と実行する側の二つのプロセスと表。書く側は 0x5000 から実体の頁 1 と 2 を書け、実行する側は
+    /// 0x1000 から同じ頁を `run` 頁ぶん実行できる。
+    struct TwoTables {
+        kernel: Kernel,
+        writer: ProcessId,
+        runner: ProcessId,
+        backing: BackingId,
+        layout: LinearLayout,
+        written: SoftTlb<u32>,
+        running: SoftTlb<u32>,
+    }
+
+    fn two_tables(run: u64) -> TwoTables {
         let (mut kernel, writer, backing, layout) = world();
         let (runner, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
         kernel.retain_backing(runner, backing).unwrap();
-        let mut code = CodePages::new(page());
         let mut written: SoftTlb<u32> = SoftTlb::new(writer, page(), 8).unwrap();
         let mut running: SoftTlb<u32> = SoftTlb::new(runner, page(), 8).unwrap();
         map_observed(&mut kernel, &mut written, writer, range(0x5000, 2 * PAGE), backed(backing, PAGE), Prot::READ_WRITE).unwrap();
-        map_observed(&mut kernel, &mut running, runner, range(0x1000, PAGE), backed(backing, PAGE), Prot::READ_EXECUTE).unwrap();
+        map_observed(&mut kernel, &mut running, runner, range(0x1000, run * PAGE), backed(backing, PAGE), Prot::READ_EXECUTE).unwrap();
+        TwoTables { kernel, writer, runner, backing, layout, written, running }
+    }
+
+    #[test]
+    fn a_table_notices_code_pages_added_through_another_table() {
+        let TwoTables { mut kernel, writer, runner, backing, layout, mut written, mut running } = two_tables(1);
+        let mut code = kernel.code_pages(page()).unwrap();
         let code_addr = GuestAddr::new(0x5010);
         let neighbour = GuestAddr::new(0x6010);
         written.fill(&kernel, &layout, &code, code_addr, Access::Write).unwrap();
@@ -1578,6 +1645,77 @@ mod tests {
         assert_eq!((code.holds(fresh), code.changes()), (false, u64::MAX));
     }
 
+    /// レビュー 3d324ba §2 の再現例: 旧い集まりに頁 B を加えて番号を 1 にし、別の表に頁 A の書き込みの項目を
+    /// 残す。全てのコードを捨てて集まりを作り直し、新しい集まりに頁 A を加えて番号が再び 1 になる。番号だけを
+    /// 比べると、書き込みの側の表は差し替えに気づかず、A へ速い経路で書けた。識別も比べるので、合わせた時に
+    /// 書き込みの側を空ける。同じ集まりを空にして A を加える形と、差し替えで表を空にする形も同じく書けない。
+    #[test]
+    fn a_table_notices_a_code_set_swapped_for_another_with_the_same_change_number() {
+        let setup = || {
+            // writer は実体の頁 1 と 2 (A と B) を書ける。runner は同じ二頁を実行できる。
+            let TwoTables { mut kernel, layout, mut written, mut running, .. } = two_tables(2);
+            let mut old = kernel.code_pages(page()).unwrap();
+            // 旧い集まりに B を加える (番号 1)。writer には知らせず、writer は合わせてから A を書ける項目を持つ。
+            running.protect_code(&kernel, &mut old, GuestAddr::new(0x2000)).unwrap();
+            assert_eq!(old.changes(), 1);
+            written.sync(&kernel, &old);
+            written.fill(&kernel, &layout, &old, GuestAddr::new(0x5010), Access::Write).unwrap();
+            assert!(written.probe(GuestAddr::new(0x5010), Access::Write).is_some());
+            (kernel, written, running, old)
+        };
+        let a = GuestAddr::new(0x5010);
+        // 差し替え: 新しい集まりに A を加え、番号は再び 1。writer には知らせない。
+        let (mut kernel, mut written, mut running, old) = setup();
+        let mut fresh = kernel.code_pages(page()).unwrap();
+        assert_ne!(fresh.set, old.set);
+        running.protect_code(&kernel, &mut fresh, GuestAddr::new(0x1000)).unwrap();
+        assert_eq!(fresh.changes(), old.changes());
+        written.sync(&kernel, &fresh);
+        assert_eq!(written.probe(a, Access::Write), None, "差し替えた集まりに加えた頁へ、速い経路で書けた");
+        assert!(written.probe(a, Access::Read).is_some());
+        // 同じ集まりを空にして A を加える: 番号は 2 に進み、writer は気づく。
+        let (kernel, mut written, mut running, mut same) = setup();
+        let set = same.set;
+        same.clear();
+        assert_eq!((same.len(), same.changes(), same.set), (0, 1, set));
+        running.protect_code(&kernel, &mut same, GuestAddr::new(0x1000)).unwrap();
+        assert_eq!(same.changes(), 2);
+        written.sync(&kernel, &same);
+        assert_eq!(written.probe(a, Access::Write), None);
+        // 発行した数が溢れるなら、何も変えずに拒む。
+        let (mut kernel, ..) = setup();
+        kernel.code_sets = u64::MAX;
+        assert_eq!(kernel.code_pages(page()).err(), Some(Error::Exhausted(Resource::Identifiers)));
+        assert_eq!(kernel.code_sets, u64::MAX);
+        // 写しから復元した状態が発行する集まりは、元の状態が同じ番号で発行したものと識別が違う。
+        let (mut kernel, ..) = setup();
+        let mut restored = kernel.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
+        let (mine, theirs) = (kernel.code_pages(page()).unwrap(), restored.code_pages(page()).unwrap());
+        assert_eq!((mine.set.serial, theirs.set.serial), (2, 2));
+        assert_ne!(mine.set, theirs.set);
+    }
+
+    /// 集まりを空にしても識別と番号は続くので、合わせた表は書き込みの側を空けない (空けなくても、コードの頁が
+    /// 減っただけなので書いてよい頁が増えるだけである)。
+    #[test]
+    fn clearing_code_pages_keeps_their_identity_and_change_number() {
+        let (mut kernel, writer, backing, layout) = world();
+        let mut code = kernel.code_pages(page()).unwrap();
+        let mut tlb: SoftTlb<u32> = SoftTlb::new(writer, page(), 8).unwrap();
+        map_observed(&mut kernel, &mut tlb, writer, range(0x5000, 2 * PAGE), backed(backing, PAGE), Prot::READ_WRITE).unwrap();
+        code.protect(code.page_of(backing, BackingOffset::new(PAGE))).unwrap();
+        tlb.fill(&kernel, &layout, &code, GuestAddr::new(0x6010), Access::Write).unwrap();
+        let (set, changes) = (code.set, code.changes());
+        code.clear();
+        assert!(code.is_empty());
+        assert_eq!((code.set, code.changes()), (set, changes));
+        assert!(!tlb.sync(&kernel, &code));
+        assert!(tlb.probe(GuestAddr::new(0x6010), Access::Write).is_some());
+        // 空にした頁は、また速い経路で書ける。
+        tlb.fill(&kernel, &layout, &code, GuestAddr::new(0x5010), Access::Write).unwrap();
+        assert!(tlb.probe(GuestAddr::new(0x5010), Access::Write).is_some());
+    }
+
     /// レビュー K2 の再現例: 頁の大きさが違う二つのプロセスが、同じ実体の同じバイトを見せる。
     /// 4 KiB の側でコードを変換した後も、8 KiB の表から速い経路で書けた (頁の区切りが違うので、
     /// コードの頁と表の頁が一致しなかった)。表の頁の大きさがコードの粒度と違えば、何も載せない。
@@ -1587,7 +1725,7 @@ mod tests {
         let big = PageSize::new(2 * PAGE).unwrap();
         let (b, _) = kernel.create_process(AddrWidth::Bits32, big).unwrap();
         kernel.retain_backing(b, backing).unwrap();
-        let mut code = CodePages::new(page());
+        let mut code = kernel.code_pages(page()).unwrap();
         assert_eq!(code.granule(), page());
         let mut small: SoftTlb<u32> = SoftTlb::new(a, page(), 8).unwrap();
         let mut large: SoftTlb<u32> = SoftTlb::new(b, big, 8).unwrap();
@@ -1618,8 +1756,8 @@ mod tests {
     fn code_pages_refuse_a_page_of_another_granule() {
         let (mut kernel, a, backing, layout) = world();
         let big = PageSize::new(2 * PAGE).unwrap();
-        let mut small_code = CodePages::new(page());
-        let mut big_code = CodePages::new(big);
+        let mut small_code = kernel.code_pages(page()).unwrap();
+        let mut big_code = kernel.code_pages(big).unwrap();
         let mut small: SoftTlb<u32> = SoftTlb::new(a, page(), 8).unwrap();
         map_observed(&mut kernel, &mut small, a, range(0x1000, PAGE), backed(backing, 3 * PAGE), Prot::READ_EXECUTE).unwrap();
         // 実体の 0x3000 の 4 KiB の頁。
@@ -1639,7 +1777,7 @@ mod tests {
         assert!(big_code.holds(four));
         // 8 KiB の表: 実体の 0x2000 から 8 KiB を書けるように載せてから、4 KiB の頁で書き込みを止める。
         let mut large: SoftTlb<u32> = SoftTlb::new(a, big, 8).unwrap();
-        let empty = CodePages::new(big);
+        let empty = kernel.code_pages(big).unwrap();
         map_observed(&mut kernel, &mut large, a, range(0x8000, 2 * PAGE), backed(backing, 2 * PAGE), Prot::READ_WRITE).unwrap();
         large.fill(&kernel, &layout, &empty, GuestAddr::new(0x8010), Access::Write).unwrap();
         assert!(large.probe(GuestAddr::new(0x9010), Access::Write).is_some());
@@ -1654,7 +1792,7 @@ mod tests {
     fn a_page_off_the_granule_is_not_held_by_the_table() {
         let (mut kernel, a, backing, layout) = world();
         let big = PageSize::new(2 * PAGE).unwrap();
-        let code = CodePages::new(big);
+        let code = kernel.code_pages(big).unwrap();
         let mut tlb: SoftTlb<u32> = SoftTlb::new(a, big, 8).unwrap();
         // ゲストの 0x8000 から 8 KiB を、実体の 0x1000 から見せる (4 KiB には揃っているが 8 KiB には揃っていない)。
         map_observed(&mut kernel, &mut tlb, a, range(0x8000, 2 * PAGE), backed(backing, PAGE), Prot::READ_WRITE).unwrap();

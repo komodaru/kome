@@ -159,6 +159,7 @@ const OPS: &[(&str, Alloc, Op)] = &[
     ("advance (期限と待機の期限を越える)", Alloc::Never, |w| w.k.advance(Instant::from_nanos(200)).map(|_| ())),
     ("arm_timer", Alloc::Never, |w| w.k.arm_timer(w.timer, Instant::from_nanos(9), None)),
     ("cancel_io", Alloc::Never, |w| w.k.cancel_io(w.issued).map(|_| ())),
+    ("code_pages", Alloc::Never, |w| w.k.code_pages(page()).map(|_| ())),
     ("complete", Alloc::Never, |w| w.k.complete(Completion::new(w.k.instance(), CompletionKind::Io { io: w.issued, outcome: DONE })).map(|_| ())),
     ("continue_thread", Alloc::Never, |w| w.k.continue_thread(w.serviced)),
     ("create_backing", Alloc::May, |w| w.k.create_backing(w.q, 0x1000).map(|_| ())),

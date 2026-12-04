@@ -6,6 +6,9 @@
 //! - 置いた実体の位置と長さ (`placed`)。空きを先頭から探す規則を、ここでもう一度書いている。
 //! - 変換したコードの元になった頁 (`translated`)。
 //! - プロセスごとの、速い経路で書けるようにした頁 (`writable`) と、実際に書いた頁 (`wrote`)。
+//! - コードを変換したことを知らされていない表 (`behind`)。実行器は実行を始める前に表を合わせる
+//!   ([`SoftTlb::sync`]) ので、ここでも使う前と比べる前に合わせる。知らせ忘れと、集まりを空にする・
+//!   作り直すことを組み合わせても、合わせた後は変換したコードの頁へ書けない (レビュー 3d324ba §2)。
 //!
 //! 確かめること (操作のたび、全てのプロセスの全ての頁について):
 //!
@@ -60,6 +63,17 @@ pub struct Fast {
     translated: BTreeMap<Spot, BackingPage>,
     writable: BTreeMap<ProcessId, BTreeSet<Spot>>,
     wrote: BTreeMap<ProcessId, BTreeSet<Spot>>,
+    /// コードを変換したことを [`SoftTlb::bar_writes`] で知らされていない表のプロセス。
+    behind: BTreeSet<ProcessId>,
+}
+
+/// 全てのコードを捨てるやり方。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Discard {
+    /// 同じ集まりを空にする ([`CodePages::clear`])。
+    Clear,
+    /// カーネルが新しく発行した集まり ([`Kernel::code_pages`]) に差し替える。
+    Replace(CodePages),
 }
 
 fn told(kind: MemFaultKind) -> Expect {
@@ -71,20 +85,41 @@ fn told(kind: MemFaultKind) -> Expect {
 }
 
 impl Fast {
-    /// 頁の大きさ `page` (2 の冪) で作る。
-    pub fn new(page: u64) -> Result<Fast, String> {
+    /// 頁の大きさ `page` (2 の冪) で作る。コードの頁の集まり `code` は、カーネルが発行した粒度 `page` のもの。
+    pub fn new(page: u64, code: CodePages) -> Result<Fast, String> {
         let align = PageSize::new(page).ok_or("頁の大きさ")?;
+        if code.granule() != align || !code.is_empty() {
+            return Err("コードの頁の集まりの粒度が違うか、空でない".to_owned());
+        }
         Ok(Fast {
             page,
             layout: LinearLayout::new(ROOM.saturating_mul(page), align),
             tlbs: BTreeMap::new(),
-            code: CodePages::new(align),
+            code,
             wide: BTreeSet::new(),
             placed: BTreeMap::new(),
             translated: BTreeMap::new(),
             writable: BTreeMap::new(),
             wrote: BTreeMap::new(),
+            behind: BTreeSet::new(),
         })
+    }
+
+    /// 知らされていない表を、使う前に合わせる (実行器が実行を始める前に [`SoftTlb::sync`] を呼ぶのと同じ)。
+    fn catch_up_one(&mut self, kernel: &Kernel, process: ProcessId) {
+        if self.behind.remove(&process)
+            && let Some(tlb) = self.tlbs.get_mut(&process)
+        {
+            tlb.sync(kernel, &self.code);
+        }
+    }
+
+    /// 知らされていない全ての表を合わせる。比べる前に呼ぶ。
+    pub fn catch_up(&mut self, kernel: &Kernel) {
+        let behind: Vec<ProcessId> = self.behind.iter().copied().collect();
+        for process in behind {
+            self.catch_up_one(kernel, process);
+        }
     }
 
     fn spot(&self, backing: BackingId, offset: u64) -> Spot {
@@ -160,6 +195,7 @@ impl Fast {
     pub fn access(&mut self, kernel: &Kernel, process: ProcessId, addr: u64, writing: bool, expected: Expect) -> Result<Reached, String> {
         let access = if writing { Access::Write } else { Access::Read };
         let guest = GuestAddr::new(addr);
+        self.catch_up_one(kernel, process);
         let Some(tlb) = self.tlbs.get_mut(&process) else { return Err(format!("MEM-4: {process:?} の表が無い")) };
         if self.wide.contains(&process) {
             // 粒度の違う表には、何も載らない。失敗は基準の経路と同じ。
@@ -246,15 +282,21 @@ impl Fast {
     }
 
     /// `addr` のコードを変換する。モデルが実行を許す場所だけが通り、その頁は全ての表で書けなくなる。
-    /// 変換できたら `true`。
-    pub fn translate_code(&mut self, kernel: &Kernel, process: ProcessId, addr: u64, expected: Expect) -> Result<bool, String> {
+    /// `tell` なら他の表へ [`SoftTlb::bar_writes`] で知らせ、そうでなければ知らせない (他の表は、使う前に
+    /// 合わせるときに気づく)。変換できたら `true`。
+    pub fn translate_code(&mut self, kernel: &Kernel, process: ProcessId, addr: u64, expected: Expect, tell: bool) -> Result<bool, String> {
         let guest = GuestAddr::new(addr);
+        self.catch_up_one(kernel, process);
         let Some(tlb) = self.tlbs.get_mut(&process) else { return Err(format!("MEM-4: {process:?} の表が無い")) };
         match (tlb.protect_code(kernel, &mut self.code, guest), expected) {
             (Ok(page), Expect::Reaches(backing, offset)) if (page.backing(), page.offset().get()) == (backing, offset / self.page * self.page) => {
                 self.translated.insert((backing, page.offset().get()), page);
-                for other in self.tlbs.values_mut() {
-                    other.bar_writes(page);
+                for (other, tlb) in &mut self.tlbs {
+                    if tell {
+                        tlb.bar_writes(page);
+                    } else if *other != process {
+                        self.behind.insert(*other);
+                    }
                 }
                 if !self.code.holds(page) || self.code.len() != self.translated.len() {
                     return Err(format!("MEM-4: 変換した {page:?} がコードの頁に入っていない"));
@@ -278,9 +320,42 @@ impl Fast {
         Ok(true)
     }
 
+    /// 全てのコードを捨てる。`how` に従って、同じ集まりを空にするか新しい集まりに差し替える。どちらも表には
+    /// 知らせない (頁が減るだけなので、書き込みの側を空ける必要は無い)。差し替えた後に別の表を通して頁を
+    /// 加えても、知らされていない表は合わせるときに気づく (レビュー 3d324ba §2)。
+    /// コードの頁の粒度 (新しい集まりを発行するときに渡す)。
+    #[must_use]
+    pub fn granule(&self) -> PageSize {
+        self.code.granule()
+    }
+
+    pub fn discard_code(&mut self, how: Discard) -> Result<(), String> {
+        match how {
+            Discard::Clear => {
+                let changes = self.code.changes();
+                self.code.clear();
+                if self.code.changes() != changes {
+                    return Err("MEM-4: 空にした集まりの変更の番号が変わった".to_owned());
+                }
+            }
+            Discard::Replace(fresh) => {
+                if fresh.granule() != self.code.granule() || !fresh.is_empty() || fresh.changes() != 0 {
+                    return Err("MEM-4: 発行した集まりが空の同じ粒度でない".to_owned());
+                }
+                self.code = fresh;
+            }
+        }
+        self.translated.clear();
+        if !self.code.is_empty() {
+            return Err("MEM-4: 捨てた後のコードの頁が残っている".to_owned());
+        }
+        Ok(())
+    }
+
     /// `process` の「書かれた頁」を取り出す。速い経路で書けるようにした頁と同じでなければならず、
     /// 実際に書いた頁を全て含む。取り出した数を返す。
-    pub fn take_dirty(&mut self, process: ProcessId) -> Result<usize, String> {
+    pub fn take_dirty(&mut self, kernel: &Kernel, process: ProcessId) -> Result<usize, String> {
+        self.catch_up_one(kernel, process);
         let Some(tlb) = self.tlbs.get_mut(&process) else { return Err(format!("MEM-4: {process:?} の表が無い")) };
         let mut seen: BTreeSet<Spot> = BTreeSet::new();
         let mut count = 0usize;
@@ -356,7 +431,8 @@ mod tests {
         // 最初のプロセスが作る実体の ID を、World の初期値にも使う (すぐ置き換える)。
         let (seed, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(PAGE).unwrap()).unwrap();
         let backing = kernel.create_backing(seed, PAGE).unwrap();
-        let mut world = World { kernel, fast: Fast::new(PAGE).unwrap(), spaces: BTreeMap::new(), backing };
+        let fast = Fast::new(PAGE, kernel.code_pages(PageSize::new(PAGE).unwrap()).unwrap()).unwrap();
+        let mut world = World { kernel, fast, spaces: BTreeMap::new(), backing };
         let process = world.show();
         (world, process)
     }
@@ -393,10 +469,32 @@ mod tests {
         assert_eq!(w.fast.check(&w.spaces, 8), Ok(()));
         assert_eq!(w.fast.access(&w.kernel, second, PAGE + 8, true, reaches), Ok(Reached::Barred));
         // 書かれた頁として取り出されるのは、書けるようにした頁である。取り出した後は空になる。
-        assert_eq!((w.fast.take_dirty(second), w.fast.take_dirty(second), w.fast.take_dirty(first)), (Ok(1), Ok(0), Ok(0)));
+        assert_eq!((w.fast.take_dirty(&w.kernel, second), w.fast.take_dirty(&w.kernel, second), w.fast.take_dirty(&w.kernel, first)), (Ok(1), Ok(0), Ok(0)));
         // コードを捨てると、また書ける。
         assert_eq!((w.fast.release_code(0), w.fast.release_code(0)), (Ok(true), Ok(false)));
         assert_eq!(w.fast.access(&w.kernel, second, PAGE + 8, true, reaches), Ok(Reached::At(w.backing, 8)));
+    }
+
+    /// レビュー 3d324ba §2: 知らせ忘れた表は、使う前に合わせれば、作り直した集まりに加えた頁へも書けない。
+    /// 合わせなければ、モデルとの比較が誤りを見つける (比較が空回りしていない)。
+    #[test]
+    fn an_untold_table_catches_up_even_after_the_code_set_is_replaced() {
+        for replace in [false, true] {
+            let (mut w, first) = world();
+            let how = if replace { Discard::Replace(w.kernel.code_pages(w.fast.granule()).unwrap()) } else { Discard::Clear };
+            let second = w.show();
+            let reaches = Expect::Reaches(w.backing, 8);
+            // 実体の頁 1 のコードを変換し (知らせる)、二つめの表は頁 0 を書けるようにする。
+            assert_eq!(w.fast.translate_code(&w.kernel, first, 2 * PAGE, Expect::Reaches(w.backing, PAGE), true), Ok(true));
+            assert_eq!(w.fast.access(&w.kernel, second, PAGE + 8, true, reaches), Ok(Reached::At(w.backing, 8)));
+            // 全てのコードを捨て、頁 0 のコードを変換する。二つめの表には知らせない。
+            assert_eq!(w.fast.discard_code(how), Ok(()));
+            assert_eq!(w.fast.translate_code(&w.kernel, first, PAGE, reaches, false), Ok(true));
+            assert!(w.fast.check(&w.spaces, 8).is_err_and(|message| message.starts_with("MEM-4") && message.contains("コード")), "{replace}");
+            w.fast.catch_up(&w.kernel);
+            assert_eq!(w.fast.check(&w.spaces, 8), Ok(()), "{replace}");
+            assert_eq!(w.fast.access(&w.kernel, second, PAGE + 8, true, reaches), Ok(Reached::Barred), "{replace}");
+        }
     }
 
     #[test]

@@ -243,7 +243,8 @@ impl Tables {
             | Reply::Outcome(_)
             | Reply::Generation(_)
             | Reply::Sent(_)
-            | Reply::Received(_) => {}
+            | Reply::Received(_)
+            | Reply::CodePages(_) => {}
         }
     }
 }
@@ -481,7 +482,8 @@ fn keep(tables: &Tables, held: &mut Vec<Option<RunPermit>>, reply: Reply) {
         | Reply::Generation(_)
         | Reply::Channel(_)
         | Reply::Sent(_)
-        | Reply::Received(_) => return,
+        | Reply::Received(_)
+        | Reply::CodePages(_) => return,
     };
     let Some(at) = tables.permits.name(permit_key(&permit)) else { return };
     if held.len() <= at {

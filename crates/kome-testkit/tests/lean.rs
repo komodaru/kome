@@ -81,8 +81,9 @@ impl World {
         let backing = kernel.create_backing(keeper, SPOTS * PAGE).unwrap();
         let mut layout = LinearLayout::new(SPOTS * PAGE, page_size());
         layout.place(backing, SPOTS * PAGE).unwrap();
+        let code = kernel.code_pages(page_size()).unwrap();
         let mut world =
-            World { kernel, keeper, backing, layout, code: CodePages::new(page_size()), translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new() };
+            World { kernel, keeper, backing, layout, code, translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new() };
         for at in 0..PROCS {
             let (process, tlb) = world.fresh(at);
             world.processes.push(process);
@@ -142,10 +143,13 @@ impl World {
                     Err(NotFast::Kernel(error)) => panic!("fill が {error:?}"),
                 }
             }
-            Op::Translate { p, page } => match self.tlbs[p].protect_code(&self.kernel, &mut self.code, GuestAddr::new(page * PAGE + 1)) {
+            Op::Translate { p, page, tell } => match self.tlbs[p].protect_code(&self.kernel, &mut self.code, GuestAddr::new(page * PAGE + 1)) {
                 Ok(code_page) => {
-                    for tlb in &mut self.tlbs {
-                        tlb.bar_writes(code_page);
+                    // 知らせない表は、次の fill (合わせる) で気づく。
+                    if tell {
+                        for tlb in &mut self.tlbs {
+                            tlb.bar_writes(code_page);
+                        }
                     }
                     self.translated.insert(code_page.offset().get() / PAGE, code_page);
                     "translated".to_owned()
@@ -157,6 +161,16 @@ impl World {
                 if let Some(code_page) = self.translated.remove(&spot) {
                     assert!(self.code.release(code_page));
                 }
+                "done".to_owned()
+            }
+            Op::ClearCode => {
+                self.code.clear();
+                self.translated.clear();
+                "done".to_owned()
+            }
+            Op::ReplaceCode => {
+                self.code = self.kernel.code_pages(page_size()).unwrap();
+                self.translated.clear();
                 "done".to_owned()
             }
             Op::Take { p } => {
@@ -195,8 +209,10 @@ enum Op {
     Unmap { p: usize, first: u64, count: u64 },
     Protect { p: usize, first: u64, count: u64, prot: Flags },
     Fill { p: usize, page: u64, write: bool },
-    Translate { p: usize, page: u64 },
+    Translate { p: usize, page: u64, tell: bool },
     Release { spot: u64 },
+    ClearCode,
+    ReplaceCode,
     Take { p: usize },
     Flush { p: usize },
     Cleared { p: usize },
@@ -210,8 +226,10 @@ impl Op {
             Op::Unmap { p, first, count } => format!("unmap {p} {first} {count}"),
             Op::Protect { p, first, count, prot: (r, w, x) } => format!("protect {p} {first} {count} {} {} {}", bit(r), bit(w), bit(x)),
             Op::Fill { p, page, write } => format!("fill {p} {page} {}", bit(write)),
-            Op::Translate { p, page } => format!("translate {p} {page}"),
+            Op::Translate { p, page, tell } => format!("translate {p} {page} {}", bit(tell)),
             Op::Release { spot } => format!("release {spot}"),
+            Op::ClearCode => "clear-code".to_owned(),
+            Op::ReplaceCode => "replace-code".to_owned(),
             Op::Take { p } => format!("take {p}"),
             Op::Flush { p } => format!("flush {p}"),
             Op::Cleared { p } => format!("cleared {p}"),
@@ -226,7 +244,7 @@ fn ops(bytes: &[u8]) -> Vec<Op> {
     let mut out = Vec::new();
     // 一つの操作は、多くて 6 バイト使う。
     for _ in 0..bytes.len() / 6 {
-        let kind = next(20);
+        let kind = next(23);
         let p = usize::try_from(next(u64::try_from(PROCS).unwrap())).unwrap();
         let prot = |next: &mut dyn FnMut(u64) -> u64| {
             let bits = next(16);
@@ -247,10 +265,12 @@ fn ops(bytes: &[u8]) -> Vec<Op> {
                 Op::Protect { p, first: next(PAGES - count + 1), count, prot: prot(&mut next) }
             }
             7..=13 => Op::Fill { p, page: next(PAGES), write: next(2) == 1 },
-            14 | 15 => Op::Translate { p, page: next(PAGES) },
+            14 | 15 => Op::Translate { p, page: next(PAGES), tell: next(4) != 0 },
             16 => Op::Release { spot: next(SPOTS) },
             17 => Op::Take { p },
             18 => Op::Flush { p },
+            20 => Op::ClearCode,
+            21 => Op::ReplaceCode,
             _ if next(3) == 0 => Op::Cleared { p },
             _ => Op::Fill { p, page: next(PAGES), write: true },
         });

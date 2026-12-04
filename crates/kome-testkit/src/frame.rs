@@ -22,6 +22,7 @@ pub const FRAMES: &[Frame] = &[
     Frame { op: "advance", changes: &["now", "due", "seq", "timers", "threads", "objects", "effects"] },
     Frame { op: "arm_timer", changes: &["timers", "due", "threads", "seq"] },
     Frame { op: "cancel_io", changes: &["ios", "effects"] },
+    Frame { op: "code_pages", changes: &["code_sets"] },
     Frame { op: "complete", changes: &["ios", "processes", "objects", "effects"] },
     Frame { op: "continue_thread", changes: &["threads", "ready", "seq"] },
     Frame { op: "create_backing", changes: &["backings", "backing_bytes", "processes", "effects"] },
