@@ -296,6 +296,14 @@ fn crowded_timers(bench: &Bench) {
     let timer = must(k.create_timer(p, object));
     let mut now = 0u64;
     bench.measure("タイマを仕掛けて期限まで進める (遠い期限 4096 個)", || fire_next(&mut k, p, timer, object, &mut now));
+    let middle = parked[parked.len() / 2];
+    let mut flip = 0u64;
+    bench.measure("列の中ほどのタイマを仕掛け直す (遠い期限 4096 個)", || {
+        flip ^= 1;
+        must(k.arm_timer(middle, some(far.checked_add(kome::Duration::from_nanos(CROWD / 2 + flip * CROWD))), None))
+    });
+    // 最後に測る: まとめて進めると列の全体を並べ直すので、先に測ると、上の「列の中ほど」の測定の列の形が変わる
+    // (CI で、一つ前のコミットとの比が 1.5 倍になった)。
     // 遅れた周期タイマが 2 つあると、まとめて進めるために列の全体を一度見る。その手数は列の長さに比例し、
     // 過ぎた周期の数によらない (自前レビュー e1d5472 §P1)。
     let lagging = [0, 1].map(|_| must(k.create_timer(p, object)));
@@ -312,12 +320,6 @@ fn crowded_timers(bench: &Bench) {
         for timer in lagging {
             must(k.disarm_timer(timer));
         }
-    });
-    let middle = parked[parked.len() / 2];
-    let mut flip = 0u64;
-    bench.measure("列の中ほどのタイマを仕掛け直す (遠い期限 4096 個)", || {
-        flip ^= 1;
-        must(k.arm_timer(middle, some(far.checked_add(kome::Duration::from_nanos(CROWD / 2 + flip * CROWD))), None))
     });
 }
 
