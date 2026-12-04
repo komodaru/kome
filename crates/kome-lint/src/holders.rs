@@ -5,7 +5,7 @@
 //! `can_pin` か `can_notify` (どちらも `holds_object` で保持を確かめる) を通すか、そうした確かめを
 //! 済ませた関数を前提に持つ (`parcel_depart` は `parcel_sendable` の後にだけ呼ぶ)。
 //! 固定を足せるかの判定 `can_pin` と、数を変える `signal` と、読むだけの口 (`signal_count`、`backing_len`、
-//! `channel_queued`、`next_message_len`) は、保持の一覧の `require` (通信路は `require_end`) を呼ぶ
+//! `channel_queued`、`next_message_len`) は、保持の一覧の `require` (通信路のどちらかの端は `require_end`) を呼ぶ
 //! (自前レビュー e1d5472 §S2)。`Kernel` の公開の関数で資源の ID を引数に取るものは、名指す側の
 //! `ProcessId` か `ThreadId` も取る。
 //!

@@ -413,19 +413,17 @@ pub(crate) struct Process {
 }
 
 impl Process {
-    /// 通信路の端を保持しているか。`end` が `None` なら、どちらかの端。
+    /// 通信路のどちらかの端を保持しているか。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `end` の端 (`None` ならどちらの端も) を保持していなければ `Refused(NotHeld)` @test(reading_a_resource_needs_a_hold_like_naming_it)
-    /// - 後: 保持している
-    pub(crate) fn require_end(&self, channel: ChannelId, end: Option<End>) -> Result<(), Error> {
-        let held = match end {
-            Some(End::Send) => self.senders.count_of(channel),
-            Some(End::Receive) => self.receivers.count_of(channel),
-            None => self.senders.count_of(channel).saturating_add(self.receivers.count_of(channel)),
-        };
-        if held == 0 { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }
+    /// - 拒む: どちらの端も保持していなければ `Refused(NotHeld)` @test(reading_a_resource_needs_a_hold_like_naming_it)
+    /// - 後: どちらかの端を保持している
+    pub(crate) fn require_end(&self, channel: ChannelId) -> Result<(), Error> {
+        if self.senders.count_of(channel) == 0 {
+            self.receivers.require(channel)?;
+        }
+        Ok(())
     }
 }
 

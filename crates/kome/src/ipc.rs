@@ -596,7 +596,7 @@ impl Kernel {
     /// - 順序: なし
     pub fn channel_queued(&self, process: ProcessId, channel: ChannelId) -> Result<u64, Error> {
         let entry = self.channels.find(channel, &self.lineage)?;
-        self.processes.find(process, &self.lineage)?.require_end(channel, None)?;
+        self.processes.find(process, &self.lineage)?.require_end(channel)?;
         Ok(entry.queued())
     }
 
@@ -610,7 +610,7 @@ impl Kernel {
     /// - 順序: なし
     pub fn next_message_len(&self, process: ProcessId, channel: ChannelId) -> Result<Option<u64>, Error> {
         let entry = self.channels.find(channel, &self.lineage)?;
-        self.processes.find(process, &self.lineage)?.require_end(channel, Some(End::Receive))?;
+        self.processes.find(process, &self.lineage)?.receivers.require(channel)?;
         Ok(entry.next_len())
     }
 

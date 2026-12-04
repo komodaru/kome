@@ -778,7 +778,7 @@ pub const RULES: &[Rule] = &[
             |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_for_host(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.pin(object)\n    }\n}"),
             |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_quietly(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?.add_pin()\n    }\n}"),
             |repo| repo.edit(OBJECT_RS, |text| text.replacen("        let entry = self.objects.find(object, &self.lineage)?;\n        self.processes.find(process, &self.lineage)?.objects.require(object)?;\n        Ok(entry.count)", "        let entry = self.objects.find(object, &self.lineage)?;\n        self.processes.find(process, &self.lineage)?;\n        Ok(entry.count)", 1)),
-            |repo| repo.edit(IPC_RS, |text| text.replacen("?.require_end(channel, Some(End::Receive))?;", "?;", 1)),
+            |repo| repo.edit(IPC_RS, |text| text.replacen("?.receivers.require(channel)?;", "?;", 1)),
             |repo| repo.append(OBJECT_RS, "impl Kernel {\n    /// 上限。\n    pub fn signal_max(&self, object: ObjectId) -> Result<u64, Error> {\n        Ok(self.objects.find(object, &self.lineage)?.max)\n    }\n}"),
             |repo| repo.append(MEM_RS, "impl Kernel {\n    /// 実体を見せているか。\n    pub fn backing_shown(&self, backings: &[BackingId]) -> bool {\n        backings.is_empty()\n    }\n}"),
         ],
