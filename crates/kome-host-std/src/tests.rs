@@ -322,8 +322,8 @@ fn a_failing_stopped_is_final_for_every_worker() {
     }
 }
 
-/// 目安 1 の kome に、時計の時刻 (10) より前の別々の時刻へ一度きりのタイマを三つ設定したホスト。三つ目の値は通知先の資源。
-fn three_due_timers() -> Result<(Host<u32, FailOnce>, kome::ObjectId), String> {
+/// 目安 1 の kome に、時計の時刻 (10) より前の別々の時刻へ一度きりのタイマを三つ設定したホスト。二つ目の値はタイマを作ったプロセス、三つ目は通知先の資源。
+fn three_due_timers() -> Result<(Host<u32, FailOnce>, kome::ProcessId, kome::ObjectId), String> {
     let text = |error: Error| format!("{error:?}");
     let limits = Limits::DEFAULT.with_workers(1).with_advance_batch(core::num::NonZeroU32::MIN);
     let mut kernel = Kernel::new(InstanceId::new(1), limits).map_err(text)?;
@@ -334,19 +334,19 @@ fn three_due_timers() -> Result<(Host<u32, FailOnce>, kome::ObjectId), String> {
         let timer = kernel.create_timer(process, object).map_err(text)?;
         kernel.arm_timer(timer, Instant::from_nanos(at), None).map_err(text)?;
     }
-    Ok((Host::new(kernel, FailOnce::default(), Clock::manual(Instant::from_nanos(10))), object))
+    Ok((Host::new(kernel, FailOnce::default(), Clock::manual(Instant::from_nanos(10))), process, object))
 }
 
 /// 一度の settle は kome の目安の分の期限だけを処理し、残っていれば `more` を真で返す (錠を持つ時間が
 /// 期限の数によらない。レビュー 3d324ba §4)。残りは次の settle が続きから処理する。
 #[test]
 fn one_settle_fires_at_most_one_batch_of_deadlines() {
-    let (host, object) = three_due_timers().unwrap();
+    let (host, process, object) = three_due_timers().unwrap();
     let mut guard = host.inner.state.lock().unwrap();
     for (count, more) in [(1, true), (2, true), (3, false)] {
         let settled = host.settle(&mut guard).unwrap();
         assert_eq!((settled.changed, settled.more), (true, more));
-        assert_eq!(guard.kernel.signal_count(object), Ok(count));
+        assert_eq!(guard.kernel.signal_count(process, object), Ok(count));
     }
     assert_eq!((guard.kernel.now(), guard.kernel.next_deadline()), (Instant::from_nanos(10), None));
 }
@@ -355,10 +355,10 @@ fn one_settle_fires_at_most_one_batch_of_deadlines() {
 /// 抜かさない)。待っている入口は、三つの期限の一つ目だけを処理した状態を見る。最後は全て処理されている。
 #[test]
 fn settling_in_turns_lets_another_entry_take_the_lock_between_batches() {
-    let (host, object) = three_due_timers().unwrap();
+    let (host, process, object) = three_due_timers().unwrap();
     let guard = host.admit(host.lock(host.arrive())).unwrap();
     let other = host.clone();
-    let seen = thread::spawn(move || other.with(|state| state.kernel.signal_count(object)));
+    let seen = thread::spawn(move || other.with(|state| state.kernel.signal_count(process, object)));
     // 別の入口が錠を待ち始めるまで待つ (時間で順序を推し量らない)。
     while host.inner.turnstile.queued.load(crate::Ordering::SeqCst) == 0 {
         thread::yield_now();
@@ -366,7 +366,7 @@ fn settling_in_turns_lets_another_entry_take_the_lock_between_batches() {
     let before = guard.kernel.next_deadline();
     let (guard, settled) = host.settle_in_turns(guard, before).unwrap();
     assert_eq!(settled, Ok(true));
-    assert_eq!(guard.kernel.signal_count(object), Ok(3));
+    assert_eq!(guard.kernel.signal_count(process, object), Ok(3));
     drop(guard);
     // 待っていた入口は一つ目の区切りで入った。そこで settle を続けたので、見たのは自分の settle の前の数。
     assert_eq!(seen.join().unwrap(), Ok(Ok(1)));

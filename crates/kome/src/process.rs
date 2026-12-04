@@ -10,7 +10,7 @@
 use crate::addr::{AddrWidth, PageSize};
 use crate::effect::Effect;
 use crate::error::{Error, Invariant, Refusal, Resource};
-use crate::id::{Id, Kind, ObjectId, ProcessId, ThreadId, kind};
+use crate::id::{ChannelId, Id, Kind, ObjectId, ProcessId, ThreadId, kind};
 use crate::ipc::End;
 use crate::kernel::Kernel;
 use crate::mem::Space;
@@ -410,6 +410,23 @@ pub(crate) struct Process {
     /// このプロセスが作って、まだ回収されていないタイマ・実体・通信路の量。割り当てと比べる値で、
     /// 作るたびに表を数え直さない (数え直すと、作る手数が表の大きさに比例する。レビュー 38ccff8 §P3)。
     pub(crate) charged: Charged,
+}
+
+impl Process {
+    /// 通信路の端を保持しているか。`end` が `None` なら、どちらかの端。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `end` の端 (`None` ならどちらの端も) を保持していなければ `Refused(NotHeld)` @test(reading_a_resource_needs_a_hold_like_naming_it)
+    /// - 後: 保持している
+    pub(crate) fn require_end(&self, channel: ChannelId, end: Option<End>) -> Result<(), Error> {
+        let held = match end {
+            Some(End::Send) => self.senders.count_of(channel),
+            Some(End::Receive) => self.receivers.count_of(channel),
+            None => self.senders.count_of(channel).saturating_add(self.receivers.count_of(channel)),
+        };
+        if held == 0 { Err(Error::Refused(Refusal::NotHeld)) } else { Ok(()) }
+    }
 }
 
 /// プロセスが作った資源の量 ([`Quota`] の `timers`、`backing_bytes`、`channel_bytes` と比べる)。

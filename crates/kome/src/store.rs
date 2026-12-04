@@ -706,17 +706,22 @@ impl<T> Queue<T> {
         self.items.pop_front()
     }
 
-    /// 先頭から `at` 番目を `value` に置き換える (一度の走査で列を詰めるときに、残す要素を前へ寄せる)。
+    /// 二つの位置の要素を入れ替える (一度の走査で列を詰めるときに、残す要素を前へ寄せる。同じ要素が二度現れる時を
+    /// 作らない)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `at` が長さ以上なら `Broken(owner)` で、何も変えない
-    /// - 後: `at` 番目が `value` になる。長さと他の要素は変わらない。確保しない @test(closing_a_gap_keeps_the_order_of_the_rest)
+    /// - 拒む: どちらかが長さ以上なら `Broken(owner)` で、何も変えない @test(closing_a_gap_keeps_the_order_of_the_rest)
+    /// - 後: `a` 番目と `b` 番目が入れ替わる。長さと他の要素は変わらない。確保しない @test(closing_a_gap_keeps_the_order_of_the_rest) @test(counted_rechecks_wake_exactly_like_full_rechecks)
     /// - 変える: self.items
     /// - 失敗: 何も変えない @test(closing_a_gap_keeps_the_order_of_the_rest)
-    pub(crate) fn put(&mut self, at: usize, value: T, owner: Invariant) -> Result<(), Error> {
-        *self.items.get_mut(at).ok_or(Error::Broken(owner))? = value;
-        Ok(())
+    pub(crate) fn swap(&mut self, a: usize, b: usize, owner: Invariant) -> Result<(), Error> {
+        if a < self.items.len() && b < self.items.len() {
+            self.items.swap(a, b);
+            Ok(())
+        } else {
+            Err(Error::Broken(owner))
+        }
     }
 
     /// # 契約
@@ -986,10 +991,14 @@ mod tests {
             }
             assert_eq!(queue.close_gap(1, 0, Invariant::WaitOnce), Err(Error::Broken(Invariant::WaitOnce)));
             assert_eq!(queue.close_gap(0, len.saturating_add(1), Invariant::WaitOnce), Err(Error::Broken(Invariant::WaitOnce)));
-            assert_eq!(queue.put(len, 9, Invariant::WaitOnce), Err(Error::Broken(Invariant::WaitOnce)));
-            if len > 0 {
-                queue.put(len.saturating_sub(1), 9, Invariant::WaitOnce).unwrap();
-                assert_eq!(queue.iter().last(), Some(&9));
+            assert_eq!(queue.swap(len, 0, Invariant::WaitOnce), Err(Error::Broken(Invariant::WaitOnce)));
+            assert_eq!(queue.swap(0, len, Invariant::WaitOnce), Err(Error::Broken(Invariant::WaitOnce)));
+            assert_eq!(queue.iter().copied().collect::<Vec<_>>(), (0..len).collect::<Vec<_>>(), "失敗した操作が何かを変えた");
+            if len > 1 {
+                queue.swap(0, len.saturating_sub(1), Invariant::WaitOnce).unwrap();
+                let mut want: Vec<usize> = (0..len).collect();
+                want.swap(0, len.saturating_sub(1));
+                assert_eq!(queue.iter().copied().collect::<Vec<_>>(), want);
             }
             assert_eq!(queue.len(), len, "失敗した操作が何かを変えた");
         }

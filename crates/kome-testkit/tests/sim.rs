@@ -175,6 +175,17 @@ fn the_generator_names_resources_the_process_does_not_hold() {
     assert!(reached, "保持していない資源を名指す操作に届かない");
 }
 
+/// 読むだけの口を、保持しているプロセスと保持していないプロセス、送る端だけを持つプロセスの全てについて
+/// 比べるところまで届いていること (自前レビュー e1d5472 §S2)。
+#[test]
+fn the_generator_reads_resources_with_and_without_a_hold() {
+    let mut reached = BTreeSet::new();
+    for seed in 0..60 {
+        reached.extend(drive(&noise(seed, 3000)).unwrap().reached.into_iter().filter(|tag| tag.starts_with("read:")));
+    }
+    assert_eq!(reached, BTreeSet::from(["read:held", "read:not-held", "read:send-end-only"]));
+}
+
 /// ゲストのアドレスでの読み書きが空回りしていないこと: 書き込み、読み出し、ページの境界をまたぐ
 /// 読み出し、先頭での失敗、範囲の途中での失敗、backend が途中のバイトで失敗する書き込みに到達する。
 #[test]
@@ -257,6 +268,9 @@ fn the_generator_reaches_every_fast_path_outcome() {
         "fast:code-replaced",
         "fast:code-fault",
         "fast:code-writers-running",
+        "fast:code-idle-while-running",
+        "fast:code-run-of-another-process",
+        "fast:code-translated-in-run",
         "fast:code-released",
         "fast:code-not-written",
         "fast:dirty-taken",

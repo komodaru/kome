@@ -68,8 +68,8 @@ impl TryClone for Wait {
     /// - 拒む: 対象の列を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 対象・成立条件・期限・割り込みの扱いが等しい写し
     fn try_clone(&self) -> Result<Wait, Error> {
-        let Wait { targets, mode, due, interruptible } = self;
-        Ok(Wait { targets: targets.try_clone()?, mode: *mode, due: *due, interruptible: *interruptible })
+        let Wait { targets, mode, due, interruptible, unset } = self;
+        Ok(Wait { targets: targets.try_clone()?, mode: *mode, due: *due, interruptible: *interruptible, unset: *unset })
     }
 }
 
@@ -94,6 +94,10 @@ pub(crate) struct Wait {
     /// 期限と、期限の列での登録順と位置。
     pub(crate) due: Option<Booking>,
     pub(crate) interruptible: Interruptible,
+    /// 「すべて」の待機で、数が 0 の対象の数 (「どれか一つ」では 0 のまま使わない)。対象の数が 0 と 0 でないの間を
+    /// 移るたびに [`Kernel::set_count`] が直す。通知のたびに全ての対象を見直さず、これが 0 のときだけ成立を
+    /// 確かめる (自前レビュー e1d5472 §P2)。監査が対象の今の数と数え直して比べる。
+    pub(crate) unset: u32,
 }
 
 impl Kernel {
@@ -136,6 +140,10 @@ impl Kernel {
             self.consume(targets, outcome)?;
             return Ok(WaitStart::Done(outcome));
         }
+        let unset = match mode {
+            WaitMode::All => self.count_unset(targets)?,
+            WaitMode::Any => 0,
+        };
         let due = match deadline {
             Deadline::At(at) if at <= self.now => return Ok(WaitStart::Done(WaitOutcome::TimedOut)),
             Deadline::At(at) => Some(at),
@@ -160,13 +168,16 @@ impl Kernel {
             let object = self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?;
             object.add_pin()?;
             object.waiters.push_reserved(thread, Invariant::WaitOnce)?;
+            if mode == WaitMode::All {
+                object.all_waiters = object.all_waiters.checked_add(1).ok_or(Error::Broken(Invariant::WaitOnce))?;
+            }
         }
         let booking = match due {
             Some(at) => Some(Booking { at, seq: self.next_seq(), place: self.due.len() }),
             None => None,
         };
         let entry = self.threads.get_mut(thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
-        entry.run = Run::Blocked(Wait { targets: list, mode, due: booking, interruptible });
+        entry.run = Run::Blocked(Wait { targets: list, mode, due: booking, interruptible, unset });
         if let Some(booking) = booking {
             self.due_insert(booking.at, booking.seq, Due::Wait(thread))?;
         }
@@ -211,7 +222,7 @@ impl Kernel {
         let mut all = !targets.is_empty();
         for (index, target) in (0u32..=u32::MAX).zip(targets) {
             let object = self.objects.get(*target).ok_or(Error::Broken(Invariant::WaitOnce))?;
-            if object.count == 0 {
+            if object.count() == 0 {
                 all = false;
             } else if first.is_none() {
                 first = Some(index);
@@ -223,15 +234,51 @@ impl Kernel {
         })
     }
 
+    /// 数が 0 の対象の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 対象が無ければ `Broken(WaitOnce)`
+    /// - 後: 数が 0 の対象の数 @test(a_waiter_for_all_counts_its_unset_targets)
+    fn count_unset(&self, targets: &[ObjectId]) -> Result<u32, Error> {
+        let mut unset = 0u32;
+        for target in targets {
+            if self.objects.get(*target).ok_or(Error::Broken(Invariant::WaitOnce))?.count() == 0 {
+                unset = unset.checked_add(1).ok_or(Error::Broken(Invariant::WaitOnce))?;
+            }
+        }
+        Ok(unset)
+    }
+
+    /// 待機列にいる待機が、いま成立しているなら、その結果。「どれか一つ」は [`Kernel::evaluate`] と同じ。
+    /// 「すべて」は、数が 0 の対象の数 (`wait.unset`) が 0 でなければ、対象を見ずに成立しない
+    /// (自前レビュー e1d5472 §P2)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 対象が無ければ `Broken(WaitOnce)`。「すべて」で数が 0 の対象の数が 0 なのに成立していなければ `Broken(WaitNoLostWake)`
+    /// - 後: `evaluate` と同じ結果 @test(a_waiter_for_all_counts_its_unset_targets) @test(counted_rechecks_wake_exactly_like_full_rechecks)
+    fn recheck(&self, wait: &Wait) -> Result<Option<WaitOutcome>, Error> {
+        if wait.mode == WaitMode::All && wait.unset != 0 {
+            return Ok(None);
+        }
+        let outcome = self.evaluate(wait.targets.as_slice(), wait.mode)?;
+        if wait.mode == WaitMode::All && outcome.is_none() {
+            return Err(Error::Broken(Invariant::WaitNoLostWake));
+        }
+        Ok(outcome)
+    }
+
     /// 成立した待機が対象の数を消費する。
     ///
     /// # 契約
     /// - 前: `outcome` は `targets` について `evaluate` が返した結果
     /// - 拒む: 対象が無いか、消費する対象の数が 0 なら `Broken(WaitOnce)`
     /// - 後: 成立に使った対象のうち、消費する資源の数が一つずつ減る @test(wait_all_takes_everything_at_once_or_nothing) @test(a_satisfied_wait_does_not_register)
-    /// - 変える: self.objects
+    /// - 変える: self.objects, self.threads
     /// - 失敗: 何も変えない
     /// - 不変: 消費は成立に使った対象だけに及ぶ @inv(WAIT-1)
+    #[inline(always)]
     fn consume(&mut self, targets: &[ObjectId], outcome: WaitOutcome) -> Result<(), Error> {
         let chosen = match outcome {
             WaitOutcome::Signaled { index } => {
@@ -242,11 +289,12 @@ impl Kernel {
             WaitOutcome::TimedOut | WaitOutcome::Interrupted => &[],
         };
         for target in chosen {
-            let object = self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?;
+            let object = self.objects.get(*target).ok_or(Error::Broken(Invariant::WaitOnce))?;
             match object.mode {
                 SignalMode::Keep => {}
                 SignalMode::Consume => {
-                    object.count = object.count.checked_sub(1).ok_or(Error::Broken(Invariant::WaitOnce))?;
+                    let next = object.count().checked_sub(1).ok_or(Error::Broken(Invariant::WaitOnce))?;
+                    self.set_count(*target, next)?;
                 }
             }
         }
@@ -280,6 +328,12 @@ impl Kernel {
     fn detach_wait_except(&mut self, thread: ThreadId, wait: &Wait, leave: Leave<'_>) -> Result<(), Error> {
         if let Some(booking) = wait.due {
             self.due_remove(booking, Due::Wait(thread))?;
+        }
+        if wait.mode == WaitMode::All {
+            for target in wait.targets.iter() {
+                let object = self.objects.get_mut(*target).ok_or(Error::Broken(Invariant::WaitOnce))?;
+                object.all_waiters = object.all_waiters.checked_sub(1).ok_or(Error::Broken(Invariant::WaitOnce))?;
+            }
         }
         match leave {
             Leave::Now => {
@@ -395,7 +449,7 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 使い回しの列は空 @inv(WAIT-1)
     fn keep_spare(&mut self, thread: ThreadId, wait: Wait) -> Result<(), Error> {
-        let Wait { mut targets, mode: _, due: _, interruptible: _ } = wait;
+        let Wait { mut targets, mode: _, due: _, interruptible: _, unset: _ } = wait;
         targets.clear();
         self.threads.get_mut(thread).ok_or(Error::Broken(Invariant::WaitOnce))?.spare = targets;
         Ok(())
@@ -422,7 +476,7 @@ impl Kernel {
         let Some(entry) = self.objects.get(object) else { return Ok(()) };
         let len = entry.waiters.len();
         // 待つ者が無いか数が 0 なら、確定する待機も詰める跡も無い。通知のたびの手数を増やさない。
-        if len == 0 || entry.count == 0 {
+        if len == 0 || entry.count() == 0 {
             return Ok(());
         }
         // `kept` より前は残す待機、`kept` から `read` の手前は確定した待機の跡、`read` から後はまだ見ていない待機。
@@ -431,20 +485,22 @@ impl Kernel {
         let mut swept = None;
         while read < len {
             let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
-            if entry.count == 0 {
+            if entry.count() == 0 {
                 break;
             }
             let thread = entry.waiters.get(read).copied().ok_or(Error::Broken(Invariant::WaitOnce))?;
             let waiter = self.threads.get(thread).ok_or(Error::Broken(Invariant::WaitOnce))?;
             let Run::Blocked(wait) = &waiter.run else { return Err(Error::Broken(Invariant::WaitOnce)) };
-            match self.evaluate(wait.targets.as_slice(), wait.mode)? {
+            match self.recheck(wait)? {
                 Some(outcome) => {
                     self.finish_wait_except(thread, outcome, Leave::Later { settling: object, swept: &mut swept })?;
                     released = released.checked_add(1).ok_or(Error::Broken(Invariant::ObjectRefs))?;
                 }
                 None => {
+                    // 前へ寄せるのは入れ替えで行う。待機列に同じスレッドが二度現れる時が無いので、途中で数が移ったときに
+                    // set_count がたどっても、一つの待機を二度直さない。
                     if kept != read {
-                        self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.put(kept, thread, Invariant::WaitOnce)?;
+                        self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.swap(kept, read, Invariant::WaitOnce)?;
                     }
                     kept = kept.saturating_add(1);
                 }

@@ -4,7 +4,10 @@
 //! kome の資源の固定を増やすのは `Kernel::pin` と、資源の値の `Object::add_pin` だけである。どちらかを呼ぶ関数は、同じ関数の中で
 //! `can_pin` か `can_notify` (どちらも `holds_object` で保持を確かめる) を通すか、そうした確かめを
 //! 済ませた関数を前提に持つ (`parcel_depart` は `parcel_sendable` の後にだけ呼ぶ)。
-//! 固定を足せるかの判定 `can_pin` と、数を変える `signal` は、保持の一覧の `require` を呼ぶ。
+//! 固定を足せるかの判定 `can_pin` と、数を変える `signal` と、読むだけの口 (`signal_count`、`backing_len`、
+//! `channel_queued`、`next_message_len`) は、保持の一覧の `require` (通信路は `require_end`) を呼ぶ
+//! (自前レビュー e1d5472 §S2)。`Kernel` の公開の関数で資源の ID を引数に取るものは、名指す側の
+//! `ProcessId` か `ThreadId` も取る。
 //!
 //! 確かめの呼び出し (`can_pin`、`can_notify`、`require`) は、その結果を呼んだ側へ伝えるときだけ数える
 //! (レビュー 40582d5 §6)。伝える形は二つ: `?` を付けて呼ぶか、関数の本体の最後の式 (戻り値) として呼ぶ。
@@ -22,10 +25,19 @@ pub(crate) type Found = (String, usize, String);
 
 /// 確かめを済ませた関数を前提に `pin` を呼ぶ関数と、その前提の関数。前提の関数は `can_pin` を呼ぶ。
 const PRECHECKED: [(&str, &str); 1] = [("parcel_depart", "parcel_sendable")];
-/// 保持を確かめるメソッド (`Holdings::require`)。
-const HOLDS: &str = "require";
-/// `require` を自分で呼ばなければならない関数 (固定を足せるかの判定と、数の変更)。
-const MUST_HOLD: [&str; 2] = ["can_pin", "signal"];
+/// 保持を確かめるメソッド (`Holdings::require` と、通信路の端の `Process::require_end`)。
+const HOLDS: [&str; 2] = ["require", "require_end"];
+/// `Kernel` の中で、保持の確かめ (`HOLDS`) を自分で呼ばなければならない関数: 固定を足せるかの判定、数の変更、
+/// 読むだけの口 (自前レビュー e1d5472 §S2)。
+const MUST_HOLD: [&str; 6] = ["can_pin", "signal", "signal_count", "backing_len", "channel_queued", "next_message_len"];
+/// 資源を指す ID の型。`Kernel` の公開の関数がこれを引数に取るなら、名指したプロセス (`ProcessId`) か、
+/// プロセスの決まるスレッド (`ThreadId`) も取る (読むだけの口も含む。自前レビュー e1d5472 §S2)。
+const NAMED: [&str; 3] = ["ObjectId", "ChannelId", "BackingId"];
+/// 名指す側を決める ID の型。
+const NAMERS: [&str; 2] = ["ProcessId", "ThreadId"];
+/// 名指す側を取らずに資源の ID を受け取ってよい `Kernel` の公開の関数と、その理由。どれもホストが全ての
+/// プロセスについて問う口で、ゲストの名指しを中継する口ではない。
+const HOST_QUERIES: [(&str, &str); 1] = [("executable_views", "書き込まれた実体を実行できる権限で見せている全てのプロセスの範囲を、変換済みのコードを捨てるホストが知る")];
 /// 確かめを別の確かめに任せる関数と、任せる先。`can_notify` を通った呼び出しを確かめ済みとみなすので、
 /// `can_notify` は `can_pin` の結果を伝えなければならない。
 const DELEGATES: [(&str, &str); 1] = [("can_notify", "can_pin")];
@@ -34,6 +46,12 @@ const DELEGATES: [(&str, &str); 1] = [("can_notify", "can_pin")];
 /// 結果を呼んだ側へ伝えた (`?` か戻り値) メソッドの名前、行。
 struct Function {
     name: String,
+    /// `impl` の型の名前 (`Kernel` など)。
+    owner: String,
+    /// 公開の関数か (`pub`)。
+    public: bool,
+    /// 引数の型に現れる型の名前 (経路の最後の部分)。
+    params: Vec<String>,
     calls: Vec<String>,
     any: Vec<String>,
     propagated: Vec<String>,
@@ -78,6 +96,28 @@ impl<'a> Visit<'a> for Calls {
 #[derive(Default)]
 struct Functions {
     found: Vec<Function>,
+    /// いま読んでいる `impl` の型の名前。
+    owner: String,
+}
+
+/// 型の中に現れる型の名前 (経路の最後の部分) を集める。
+#[derive(Default)]
+struct TypeNames {
+    names: Vec<String>,
+}
+
+impl<'a> Visit<'a> for TypeNames {
+    /// 閉包や関数の型の引数 (`impl FnMut(ProcessId, ..)`) は、呼ぶ側が名指す ID ではない。
+    fn visit_type_impl_trait(&mut self, _: &'a syn::TypeImplTrait) {}
+
+    fn visit_type_bare_fn(&mut self, _: &'a syn::TypeBareFn) {}
+
+    fn visit_type_path(&mut self, path: &'a syn::TypePath) {
+        if let Some(last) = path.path.segments.last() {
+            self.names.push(last.ident.to_string());
+        }
+        syn::visit::visit_type_path(self, path);
+    }
 }
 
 impl<'a> Visit<'a> for Functions {
@@ -85,14 +125,34 @@ impl<'a> Visit<'a> for Functions {
         let mut calls = Calls::default();
         calls.visit_block(&item.block);
         calls.tail(&item.block);
+        let mut params = TypeNames::default();
+        for input in &item.sig.inputs {
+            if let syn::FnArg::Typed(typed) = input {
+                params.visit_type(&typed.ty);
+            }
+        }
         self.found.push(Function {
             name: item.sig.ident.to_string(),
+            owner: self.owner.clone(),
+            public: matches!(item.vis, syn::Visibility::Public(_)),
+            params: params.names,
             calls: calls.names,
             any: calls.any,
             propagated: calls.propagated,
             line: item.sig.span().start().line,
         });
         syn::visit::visit_impl_item_fn(self, item);
+    }
+
+    fn visit_item_impl(&mut self, item: &'a syn::ItemImpl) {
+        let outer = core::mem::take(&mut self.owner);
+        if let syn::Type::Path(path) = item.self_ty.as_ref()
+            && let Some(last) = path.path.segments.last()
+        {
+            self.owner = last.ident.to_string();
+        }
+        syn::visit::visit_item_impl(self, item);
+        self.owner = outer;
     }
 
     fn visit_item_mod(&mut self, item: &'a syn::ItemMod) {
@@ -143,12 +203,23 @@ pub(crate) fn check(files: &[(&str, &str)]) -> Vec<Found> {
         }
     }
     for name in MUST_HOLD {
-        match all.iter().find(|(_, function)| function.name == name) {
-            Some((path, function)) if !propagated(function, HOLDS) => {
-                found.push((path.clone(), function.line, format!("`{name}` が、名指したプロセスの保持を確かめていない ({HOLDS} を呼び、その結果を `?` で伝える)")));
+        match all.iter().find(|(_, function)| function.name == name && function.owner == "Kernel") {
+            Some((path, function)) if !HOLDS.iter().any(|holds| propagated(function, holds)) => {
+                found.push((path.clone(), function.line, format!("`{name}` が、名指したプロセスの保持を確かめていない ({} を呼び、その結果を `?` で伝える)", HOLDS.join(" か "))));
             }
             Some(_) => {}
             None => found.push(("crates/kome/src/object.rs".to_owned(), 1, format!("`{name}` が見つからない"))),
+        }
+    }
+    for (path, function) in all.iter().filter(|(_, function)| function.owner == "Kernel" && function.public) {
+        let names = function.params.iter().any(|param| NAMED.contains(&param.as_str()));
+        let namer = function.params.iter().any(|param| NAMERS.contains(&param.as_str()));
+        if names && !namer && !HOST_QUERIES.iter().any(|(name, _)| *name == function.name) {
+            found.push((
+                path.clone(),
+                function.line,
+                format!("`{}` が資源を ID で名指すのに、名指す側 ({}) を取らない。読むだけの口も、保持しているプロセスにだけ答える", function.name, NAMERS.join(" か ")),
+            ));
         }
     }
     for (name, delegate) in DELEGATES {

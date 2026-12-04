@@ -295,6 +295,19 @@ impl Channel {
         u64::try_from(self.bytes.len()).unwrap_or(u64::MAX)
     }
 
+    /// 次に受け取るメッセージの長さ (流れでは持っているバイト数)。中身が無ければ `None`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 中身が無ければ `None`
+    /// - 後: 先頭のメッセージの長さ (流れでは持っているバイト数) @test(messages_keep_their_boundaries_and_order)
+    fn next_len(&self) -> Option<u64> {
+        match self.frames.get(0) {
+            Some(frame) => Some(u64::from(frame.len)),
+            None => Some(self.queued()).filter(|queued| *queued != 0),
+        }
+    }
+
     /// 持てるメッセージの数 (流れでは 0)。
     ///
     /// # 契約
@@ -573,30 +586,45 @@ impl Kernel {
         Ok(Received::Data { bytes, parcel })
     }
 
-    /// 通信路が持っているバイト数。
+    /// 通信路が持っているバイト数。読むだけでも、名指したプロセスがどちらかの端を保持している通信路に限る
+    /// (自前レビュー e1d5472 §S2)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `channel` が生きていなければ `Stale`/`Foreign`
+    /// - 拒む: `channel` が生きていなければ `Stale`/`Foreign`、`process` が生きていなければ `Stale`/`Foreign`、`process` がどちらの端も保持していなければ `Refused(NotHeld)` @test(reading_a_resource_needs_a_hold_like_naming_it)
     /// - 後: 持っているバイト数 @test(a_stream_takes_what_fits_and_has_no_boundaries)
     /// - 順序: なし
-    pub fn channel_queued(&self, channel: ChannelId) -> Result<u64, Error> {
-        Ok(self.channels.find(channel, &self.lineage)?.queued())
+    pub fn channel_queued(&self, process: ProcessId, channel: ChannelId) -> Result<u64, Error> {
+        let entry = self.channels.find(channel, &self.lineage)?;
+        self.processes.find(process, &self.lineage)?.require_end(channel, None)?;
+        Ok(entry.queued())
     }
 
-    /// 次に受け取るメッセージの長さ。中身が無ければ `None`。流れでは、持っているバイト数。
+    /// 次に受け取るメッセージの長さ。中身が無ければ `None`。流れでは、持っているバイト数。読むだけでも、
+    /// 名指したプロセスが受ける端を保持している通信路に限る (自前レビュー e1d5472 §S2)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `channel` が生きていなければ `Stale`/`Foreign`、`process` が生きていなければ `Stale`/`Foreign`、`process` が受ける端を保持していなければ `Refused(NotHeld)` @test(reading_a_resource_needs_a_hold_like_naming_it)
+    /// - 後: 先頭のメッセージの長さ (流れでは持っているバイト数)。中身が無ければ `None` @test(messages_keep_their_boundaries_and_order)
+    /// - 順序: なし
+    pub fn next_message_len(&self, process: ProcessId, channel: ChannelId) -> Result<Option<u64>, Error> {
+        let entry = self.channels.find(channel, &self.lineage)?;
+        self.processes.find(process, &self.lineage)?.require_end(channel, Some(End::Receive))?;
+        Ok(entry.next_len())
+    }
+
+    /// 通信路が持っているバイト数と、次に受け取るメッセージの長さ。保持を確かめない ([`crate::Observe`] と
+    /// kome の中の試験だけが使う)。
     ///
     /// # 契約
     /// - 前: なし
     /// - 拒む: `channel` が生きていなければ `Stale`/`Foreign`
-    /// - 後: 先頭のメッセージの長さ (流れでは持っているバイト数)。中身が無ければ `None` @test(messages_keep_their_boundaries_and_order)
+    /// - 後: 持っているバイト数と、先頭のメッセージの長さ (流れでは持っているバイト数。中身が無ければ `None`) @test(reading_a_resource_needs_a_hold_like_naming_it)
     /// - 順序: なし
-    pub fn next_message_len(&self, channel: ChannelId) -> Result<Option<u64>, Error> {
+    pub(crate) fn queued_unheld(&self, channel: ChannelId) -> Result<(u64, Option<u64>), Error> {
         let entry = self.channels.find(channel, &self.lineage)?;
-        Ok(match entry.frames.get(0) {
-            Some(frame) => Some(u64::from(frame.len)),
-            None => Some(entry.queued()).filter(|queued| *queued != 0),
-        })
+        Ok((entry.queued(), entry.next_len()))
     }
 
     /// 端の保持を一つ外す。プロセス側の記録は呼び出し側が既に減らしている。確保しない。
@@ -660,10 +688,12 @@ impl Kernel {
         let levels = [(entry.readable, entry.readable_now()), (entry.writable, entry.writable_now())];
         let mut changed = [false; 2];
         for ((object, on), changed) in levels.into_iter().zip(&mut changed) {
-            let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ChannelKept))?;
+            let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::ChannelKept))?;
             let next = u64::from(on);
-            *changed = entry.count != next;
-            entry.count = next;
+            *changed = entry.count() != next;
+            if *changed {
+                self.set_count(object, next)?;
+            }
         }
         for ((object, _), changed) in levels.into_iter().zip(changed) {
             if changed {

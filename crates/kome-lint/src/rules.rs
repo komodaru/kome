@@ -485,10 +485,10 @@ pub const RULES: &[Rule] = &[
             Keep { path: SIM_RS, needle: "if got != put {", why: "送信の結果をモデルと比べる", broken: "if false {" },
             Keep { path: SIM_RS, needle: "if filled != want.as_slice() || parcel != carried.map(|(parcel, _)| parcel) {", why: "受け取ったバイト列と資源をモデルと比べる", broken: "if parcel != carried.map(|(parcel, _)| parcel) {" },
             Keep { path: SIM_RS, needle: "if levels != (Ok(u64::from(pipe.readable())), Ok(u64::from(pipe.writable()))) {", why: "読める・書けるの通知をモデルと比べる", broken: "if false {" },
-            Keep { path: SIM_RS, needle: "if queued != Ok(wide(pipe.queued())?) || self.k.next_message_len(*channel) != Ok(next) {", why: "中身の量と次の長さをモデルと比べる", broken: "if false {" },
+            Keep { path: SIM_RS, needle: "if queued != Ok(wide(pipe.queued())?) || self.k.observe().next_message_len(*channel) != Ok(next) {", why: "中身の量と次の長さをモデルと比べる", broken: "if false {" },
             Keep { path: SIM_RS, needle: "if let Some(low) = chosen.iter().find(|target| self.level(**target) == Some(false)) {", why: "確定した待機の対象が、モデルで成立していたことを確かめる (最後の状態ではなく結果を見る)", broken: "if let Some(low) = None::<&ObjectId> {" },
             Keep { path: SIM_RS, needle: "        self.check_waits()?;\n", why: "操作のたびに、成立している待機が残っていないことを確かめる", broken: "" },
-            Keep { path: SIM_RS, needle: "            if self.k.signal_count(*object) != Ok(1) {", why: "回収した通信路の残った通知が終端の状態 (1) であることを比べる", broken: "            if false {" },
+            Keep { path: SIM_RS, needle: "            if self.k.observe().signal_count(*object) != Ok(1) {", why: "回収した通信路の残った通知が終端の状態 (1) であることを比べる", broken: "            if false {" },
         ],
         breaks: &[
             |repo| repo.append(PIPES_RS, "fn sized(spec: kome::ChannelSpec) -> kome::ChannelSpec { spec }"),
@@ -541,7 +541,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: EXPECT, needle: "TimersSkipPeriods.cfg\tTimers\tCountExact", why: "遅れた周期を間引く誤りの変種で反例が出ることを確かめる", broken: "" },
             Keep { path: AUDIT_RS, needle: "ensure(booking.is_some_and(|booking| booking.place == place), Invariant::TimeOrder,", why: "監査が、持ち主の覚えている位置と列の実際の位置を突き合わせる", broken: "ensure(true, Invariant::TimeOrder," },
             Keep { path: TIMER_RS, needle: "            if let Some(Coasted { work, periods, at }) = self.coast(entry, to)? {", why: "advance が、期限を一つ取り出す前に、どの待機も起こさないタイマをまとめて進める (過ぎた周期の数に比例する手数を掛けない)", broken: "            if let Some(Coasted { work, periods, at }) = None::<Coasted> {" },
-            Keep { path: TIMER_RS, needle: "        Ok(object.count != 0 || object.waiters.is_empty())", why: "まとめて進めてよいのは、通知がどの待機も起こさないタイマだけ (数が 0 で待つスレッドのいる資源への通知は、一つずつ処理して待機を起こす)", broken: "        Ok(object.count != 0 || !object.waiters.is_empty())" },
+            Keep { path: TIMER_RS, needle: "        Ok(object.count() != 0 || object.waiters.is_empty())", why: "まとめて進めてよいのは、通知がどの待機も起こさないタイマだけ (数が 0 で待つスレッドのいる資源への通知は、一つずつ処理して待機を起こす)", broken: "        Ok(object.count() != 0 || !object.waiters.is_empty())" },
             Keep { path: TIMER_RS, needle: "            Some(stop) => Bound::Before(stop.at),", why: "まとめて足す周期は、起きる待機のありうる最初の期限の時刻より前まで (その時刻の周期は、その期限の後に登録し直した期限として来る)", broken: "            Some(stop) => Bound::UpTo(stop.at)," },
             Keep { path: TIMER_RS, needle: "            return self.coast_head(first, head, Bound::Before(second.at)).map(Some);", why: "先頭だけを進めるときも、次の期限の時刻より前まで", broken: "            return self.coast_head(first, head, Bound::UpTo(second.at)).map(Some);" },
             Keep { path: TIMER_RS, needle: "        due.tail_mut(split).sort_unstable_by_key(|entry| coast_key(timers, limit, *entry));", why: "次回の登録順を、一周期ずつ処理したときに最後の周期を処理する順にする (同じ時刻に重なる期限の順序が変わると、後の起床の順序が変わる)", broken: "        due.tail_mut(split).sort_unstable_by_key(|entry| entry.seq);" },
@@ -566,6 +566,27 @@ pub const RULES: &[Rule] = &[
             |repo| repo.append(TIMER_RS, "fn cut(kernel: &mut Kernel) { kernel.due.truncate(0); }"),
             |repo| repo.edit(TIMER_RS, |text| text.replace(DUE_REBUILD, "")),
             |repo| repo.edit(TIMER_RS, |text| text.replace("        self.due.truncate(kept);\n        self.due_rebuild()?;\n", "        self.due_rebuild()?;\n        self.due.truncate(kept);\n")),
+        ],
+    },
+    Rule {
+        id: "unset-targets",
+        about: "「すべて」の待機は、数が 0 の対象の数を持ち、通知のたびに対象を全て見直さない。資源の数は Object の外から書けず、書くのは Kernel::set_count だけで、数が 0 と 0 でないの間を移ったときに待機列をたどって直す。資源が数える「すべて」の待機の数を書くのは、待機の登録と取り外しだけ (自前レビュー e1d5472 §P2)",
+        check: unset_targets,
+        keeps: &[
+            Keep { path: OBJECT_RS, needle: "    count: u64,\n", why: "資源の数のフィールドは Object の外から見えない (書き換えを set_count に限る)", broken: "    pub(crate) count: u64,\n" },
+            Keep { path: OBJECT_RS, needle: "        if moved && entry.all_waiters != 0 {\n            return self.recount_unset(object, next != 0);", why: "数が 0 と 0 でないの間を移ったら、「すべて」の待機の数が 0 の対象の数を直す", broken: "        if false {\n            return self.recount_unset(object, next != 0);" },
+            Keep { path: WAIT_RS, needle: "        if wait.mode == WaitMode::All && wait.unset != 0 {\n            return Ok(None);", why: "数が 0 の対象が残る「すべて」の待機は、対象を見ずに成立しないと決める (通知のたびの手数が対象の数に比例しない)", broken: "        if false {\n            return Ok(None);" },
+            Keep { path: WAIT_RS, needle: "        if wait.mode == WaitMode::All && outcome.is_none() {\n            return Err(Error::Broken(Invariant::WaitNoLostWake));", why: "数が 0 の対象が無いと数えた「すべて」の待機が成立していなければ、内部の食い違いとして止める", broken: "        if false {\n            return Err(Error::Broken(Invariant::WaitNoLostWake));" },
+            Keep { path: AUDIT_RS, needle: "ensure(u64::from(wait.unset) == unset, Invariant::WaitNoLostWake,", why: "監査が、待機の持つ数が 0 の対象の数を、対象の今の数から数え直して比べる", broken: "ensure(true, Invariant::WaitNoLostWake," },
+            Keep { path: AUDIT_RS, needle: "ensure(u64::from(object.all_waiters) == all, Invariant::WaitOnce,", why: "監査が、資源の数える「すべて」の待機の数を、待機列から数え直して比べる", broken: "ensure(true, Invariant::WaitOnce," },
+            Keep { path: TESTS_RS, needle: "fn counted_rechecks_wake_exactly_like_full_rechecks() {", why: "数を追う確かめ直しが、毎回全ての対象を見る素朴なモデルと同じ待機を同じ順に起こす (乱数の差分試験)", broken: "fn counted_rechecks() {" },
+            Keep { path: TESTS_RS, needle: "fn a_waiter_for_all_counts_its_unset_targets() {", why: "数が移るたびに数が 0 の対象の数と資源の数える待機の数が手で数えた値になる", broken: "fn a_waiter_for_all() {" },
+            Keep { path: BENCH_RS, needle: "\"「すべて」で 64 個を待つ 255 本がいる資源の数を 1 にして 0 に戻す\"", why: "待機者の数と対象の数の積に比例する退行を、数と時間の判定で捕まえる", broken: "\"「すべて」の待機\"" },
+        ],
+        breaks: &[
+            |repo| repo.append(OBJECT_RS, "impl Object {\n    fn reset(&mut self) {\n        self.count = 0;\n    }\n}"),
+            |repo| repo.append(WAIT_RS, "fn forget(kernel: &mut Kernel, object: ObjectId) { if let Some(entry) = kernel.objects.get_mut(object) { entry.all_waiters = 0; } }"),
+            |repo| repo.append(IPC_RS, "fn bump(object: &mut Object) { object.all_waiters += 1; }"),
         ],
     },
     Rule {
@@ -594,9 +615,16 @@ pub const RULES: &[Rule] = &[
             Keep { path: FAST_RS, needle: "        let before = (code.set, code.changes());", why: "コードを変換した表が番号を進めてよいのは、同じ集まりの直前の番号に合っていたときだけ", broken: "        let before = (self.code_seen.map_or(code.set, |seen| seen.0), code.changes());" },
             Keep { path: FAST_RS, needle: "    pub fn code_pages(&mut self, granule: PageSize) -> Result<CodePages, Error> {", why: "コードの頁の集まりはカーネルだけが発行し、二つの集まりが同じ識別を持たない", broken: "    pub fn code_pages(granule: PageSize) -> CodePages {" },
             Keep { path: FAST_RS, needle: "    pub fn clear(&mut self) {\n        self.pages.clear();\n    }", why: "全てのコードを捨てるときは作り直さずに空にし、識別と番号を続ける", broken: "    pub fn clear(&mut self) {\n        self.pages.clear();\n        self.changes = 0;\n    }" },
-            Keep { path: FAST_RS, needle: "        if kernel.running_count() > 1 {\n            return Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning)));\n        }\n        let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;", why: "他の worker が実行している間は、コードの頁を守らない。その worker の表から、守る前の頁へ書ける (自前レビュー e1d5472 §S1)", broken: "        let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;" },
+            Keep { path: FAST_RS, needle: "        if kernel.running_count() > own {\n            return Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning)));\n        }\n        let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;", why: "変換する実行のほかに worker が実行している間は、コードの頁を守らない。その worker の表から、守る前の頁へ書ける (自前レビュー e1d5472 §S1)", broken: "        let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;" },
+            Keep { path: FAST_RS, needle: "            Translator::Run(permit) => {\n                kernel.lent(permit).map_err(NotFast::Kernel)?;\n                if permit.process() != self.process {\n                    return Err(NotFast::Kernel(Error::Refused(Refusal::RunOfAnotherProcess)));\n                }\n                1\n            }\n            Translator::Idle => 0,", why: "呼ぶ側の実行は、示した実行権で数える。実行権の数だけでは、実行の外から呼んだときにほかの worker の実行を呼ぶ側と取り違える (自前レビュー 282563c §N1)", broken: "            Translator::Run(_) | Translator::Idle => 1," },
+            Keep { path: FAST_RS, needle: "    pub(crate) fn protect(&mut self, page: BackingPage) -> Result<bool, Error> {", why: "コードの頁を加える口は外へ出さない。外からは実行を確かめる protect_code だけを通す (自前レビュー 282563c §N1)", broken: "    pub fn protect(&mut self, page: BackingPage) -> Result<bool, Error> {" },
             Keep { path: FAST_RS, needle: "fn code_is_not_protected_while_another_worker_runs() {", why: "実行権を二つ以上貸している間は拒み、返れば守れる試験", broken: "fn code_while_running() {" },
-            Keep { path: "crates/kome-testkit/src/fast.rs", needle: "                Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))) if (self.code.len(), self.code.changes()) == before => Ok(false),", why: "決定的シミュレーションのモデルも、他の実行がある間のコードの変換が拒まれ、集まりが変わらないことを確かめる", broken: "                Err(_) => Ok(false)," },
+            Keep { path: FAST_RS, needle: "fn code_is_protected_only_from_inside_the_one_run_of_its_process() {", why: "実行の外からは一つも貸していないときだけ、他のプロセスの実行・返した実行権・別のインスタンスの実行権では守れない試験", broken: "fn code_from_a_run() {" },
+            Keep { path: "crates/kome-testkit/src/fast.rs", needle: "                Err(NotFast::Kernel(Error::Refused(got))) if got == refusal && (self.code.len(), self.code.changes()) == before => Ok(false),", why: "決定的シミュレーションのモデルも、他の実行がある間と他のプロセスの実行の中のコードの変換が、モデルの理由で拒まれ、集まりが変わらないことを確かめる", broken: "                Err(_) => Ok(false)," },
+            Keep { path: "crates/kome-testkit/src/fast.rs", needle: "        let own = usize::from(by.is_some());", why: "モデルは呼ぶ側の実行を、示した実行権から自分で数える (実装の数え方を借りない)", broken: "        let own = 1;" },
+            Keep { path: "crates/kome-testkit/tests/sim.rs", needle: "        \"fast:code-idle-while-running\",", why: "シミュレーションの入力が、実行の外からほかの実行がある間の変換に届く", broken: "" },
+            Keep { path: "crates/kome-testkit/tests/sim.rs", needle: "        \"fast:code-run-of-another-process\",", why: "シミュレーションの入力が、他のプロセスの実行の中からの変換に届く", broken: "" },
+            Keep { path: "crates/kome-testkit/tests/sim.rs", needle: "        \"fast:code-translated-in-run\",", why: "シミュレーションの入力が、実行の中からの変換の成功に届く", broken: "" },
             Keep { path: "crates/kome-testkit/tests/sim.rs", needle: "        \"fast:code-writers-running\",", why: "シミュレーションの入力が、他の実行がある間のコードの変換に届く", broken: "" },
             Keep { path: FAST_RS, needle: "fn a_table_notices_a_code_set_swapped_for_another_with_the_same_change_number() {", why: "同じ番号の別の集まりへ差し替えても、知らせ忘れた表から書けない", broken: "fn code_set_swapped() {" },
             Keep { path: "lean/Kome/Tlb.lean", needle: "  if s.seen p = some (s.set, s.changes) then s", why: "Lean のモデルも、集まりと回数の組で合っているかを決める (実装と照合する)", broken: "  if (s.seen p).map Prod.snd = some s.changes then s" },
@@ -749,6 +777,26 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(IPC_RS, |text| text.replacen(IPC_PINS, "", 1)),
             |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_for_host(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.pin(object)\n    }\n}"),
             |repo| repo.append(IO_RS, "impl Kernel {\n    pub(crate) fn hold_quietly(&mut self, object: ObjectId) -> Result<(), Error> {\n        self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?.add_pin()\n    }\n}"),
+            |repo| repo.edit(OBJECT_RS, |text| text.replacen("        let entry = self.objects.find(object, &self.lineage)?;\n        self.processes.find(process, &self.lineage)?.objects.require(object)?;\n        Ok(entry.count)", "        let entry = self.objects.find(object, &self.lineage)?;\n        self.processes.find(process, &self.lineage)?;\n        Ok(entry.count)", 1)),
+            |repo| repo.edit(IPC_RS, |text| text.replacen("?.require_end(channel, Some(End::Receive))?;", "?;", 1)),
+            |repo| repo.append(OBJECT_RS, "impl Kernel {\n    /// 上限。\n    pub fn signal_max(&self, object: ObjectId) -> Result<u64, Error> {\n        Ok(self.objects.find(object, &self.lineage)?.max)\n    }\n}"),
+            |repo| repo.append(MEM_RS, "impl Kernel {\n    /// 実体を見せているか。\n    pub fn backing_shown(&self, backings: &[BackingId]) -> bool {\n        backings.is_empty()\n    }\n}"),
+        ],
+    },
+    Rule {
+        id: "observe-only-in-tests",
+        about: "保持を確かめない読み出し (Kernel::observe) は試験とモデルの照合だけが使う。呼ぶのは kome の試験と kome-testkit だけ (自前レビュー e1d5472 §S2)。kome は機能フラグを持たない (no-deps) ので、口は常にあり、使う場所をこの規則と sake-lint kome-observe が縛る",
+        check: observe_only_in_tests,
+        keeps: &[
+            Keep { path: "crates/kome/src/observe.rs", needle: "pub struct Observe<'a> {\n    kernel: &'a Kernel,\n}", why: "保持を確かめない読み出しは、名前で選ぶ別の型 (Observe) にだけある。Kernel の読む口は保持を確かめる", broken: "pub struct Observe<'a> {\n    pub kernel: &'a Kernel,\n}" },
+            Keep { path: TESTS_RS, needle: "fn reading_a_resource_needs_a_hold_like_naming_it() {", why: "読むだけの口が保持していないプロセスに答えない試験", broken: "fn reading() {" },
+            Keep { path: SIM_RS, needle: "        self.check_reads()?;", why: "決定的シミュレーションが、全てのプロセスと資源の組で読むだけの口を比べる", broken: "" },
+            Keep { path: SIM_TESTS_RS, needle: "fn the_generator_reads_resources_with_and_without_a_hold() {", why: "決定的シミュレーションが、保持している・していない・送る端だけの読み出しへ届く", broken: "fn reads() {" },
+        ],
+        breaks: &[
+            |repo| repo.append("crates/kome-trace/src/lib.rs", "fn peek(kernel: &kome::Kernel, channel: kome::ChannelId) -> Option<u64> {\n    kernel\n        .observe().channel_queued(channel).ok()\n}"),
+            |repo| repo.append("crates/kome-host-std/src/lib.rs", "fn peek(kernel: &kome::Kernel, object: kome::ObjectId) -> Option<u64> {\n    kernel.observe().signal_count(object).ok()\n}"),
+            |repo| repo.append("crates/kome/src/kernel.rs", "fn peek(kernel: &Kernel, object: crate::ObjectId) -> Option<u64> {\n    kernel.observe().signal_count(object).ok()\n}"),
         ],
     },
     Rule {
@@ -802,7 +850,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: "crates/kome/src/audit.rs", needle: "ensure(object.sweep.is_none(), Invariant::WaitOnce,", why: "操作の後に詰め残した跡の印を監査が見つけない", broken: "ensure(true, Invariant::WaitOnce," },
             Keep { path: "crates/kome/src/tests.rs", needle: "fn waking_many_waits_that_share_another_target_compacts_that_queue_once() {", why: "他の資源も待つ待機をまとめて起こす試験が無い", broken: "fn shared_wake() {" },
             Keep { path: "crates/kome/src/wait.rs", needle: "entry.waiters.close_gap(kept, read, Invariant::WaitOnce)?;", why: "確定した待機の跡を、走査の後でまとめて閉じていない", broken: "" },
-            Keep { path: "crates/kome/src/wait.rs", needle: "self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.put(kept, thread, Invariant::WaitOnce)?;", why: "成立しない待機を、登録順のまま前へ寄せていない", broken: "" },
+            Keep { path: "crates/kome/src/wait.rs", needle: "self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.swap(kept, read, Invariant::WaitOnce)?;", why: "成立しない待機を、登録順のまま前へ寄せていない (入れ替えで寄せ、同じスレッドを二度並べない)", broken: "" },
             Keep { path: EFFECT_RS, needle: "        if self.interrupts == 0 {\n            return;\n        }\n        let removed = self.queue.remove_first(", why: "キューに中断の要求が無いのに、中断された実行が戻るたびに Effect のキューを全部探している (自前レビュー e1d5472 §P3)", broken: "        let removed = self.queue.remove_first(" },
             Keep { path: "crates/kome/src/store.rs", needle: "        self.items.extend(values);\n", why: "通信路へ足す中身を、要素ごとの反復で写している", broken: "        self.items.extend(values.iter().copied());\n" },
             Keep { path: "crates/kome/src/store.rs", needle: "    fn draining_copies_the_front_in_order_even_across_the_wrap() {", why: "環状の端をまたぐ取り出しの試験が無い", broken: "    fn drain_wrap() {" },
@@ -1708,6 +1756,28 @@ const DUE_REBUILD: &str = "        self.due_rebuild()?;";
 
 const WEEKLY: &str = ".github/workflows/weekly.yml";
 
+/// 資源の数を書くのは set_count (と試験のための corrupt_count) だけ、資源の数える「すべて」の待機の数を書くのは
+/// 待機の登録と取り外し (wait.rs の 2 か所) だけ。
+fn unset_targets(repo: &Repo, report: &mut Report) {
+    const ALLOWED_COUNT: [&str; 2] = ["        entry.count = next;\n", "        self.count = count;\n"];
+    const ALLOWED_ALL: [&str; 2] = [
+        "                object.all_waiters = object.all_waiters.checked_add(1).ok_or(Error::Broken(Invariant::WaitOnce))?;\n",
+        "                object.all_waiters = object.all_waiters.checked_sub(1).ok_or(Error::Broken(Invariant::WaitOnce))?;\n",
+    ];
+    let object = repo.text(OBJECT_RS);
+    let writes = object.matches(".count = ").count().saturating_add(object.matches(".count += ").count()).saturating_add(object.matches(".count -= ").count());
+    if writes != ALLOWED_COUNT.len() || ALLOWED_COUNT.iter().any(|allowed| !object.contains(allowed)) {
+        report.add_at(repo, OBJECT_RS, ".count", "資源の数を set_count の外で書いている (数が 0 と 0 でないの間を移ったときに、「すべて」の待機の数が 0 の対象の数が直らない)");
+    }
+    for (path, text) in kernel_files(repo) {
+        let writes = ["all_waiters = ", "all_waiters += ", "all_waiters -= "].iter().map(|write| text.matches(write).count()).fold(0usize, usize::saturating_add);
+        let allowed = if path == WAIT_RS { ALLOWED_ALL.iter().filter(|allowed| text.contains(*allowed)).count() } else { 0 };
+        if writes != allowed || (path == WAIT_RS && allowed != ALLOWED_ALL.len()) {
+            report.add_at(repo, path, "all_waiters", "資源の数える「すべて」の待機の数を、待機の登録と取り外しの外で書いている");
+        }
+    }
+}
+
 fn weekly_mutants(repo: &Repo, report: &mut Report) {
     const SHARD: &str = "--shard ${{ matrix.shard }}/";
     let text = repo.text(WEEKLY);
@@ -1837,6 +1907,7 @@ const AT_SCALE: &[(&str, &str)] = &[
     ("crowded_memory(&bench);", "外す (先頭へ、マッピング 4096 個)"),
     ("crowded_memory(&bench);", "(実行できる見え方なし、マッピング 4096 個)"),
     ("crowded_memory(&bench);", "(実行できる別名 1 個、マッピング 4097 個)"),
+    ("waiting_for_all(&bench);", "「すべて」で 64 個を待つ 255 本"),
 ];
 
 fn bench_at_scale(repo: &Repo, report: &mut Report) {
@@ -3703,6 +3774,21 @@ fn holders_name(repo: &Repo, report: &mut Report) {
     let files: Vec<(&str, &str)> = kernel_files(repo).collect();
     for (path, line, message) in crate::holders::check(&files) {
         report.add(&path, line, message);
+    }
+}
+
+fn observe_only_in_tests(repo: &Repo, report: &mut Report) {
+    // 呼んでよいのは kome の試験と、kome-testkit だけ (kome-lint は規則の文と壊し方に書くだけ)。
+    let allowed = |path: &str| path == TESTS_RS || path == "crates/kome/src/conform.rs" || path.starts_with("crates/kome-testkit/") || path.starts_with("crates/kome-lint/");
+    for (path, text) in repo.all().filter(|(path, _)| path.ends_with(".rs") && path.starts_with("crates/")) {
+        if allowed(path) {
+            continue;
+        }
+        for (at, line) in text.lines().enumerate() {
+            if (line.contains(".observe()") || line.trim_start().starts_with(".observe()")) && !line.trim_start().starts_with("//") {
+                report.add(path, at.saturating_add(1), "保持を確かめない読み出し (`observe()`) を使っている。Personality とホストは、保持しているプロセスを名指す口を使う");
+            }
+        }
     }
 }
 

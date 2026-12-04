@@ -83,7 +83,10 @@ Host が守ること:
   実行を始めるたびに、変換したコードが表を読む前に `SoftTlb::sync` を呼ぶ (写しから復元した後と、
   通知を取りこぼした後の表は、ここで空になる)。線形領域の中で実体を動かした後は `SoftTlb::flush` を呼ぶ。
   プロセスが終了したら (`Effect::ProcessExited`) `SpaceObserver::cleared` を呼ぶ。
-- コードを変換する前に `SoftTlb::protect_code` を呼ぶ。同じ実体を見せている他のプロセスの表が
+- コードを変換する前に `SoftTlb::protect_code` を呼ぶ。変換する側がどの実行の中にいるかを `Translator` で示す
+  (実行の中なら `Translator::Run(&実行権)`、実行の合間なら `Translator::Idle`)。その実行のほかに実行権を
+  貸している間は `CodeWritersRunning`、他のプロセスの実行の中からは `RunOfAnotherProcess` で拒む
+  (自前レビュー e1d5472 §S1、282563c §N1)。`CodePages` へ頁を加える口はこれだけである。同じ実体を見せている他のプロセスの表が
   あれば、返ってきた頁で `SoftTlb::bar_writes` を呼ぶ (すぐに効かせるため)。呼び忘れても、`CodePages`
   の変更の番号が進むので、その表は次の `SoftTlb::sync` (引数に `CodePages` を取る) か `SoftTlb::fill` で
   書き込みの側を全て空ける (自前レビュー 538391c S5)。表は集まりの識別と番号の組を覚えるので、別の集まりを

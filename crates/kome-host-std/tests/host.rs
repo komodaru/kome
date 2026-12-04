@@ -11,7 +11,7 @@ use std::time::{Duration, Instant as StdInstant};
 
 use kome::{
     AddrWidth, BackingOffset, Contents, Contexts, Deadline, Effect, Error, Executor, ExitCode, InstanceId, Instant,
-    Interruptible, Kernel, Limits, ObjectId, PageSize, Ran, RunPermit, SignalMode, SignalSpec, Start, Stop, Stopped,
+    Interruptible, Kernel, Limits, ObjectId, PageSize, ProcessId, Ran, RunPermit, SignalMode, SignalSpec, Start, Stop, Stopped,
     ThreadFate, ThreadId, ThreadPhase, WaitMode, WorkerId,
 };
 use kome_host_std::{Clock, FlatStore, Host, HostFault, Interrupt, Personality, Phase, fault};
@@ -477,14 +477,14 @@ fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {
         host.with(|state| {
             assert_eq!(state.kernel.now(), at);
             assert_eq!(state.kernel.next_deadline(), None);
-            assert_eq!(state.kernel.signal_count(object), Ok(2));
+            assert_eq!(state.kernel.signal_count(process, object), Ok(2));
         })
         .unwrap();
     }
 }
 
-/// 1 時間動いた Kernel の写しを、別の実行インスタンスとして復元する。タイマを一つ持つ。
-fn restored_after_an_hour() -> Result<(Kernel, kome::TimerId, ObjectId), Error> {
+/// 1 時間動いた Kernel の写しを、別の実行インスタンスとして復元する。タイマを一つ持つ。タイマ、それを作ったプロセス、通知先の資源を返す。
+fn restored_after_an_hour() -> Result<(Kernel, kome::TimerId, ProcessId, ObjectId), Error> {
     let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1))?;
     let page = PageSize::new(4096).ok_or(Error::Refused(kome::Refusal::Misaligned))?;
     let (process, _) = kernel.create_process(AddrWidth::Bits32, page)?;
@@ -492,14 +492,14 @@ fn restored_after_an_hour() -> Result<(Kernel, kome::TimerId, ObjectId), Error> 
     let timer = kernel.create_timer(process, object)?;
     while kernel.advance(Instant::from_nanos(3_600_000_000_000))?.more() {}
     let restored = kernel.snapshot()?.restore(InstanceId::new(2))?;
-    Ok((restored, timer, object))
+    Ok((restored, timer, process, object))
 }
 
 /// 自前レビュー 538391c H1 の再現例: 実時間の時計は 0 から始まるので、1 時間動いた Kernel の写しを載せると、
 /// 時計が 1 時間たって追いつくまで期限が一つも来なかった。時計は Kernel の時刻まで追いついてから進む。
 #[test]
 fn a_restored_kernel_keeps_its_deadlines_under_the_real_clock() {
-    let (restored, timer, object) = restored_after_an_hour().unwrap();
+    let (restored, timer, process, object) = restored_after_an_hour().unwrap();
     let host: Host<support::Guest, support::Watch> = Host::new(restored, support::Watch::default(), Clock::elapsed());
     let armed = host
         .with(|state| {
@@ -512,7 +512,7 @@ fn a_restored_kernel_keeps_its_deadlines_under_the_real_clock() {
         .unwrap();
     let started = StdInstant::now();
     loop {
-        let (count, now) = host.with(|state| (state.kernel.signal_count(object).unwrap(), state.kernel.now())).unwrap();
+        let (count, now) = host.with(|state| (state.kernel.signal_count(process, object).unwrap(), state.kernel.now())).unwrap();
         if count == 1 {
             assert!(now >= armed);
             break;
@@ -525,7 +525,7 @@ fn a_restored_kernel_keeps_its_deadlines_under_the_real_clock() {
 /// 手で進める時計も同じく、Kernel の時刻より遅れていれば追いつく。
 #[test]
 fn a_restored_kernel_keeps_its_deadlines_under_a_manual_clock() {
-    let (restored, timer, object) = restored_after_an_hour().unwrap();
+    let (restored, timer, process, object) = restored_after_an_hour().unwrap();
     let hour = Instant::from_nanos(3_600_000_000_000);
     let host: Host<support::Guest, support::Watch> = Host::new(restored, support::Watch::default(), Clock::manual(Instant::ZERO));
     host.with(|state| {
@@ -535,9 +535,9 @@ fn a_restored_kernel_keeps_its_deadlines_under_a_manual_clock() {
     .unwrap();
     // 時計は 1 時間に追いついているので、そこから 10 進めれば来る。
     host.advance_clock(Instant::from_nanos(hour.nanos() + 9)).unwrap();
-    assert_eq!(host.with(|state| state.kernel.signal_count(object).unwrap()).unwrap(), 0);
+    assert_eq!(host.with(|state| state.kernel.signal_count(process, object).unwrap()).unwrap(), 0);
     host.advance_clock(Instant::from_nanos(hour.nanos() + 10)).unwrap();
-    assert_eq!(host.with(|state| (state.kernel.signal_count(object).unwrap(), state.kernel.now())).unwrap(), (1, Instant::from_nanos(hour.nanos() + 10)));
+    assert_eq!(host.with(|state| (state.kernel.signal_count(process, object).unwrap(), state.kernel.now())).unwrap(), (1, Instant::from_nanos(hour.nanos() + 10)));
 }
 
 /// Effect を受け取るたびに、今の時刻にタイマを設定する Personality (レビュー cfdfa0a §1.2 の再現)。
@@ -585,7 +585,7 @@ fn arm_from_effects(exits: usize, now: usize, page: PageSize) -> Result<Left, Ho
     let personality = ArmOnExit { timers, later_from: exits.saturating_sub(now) };
     let host: Host<support::Guest, ArmOnExit> = Host::new(kernel, personality, Clock::manual(at));
     host.with(|state| threads.iter().try_for_each(|thread| state.kernel.terminate_thread(*thread, kome::ExitCode::new(1))))??;
-    host.with(|state| Left { next: state.kernel.next_deadline(), count: state.kernel.signal_count(object), now: state.kernel.now() })
+    host.with(|state| Left { next: state.kernel.next_deadline(), count: state.kernel.signal_count(process, object), now: state.kernel.now() })
 }
 
 /// Effect の処理の中で設定された今の時刻のタイマも、`with` が戻る前に処理する。

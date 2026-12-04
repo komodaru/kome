@@ -315,7 +315,7 @@ impl Kernel {
     fn quiet(&self, timer: TimerId) -> Result<bool, Error> {
         let record = self.timers.get(timer).ok_or(Error::Broken(Invariant::TimeOrder))?;
         let object = self.objects.get(record.object).ok_or(Error::Broken(Invariant::TimeOrder))?;
-        Ok(object.count != 0 || object.waiters.is_empty())
+        Ok(object.count() != 0 || object.waiters.is_empty())
     }
 
     /// `entry` が、`stop` (まとめて進める範囲を止める期限) より前に来る、`to` までの静かなタイマの期限か。
@@ -388,15 +388,16 @@ impl Kernel {
     /// - 前: `timer` は静か (足しても待機は起きない)
     /// - 拒む: `timer` か通知先が無いか、設定が `entry` と食い違うか、最後の周期の時刻が表せなければ `Broken(TimeOrder)`
     /// - 後: 通知先の数が (追加の周期の数 + 1) だけ増える (上限で止まる) @test(coasting_matches_one_deadline_at_a_time_in_any_small_world)
-    /// - 変える: self.objects
+    /// - 変える: self.objects, self.threads
     /// - 失敗: 何も変えない
     /// - 不変: 成立した待機を登録したまま残さない (数が 0 でない資源に、成立していない待機が増えることはない) @inv(WAIT-2)
+    #[inline(always)]
     fn roll(&mut self, timer: TimerId, entry: DueEntry, limit: Bound) -> Result<(Armed, u64, Instant), Error> {
         let armed = self.booked(timer, entry)?;
         let (extra, last) = last_period(limit, entry.at, armed.period).ok_or(Error::Broken(Invariant::TimeOrder))?;
         let object = self.timers.get(timer).ok_or(Error::Broken(Invariant::TimeOrder))?.object;
-        let target = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::TimeOrder))?;
-        target.count = target.count.saturating_add(extra).saturating_add(1).min(target.max);
+        let target = self.objects.get(object).ok_or(Error::Broken(Invariant::TimeOrder))?;
+        self.set_count(object, target.count().saturating_add(extra).saturating_add(1).min(target.max))?;
         Ok((armed, extra, last))
     }
 

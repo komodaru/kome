@@ -19,7 +19,7 @@ use std::process::Command;
 
 use kome::{
     Access, AddrWidth, BackingId, BackingOffset, BackingPage, CodePages, Error, ExitCode, GuestAddr, GuestRange, InstanceId, Kernel, Limits,
-    LinearLayout, MapChange, MapGen, MapSource, NotFast, PageSize, ProcessId, Prot, Refusal, SoftTlb, SpaceObserver, map_observed,
+    LinearLayout, MapChange, MapGen, MapSource, NotFast, PageSize, ProcessId, Prot, Refusal, SoftTlb, SpaceObserver, Translator, map_observed,
     protect_observed, unmap_observed,
 };
 use kome_testkit::noise;
@@ -143,7 +143,7 @@ impl World {
                     Err(NotFast::Kernel(error)) => panic!("fill が {error:?}"),
                 }
             }
-            Op::Translate { p, page, tell } => match self.tlbs[p].protect_code(&self.kernel, &mut self.code, GuestAddr::new(page * PAGE + 1)) {
+            Op::Translate { p, page, tell } => match self.tlbs[p].protect_code(&self.kernel, &mut self.code, GuestAddr::new(page * PAGE + 1), Translator::Idle) {
                 Ok(code_page) => {
                     // 知らせない表は、次の fill (合わせる) で気づく。
                     if tell {
@@ -280,7 +280,7 @@ fn ops(bytes: &[u8]) -> Vec<Op> {
 
 /// 終了しないプロセスは、比べる対象に入らない。使われていることだけ確かめる。
 fn keeper_lives(world: &World) {
-    assert!(world.kernel.backing_len(world.backing).is_ok());
+    assert!(world.kernel.observe().backing_len(world.backing).is_ok());
     assert!(world.kernel.mapping_count(world.keeper).is_ok());
 }
 

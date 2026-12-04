@@ -60,6 +60,7 @@ use crate::id::{BackingId, ProcessId};
 use crate::io::HostError;
 use crate::kernel::{InstanceId, Kernel};
 use crate::mem::{MapGen, MapSource, MappingInfo, MemFault};
+use crate::sched::RunPermit;
 use crate::store::List;
 
 /// 線形領域の中の位置 (先頭からのバイト数)。
@@ -596,6 +597,15 @@ fn insert_sorted(list: &mut List<BackingPage>, page: BackingPage) -> Result<bool
 /// ```compile_fail
 /// let _ = kome::CodePages::new(kome::PageSize::new(4096).unwrap());
 /// ```
+///
+/// 頁を加えるのは [`SoftTlb::protect_code`] だけで、実行を確かめずに加える口は外から呼べない
+/// (自前レビュー 282563c §N1)。
+///
+/// ```compile_fail
+/// fn add(code: &mut kome::CodePages, page: kome::BackingPage) {
+///     let _ = code.protect(page);
+/// }
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct CodePages {
     granule: PageSize,
@@ -674,8 +684,8 @@ impl CodePages {
         BackingPage { backing, at: page_base(self.granule, offset.get()), granule: self.granule }
     }
 
-    /// `page` を加える。新しく加えたら `true`。加えた後、その実体を見せている全てのプロセスの表で
-    /// [`SoftTlb::bar_writes`] を呼ぶ。
+    /// `page` を加える。新しく加えたら `true`。外からは [`SoftTlb::protect_code`] だけを通す (実行の確かめを
+    /// 飛ばして頁を加えさせない。自前レビュー 282563c §N1)。
     ///
     /// # 契約
     /// - 前: なし
@@ -683,7 +693,7 @@ impl CodePages {
     /// - 後: `page` が入り、新しく入れたときだけ真で、そのとき変更の番号が一つ進む @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(a_table_notices_code_pages_added_through_another_table)
     /// - 変える: self.pages, self.changes
     /// - 失敗: 何も変えない @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(code_pages_refuse_a_page_of_another_granule)
-    pub fn protect(&mut self, page: BackingPage) -> Result<bool, Error> {
+    pub(crate) fn protect(&mut self, page: BackingPage) -> Result<bool, Error> {
         if page.granule != self.granule {
             return Err(Error::Refused(Refusal::Misaligned));
         }
@@ -762,6 +772,16 @@ impl CodePages {
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
     }
+}
+
+/// コードを変換する側が、どの実行の中にいるか ([`SoftTlb::protect_code`])。実行権の数だけでは、呼ぶ側の実行と
+/// ほかの worker の実行を見分けられない (自前レビュー 282563c §N1)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Translator<'a> {
+    /// 貸した実行権の実行の中から変換する。その実行のスレッドは、表のプロセスのものでなければならない。
+    Run(&'a RunPermit),
+    /// どの実行の中でもない (ホストが実行の合間に変換する)。実行権を一つも貸していないときだけ守れる。
+    Idle,
 }
 
 /// 表を埋められなかった理由。どれも、そのアクセスを基準の経路で行えば正しい結果になる。
@@ -977,19 +997,31 @@ impl<W: TlbWord> SoftTlb<W> {
     /// `code` に加え、この表の書き込みの側を空ける。返した頁を見せている他のプロセスの表には、
     /// [`SoftTlb::bar_writes`] を呼ぶ。
     ///
-    /// 他の worker が実行権を持っている間は拒む。その worker は、自分の表の書き込みの項目を通して、守る前の
-    /// 頁へ錠の外で書ける。次に表を合わせる ([`SoftTlb::sync`]) までの書き込みは、変換済みのコードに反映されない
-    /// (自前レビュー e1d5472 §S1)。worker が複数のホストは、他の実行を止めて (中断を求め、実行権が返るのを待って)
-    /// から呼ぶ。実行権を持つのが一つだけなら、それは呼んでいる側の実行である。
+    /// 変換する側がどの実行の中にいるかを `by` で示す ([`Translator`])。その実行のほかに実行権を貸している間は
+    /// 拒む。他の worker は、自分の表の書き込みの項目を通して、守る前の頁へ錠の外で書ける。次に表を合わせる
+    /// ([`SoftTlb::sync`]) までの書き込みは、変換済みのコードに反映されない (自前レビュー e1d5472 §S1)。
+    /// worker が複数のホストは、他の実行を止めて (中断を求め、実行権が返るのを待って) から呼ぶ。
+    /// 実行権の数だけで判断すると、実行の外から呼んだときに、ほかの worker の実行一つを呼ぶ側の実行と取り違える
+    /// (自前レビュー 282563c §N1)。
     ///
     /// # 契約
-    /// - 前: 実行権が一つ貸してあるなら、その実行の中から呼ぶ @caller
-    /// - 拒む: 実行権を二つ以上貸していれば `Kernel(Refused(CodeWritersRunning))` @test(code_is_not_protected_while_another_worker_runs)。基準の経路が実行を拒むなら同じ `Kernel` か `Fault`。集まりを伸ばせなければ `Kernel(Exhausted(HostMemory))` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_page_holding_translated_code_is_never_written_through_the_table)
+    /// - 前: なし
+    /// - 拒む: `by` が `Run` で、その実行権をこの `Kernel` が貸していなければ `Kernel(Foreign)` か `Kernel(Refused(StalePermit))`、その実行のプロセスが表のプロセスでなければ `Kernel(Refused(RunOfAnotherProcess))` @test(code_is_protected_only_from_inside_the_one_run_of_its_process)。`by` の実行のほかに実行権を貸していれば `Kernel(Refused(CodeWritersRunning))` @test(code_is_not_protected_while_another_worker_runs) @test(code_is_protected_only_from_inside_the_one_run_of_its_process)。基準の経路が実行を拒むなら同じ `Kernel` か `Fault`。集まりを伸ばせなければ `Kernel(Exhausted(HostMemory))` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 後: `addr` を含む実体の頁が `code` に入り、この表のその頁の書き込みの側は当たらない。その頁を返す @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 変える: self.entries, self.code_seen, code.pages, code.changes
-    /// - 失敗: 何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does)
-    pub fn protect_code(&mut self, kernel: &Kernel, code: &mut CodePages, addr: GuestAddr) -> Result<BackingPage, NotFast> {
-        if kernel.running_count() > 1 {
+    /// - 失敗: 何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does) @test(code_is_protected_only_from_inside_the_one_run_of_its_process)
+    pub fn protect_code(&mut self, kernel: &Kernel, code: &mut CodePages, addr: GuestAddr, by: Translator<'_>) -> Result<BackingPage, NotFast> {
+        let own = match by {
+            Translator::Run(permit) => {
+                kernel.lent(permit).map_err(NotFast::Kernel)?;
+                if permit.process() != self.process {
+                    return Err(NotFast::Kernel(Error::Refused(Refusal::RunOfAnotherProcess)));
+                }
+                1
+            }
+            Translator::Idle => 0,
+        };
+        if kernel.running_count() > own {
             return Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning)));
         }
         let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;
@@ -1451,7 +1483,7 @@ mod tests {
         while kernel.poll_effect().is_some() {}
         assert!(matches!(gone.fill(&kernel, &layout, &code, GuestAddr::new(0x1010), Access::Read), Err(NotFast::Kernel(Error::Stale(_)))));
         let mut spare = kernel.code_pages(page()).unwrap();
-        assert!(matches!(gone.protect_code(&kernel, &mut spare, GuestAddr::new(0x1010)), Err(NotFast::Kernel(Error::Stale(_)))));
+        assert!(matches!(gone.protect_code(&kernel, &mut spare, GuestAddr::new(0x1010), Translator::Idle), Err(NotFast::Kernel(Error::Stale(_)))));
     }
 
     #[test]
@@ -1562,7 +1594,7 @@ mod tests {
         tlb.fill(&kernel, &layout, &code, GuestAddr::new(0x6008), Access::Write).unwrap();
         assert!(tlb.probe(alias, Access::Write).is_some());
         // 0x1000 のコードを変換する。別名の書き込みの側が空き、埋め直しも遅い経路へ落ちる。
-        let page = tlb.protect_code(&kernel, &mut code, GuestAddr::new(0x1234)).unwrap();
+        let page = tlb.protect_code(&kernel, &mut code, GuestAddr::new(0x1234), Translator::Idle).unwrap();
         assert_eq!((page.backing(), page.offset(), code.len(), code.holds(page)), (backing, BackingOffset::new(PAGE), 1, true));
         assert!(!code.is_empty());
         assert_eq!((tlb.probe(alias, Access::Write), tlb.probe(alias, Access::Read).is_some()), (None, true));
@@ -1571,7 +1603,7 @@ mod tests {
         // 同じ実体の隣の頁は、書けるまま。
         assert!(tlb.probe(GuestAddr::new(0x6008), Access::Write).is_some());
         // 実行できない場所のコードは変換できない。集まりも変わらない。
-        assert!(matches!(tlb.protect_code(&kernel, &mut code, alias), Err(NotFast::Fault(_))));
+        assert!(matches!(tlb.protect_code(&kernel, &mut code, alias, Translator::Idle), Err(NotFast::Fault(_))));
         assert_eq!((code.protect(page), code.len()), (Ok(false), 1));
         // コードを捨てて頁を外すと、また速い経路で書ける。
         assert_eq!((code.release(page), code.release(page), code.is_empty()), (true, false, true));
@@ -1580,11 +1612,38 @@ mod tests {
         // 実体ごと忘れる口は、その実体の頁だけを外す。
         let other = kernel.create_backing(process, PAGE).unwrap();
         map_observed(&mut kernel, &mut tlb, process, range(0x9000, PAGE), backed(other, 0), Prot::READ_EXECUTE).unwrap();
-        tlb.protect_code(&kernel, &mut code, GuestAddr::new(0x1000)).unwrap();
-        let kept = tlb.protect_code(&kernel, &mut code, GuestAddr::new(0x9000)).unwrap();
+        tlb.protect_code(&kernel, &mut code, GuestAddr::new(0x1000), Translator::Idle).unwrap();
+        let kept = tlb.protect_code(&kernel, &mut code, GuestAddr::new(0x9000), Translator::Idle).unwrap();
         assert_eq!(code.len(), 2);
         code.forget(backing);
         assert_eq!((code.len(), code.holds(kept), code.holds(page)), (1, true, false));
+    }
+
+    /// 実体の同じ頁を、実行できる場所 (`text`) と書ける場所 (`alias`) の二か所に見せたプロセス。表は `alias` への
+    /// 書き込みを載せてある。
+    struct Aliased {
+        kernel: Kernel,
+        process: ProcessId,
+        layout: LinearLayout,
+        code: CodePages,
+        tlb: SoftTlb<u32>,
+        text: GuestAddr,
+        alias: GuestAddr,
+    }
+
+    fn aliased(workers: u32) -> Aliased {
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
+        let (process, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
+        let backing = kernel.create_backing(process, 2 * PAGE).unwrap();
+        let mut layout = LinearLayout::new(8 * PAGE, page());
+        layout.place(backing, 2 * PAGE).unwrap();
+        let code = kernel.code_pages(page()).unwrap();
+        let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
+        map_observed(&mut kernel, &mut tlb, process, range(0x1000, PAGE), backed(backing, 0), Prot::READ_EXECUTE).unwrap();
+        map_observed(&mut kernel, &mut tlb, process, range(0x5000, PAGE), backed(backing, 0), Prot::READ_WRITE).unwrap();
+        let (text, alias) = (GuestAddr::new(0x1000), GuestAddr::new(0x5008));
+        tlb.fill(&kernel, &layout, &code, alias, Access::Write).unwrap();
+        Aliased { kernel, process, layout, code, tlb, text, alias }
     }
 
     /// 自前レビュー e1d5472 §S1: 他の worker が実行権を持っている間にコードの頁を守ると、その worker は自分の表の
@@ -1594,23 +1653,13 @@ mod tests {
     fn code_is_not_protected_while_another_worker_runs() {
         use crate::WorkerId;
         use crate::thread::Start;
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(3)).unwrap();
-        let (process, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
-        let backing = kernel.create_backing(process, 2 * PAGE).unwrap();
-        let mut layout = LinearLayout::new(8 * PAGE, page());
-        layout.place(backing, 2 * PAGE).unwrap();
+        let Aliased { mut kernel, process, layout, mut code, mut tlb, text, alias } = aliased(3);
         for _ in 0..3 {
             kernel.create_thread(process, Start::Ready).unwrap();
         }
-        let mut code = kernel.code_pages(page()).unwrap();
-        let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
-        map_observed(&mut kernel, &mut tlb, process, range(0x1000, PAGE), backed(backing, 0), Prot::READ_EXECUTE).unwrap();
-        map_observed(&mut kernel, &mut tlb, process, range(0x5000, PAGE), backed(backing, 0), Prot::READ_WRITE).unwrap();
-        let (text, alias) = (GuestAddr::new(0x1000), GuestAddr::new(0x5008));
-        tlb.fill(&kernel, &layout, &code, alias, Access::Write).unwrap();
         // 一つめの実行 (呼ぶ側) だけなら守れる。捨てて、書ける項目を戻す。
         let first = kernel.grant(WorkerId::new(0)).unwrap().unwrap();
-        let page = tlb.protect_code(&kernel, &mut code, text).unwrap();
+        let page = tlb.protect_code(&kernel, &mut code, text, Translator::Run(&first)).unwrap();
         assert!(code.release(page));
         tlb.fill(&kernel, &layout, &code, alias, Access::Write).unwrap();
         // 二つめ、三つめの実行がある間は拒む。集まりも、番号も、表の書き込みの項目も変わらない。
@@ -1619,9 +1668,9 @@ mod tests {
         for running in [3, 2] {
             assert_eq!(kernel.running_count(), running);
             let before = (code.len(), code.changes());
-            assert_eq!(tlb.protect_code(&kernel, &mut code, text), Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))));
+            assert_eq!(tlb.protect_code(&kernel, &mut code, text, Translator::Run(&first)), Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))));
             // 実行できない場所でも、先に実行の数で拒む (場所によって答えが変わらない)。
-            assert_eq!(tlb.protect_code(&kernel, &mut code, alias), Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))));
+            assert_eq!(tlb.protect_code(&kernel, &mut code, alias, Translator::Run(&first)), Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))));
             assert_eq!(((code.len(), code.changes()), tlb.probe(alias, Access::Write).is_some()), (before, true));
             if running == 3 {
                 kernel.abandon_run(third.worker(), third.run()).unwrap();
@@ -1630,10 +1679,61 @@ mod tests {
         // 他の実行が返れば、また守れる。
         kernel.abandon_run(second.worker(), second.run()).unwrap();
         assert_eq!(kernel.running_count(), 1);
-        let page = tlb.protect_code(&kernel, &mut code, text).unwrap();
+        let page = tlb.protect_code(&kernel, &mut code, text, Translator::Run(&first)).unwrap();
         assert_eq!((code.holds(page), tlb.probe(alias, Access::Write)), (true, None));
         kernel.abandon_run(first.worker(), first.run()).unwrap();
-        assert_eq!((kernel.running_count(), tlb.protect_code(&kernel, &mut code, text)), (0, Ok(page)));
+        assert_eq!((kernel.running_count(), tlb.protect_code(&kernel, &mut code, text, Translator::Idle)), (0, Ok(page)));
+    }
+
+    /// 自前レビュー 282563c §N1 の再現例: 実行権の数だけで判断していたので、実行の外から (ホストが合間に) 守ると、
+    /// ほかの worker の実行一つを呼ぶ側の実行と取り違えて守れた。その worker の表には書き込みの項目が残る。
+    /// 実行権を示して呼ぶ: 実行の外からは一つも貸していないときだけ、実行の中からはその一つだけのとき、
+    /// 表のプロセスの実行からだけ守れる。拒むときは集まりも番号も表も変えない。
+    #[test]
+    fn code_is_protected_only_from_inside_the_one_run_of_its_process() {
+        use crate::WorkerId;
+        use crate::thread::Start;
+        let Aliased { mut kernel, process, layout, mut code, mut tlb, text, alias } = aliased(2);
+        let (other, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
+        kernel.create_thread(process, Start::Ready).unwrap();
+        kernel.create_thread(other, Start::Ready).unwrap();
+        let refused = |tlb: &mut SoftTlb<u32>, code: &mut CodePages, kernel: &Kernel, by: Translator<'_>| {
+            let before = (code.len(), code.changes(), tlb.probe(alias, Access::Write));
+            let got = tlb.protect_code(kernel, code, text, by);
+            assert_eq!((code.len(), code.changes(), tlb.probe(alias, Access::Write)), before, "{by:?}");
+            got
+        };
+        // 先に貸すのは表のプロセスのスレッド。もう一つの worker が他のプロセスを実行する。
+        let mine = kernel.grant(WorkerId::new(0)).unwrap().unwrap();
+        let theirs = kernel.grant(WorkerId::new(1)).unwrap().unwrap();
+        assert_eq!((mine.process(), theirs.process(), kernel.running_count()), (process, other, 2));
+        kernel.abandon_run(mine.worker(), mine.run()).unwrap();
+        // 実行の外から: ほかの worker の実行が一つあるだけでも拒む (以前は守れた)。
+        assert_eq!(refused(&mut tlb, &mut code, &kernel, Translator::Idle), Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))));
+        // 他のプロセスの実行の中から: 表のプロセスの実行ではないので拒む。
+        assert_eq!(refused(&mut tlb, &mut code, &kernel, Translator::Run(&theirs)), Err(NotFast::Kernel(Error::Refused(Refusal::RunOfAnotherProcess))));
+        // 返した実行権、別の実行インスタンスの実行権を示しても拒む。
+        assert_eq!(refused(&mut tlb, &mut code, &kernel, Translator::Run(&mine)), Err(NotFast::Kernel(Error::Refused(Refusal::StalePermit))));
+        let mut foreign = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap();
+        let (elsewhere, _) = foreign.create_process(AddrWidth::Bits32, page()).unwrap();
+        foreign.create_thread(elsewhere, Start::Ready).unwrap();
+        let stranger = foreign.grant(WorkerId::new(0)).unwrap().unwrap();
+        assert_eq!(refused(&mut tlb, &mut code, &kernel, Translator::Run(&stranger)), Err(NotFast::Kernel(Error::Foreign)));
+        // 他の実行が返れば、実行の外から守れる。
+        kernel.abandon_run(theirs.worker(), theirs.run()).unwrap();
+        let page = tlb.protect_code(&kernel, &mut code, text, Translator::Idle).unwrap();
+        assert_eq!((code.holds(page), tlb.probe(alias, Access::Write)), (true, None));
+        assert!(code.release(page));
+        // 表のプロセスの実行が一つだけなら、その実行の中から守れる。実行の外からは拒む (呼ぶ側はその実行ではない)。
+        tlb.fill(&kernel, &layout, &code, alias, Access::Write).unwrap();
+        kernel.create_thread(process, Start::Ready).unwrap();
+        let again = kernel.grant(WorkerId::new(0)).unwrap().unwrap();
+        assert_eq!(again.process(), process);
+        assert_eq!(refused(&mut tlb, &mut code, &kernel, Translator::Idle), Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))));
+        assert_eq!(tlb.protect_code(&kernel, &mut code, text, Translator::Run(&again)), Ok(page));
+        assert_eq!(tlb.probe(alias, Access::Write), None);
+        kernel.abandon_run(again.worker(), again.run()).unwrap();
+        foreign.abandon_run(stranger.worker(), stranger.run()).unwrap();
     }
 
     /// 自前レビュー 538391c S5 の再現例: 別のプロセスの表を通してコードの頁を加え、書いている側の表に
@@ -1672,7 +1772,7 @@ mod tests {
         written.fill(&kernel, &layout, &code, neighbour, Access::Write).unwrap();
         assert_eq!(code.changes(), 0);
         // runner がこの頁のコードを変換する。written には bar_writes を呼ばない。
-        let page = running.protect_code(&kernel, &mut code, GuestAddr::new(0x1000)).unwrap();
+        let page = running.protect_code(&kernel, &mut code, GuestAddr::new(0x1000), Translator::Idle).unwrap();
         assert_eq!(code.changes(), 1);
         // 加え直しても番号は進まない。
         assert_eq!(code.protect(page), Ok(false));
@@ -1692,7 +1792,7 @@ mod tests {
         let other = kernel.create_backing(writer, PAGE).unwrap();
         kernel.retain_backing(runner, other).unwrap();
         map_observed(&mut kernel, &mut running, runner, range(0x9000, PAGE), backed(other, 0), Prot::READ_EXECUTE).unwrap();
-        running.protect_code(&kernel, &mut code, GuestAddr::new(0x9000)).unwrap();
+        running.protect_code(&kernel, &mut code, GuestAddr::new(0x9000), Translator::Idle).unwrap();
         written.fill(&kernel, &layout, &code, code_addr, Access::Read).unwrap();
         assert_eq!(written.probe(neighbour, Access::Write), None);
         // 番号が溢れる変更は、何も変えずに拒む。
@@ -1713,7 +1813,7 @@ mod tests {
             let TwoTables { mut kernel, layout, mut written, mut running, .. } = two_tables(2);
             let mut old = kernel.code_pages(page()).unwrap();
             // 旧い集まりに B を加える (番号 1)。writer には知らせず、writer は合わせてから A を書ける項目を持つ。
-            running.protect_code(&kernel, &mut old, GuestAddr::new(0x2000)).unwrap();
+            running.protect_code(&kernel, &mut old, GuestAddr::new(0x2000), Translator::Idle).unwrap();
             assert_eq!(old.changes(), 1);
             written.sync(&kernel, &old);
             written.fill(&kernel, &layout, &old, GuestAddr::new(0x5010), Access::Write).unwrap();
@@ -1725,7 +1825,7 @@ mod tests {
         let (mut kernel, mut written, mut running, old) = setup();
         let mut fresh = kernel.code_pages(page()).unwrap();
         assert_ne!(fresh.set, old.set);
-        running.protect_code(&kernel, &mut fresh, GuestAddr::new(0x1000)).unwrap();
+        running.protect_code(&kernel, &mut fresh, GuestAddr::new(0x1000), Translator::Idle).unwrap();
         assert_eq!(fresh.changes(), old.changes());
         written.sync(&kernel, &fresh);
         assert_eq!(written.probe(a, Access::Write), None, "差し替えた集まりに加えた頁へ、速い経路で書けた");
@@ -1735,7 +1835,7 @@ mod tests {
         let set = same.set;
         same.clear();
         assert_eq!((same.len(), same.changes(), same.set), (0, 1, set));
-        running.protect_code(&kernel, &mut same, GuestAddr::new(0x1000)).unwrap();
+        running.protect_code(&kernel, &mut same, GuestAddr::new(0x1000), Translator::Idle).unwrap();
         assert_eq!(same.changes(), 2);
         written.sync(&kernel, &same);
         assert_eq!(written.probe(a, Access::Write), None);
@@ -1794,14 +1894,14 @@ mod tests {
         assert_eq!(large.fill(&kernel, &layout, &code, alias, Access::Write), Err(NotFast::Slow));
         assert_eq!(large.fill(&kernel, &layout, &code, alias, Access::Read), Err(NotFast::Slow));
         // 4 KiB の側でコードを変換する。頁は粒度で区切り、8 KiB の表へ知らせても何も変わらない。
-        let page = small.protect_code(&kernel, &mut code, GuestAddr::new(0x1004)).unwrap();
+        let page = small.protect_code(&kernel, &mut code, GuestAddr::new(0x1004), Translator::Idle).unwrap();
         assert_eq!(page, code.page_of(backing, BackingOffset::new(2 * PAGE + 0x123)));
         large.bar_writes(page);
         assert_eq!((large.probe(alias, Access::Write), large.fill(&kernel, &layout, &code, alias, Access::Write)), (None, Err(NotFast::Slow)));
         // 大きい側でコードを変換しても、頁はコードの粒度で区切る (位置 0x2000 の 4 KiB)。
         let mapped = map_observed(&mut kernel, &mut large, b, range(0x8000, 2 * PAGE), backed(backing, 2 * PAGE), Prot::READ_EXECUTE);
         mapped.unwrap();
-        assert_eq!(large.protect_code(&kernel, &mut code, GuestAddr::new(0x9004)), Ok(code.page_of(backing, BackingOffset::new(3 * PAGE))));
+        assert_eq!(large.protect_code(&kernel, &mut code, GuestAddr::new(0x9004), Translator::Idle), Ok(code.page_of(backing, BackingOffset::new(3 * PAGE))));
         assert_eq!(code.len(), 2);
     }
 
@@ -1818,7 +1918,7 @@ mod tests {
         let mut small: SoftTlb<u32> = SoftTlb::new(a, page(), 8).unwrap();
         map_observed(&mut kernel, &mut small, a, range(0x1000, PAGE), backed(backing, 3 * PAGE), Prot::READ_EXECUTE).unwrap();
         // 実体の 0x3000 の 4 KiB の頁。
-        let four = small.protect_code(&kernel, &mut small_code, GuestAddr::new(0x1004)).unwrap();
+        let four = small.protect_code(&kernel, &mut small_code, GuestAddr::new(0x1004), Translator::Idle).unwrap();
         assert_eq!((four.granule(), four.offset()), (page(), BackingOffset::new(3 * PAGE)));
         assert_eq!(big_code.protect(four), Err(Error::Refused(Refusal::Misaligned)));
         assert!(big_code.is_empty());

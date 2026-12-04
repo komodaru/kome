@@ -404,7 +404,7 @@ impl Sim {
 
     /// いま在るメモリ実体か。
     fn backed(&self) -> impl Fn(&BackingId) -> bool + '_ {
-        |backing| self.k.backing_len(*backing).is_ok()
+        |backing| self.k.observe().backing_len(*backing).is_ok()
     }
 
     /// 資源を持てるプロセスと、`pool` の中の相手を一つずつ選ぶ。片方が無くても、入力は両方ぶん読む。
@@ -456,7 +456,7 @@ impl Sim {
     }
 
     fn exists(&self) -> impl Fn(&ObjectId) -> bool + '_ {
-        |object| self.k.signal_count(*object).is_ok()
+        |object| self.k.observe().signal_count(*object).is_ok()
     }
 
     fn io_in(&self, phases: &'static [IoPhase]) -> impl Fn(&IoId) -> bool + '_ {
@@ -611,7 +611,7 @@ impl Sim {
                 if self.blocked.iter().any(|(thread, wait)| waits(thread) && wait.targets.contains(&object)) {
                     return Err(format!("OBJ-1: 待機の対象を破棄した: {object:?}"));
                 }
-                if self.k.signal_count(object) != Err(Error::Stale(Tag::Object)) {
+                if self.k.observe().signal_count(object) != Err(Error::Stale(Tag::Object)) {
                     return Err(format!("ID-1: 破棄した資源の ID がまだ生きている: {object:?}"));
                 }
             }
@@ -715,9 +715,50 @@ impl Sim {
         Ok(())
     }
 
+    /// 読むだけの口が、保持しているプロセスにだけ答えることを、生きている全てのプロセスと資源の組で比べる
+    /// (自前レビュー e1d5472 §S2)。答える値は、保持を確かめない読み出しと同じ。通信路の端の保持はモデル (`pipes`) で
+    /// 決める: 量はどちらかの端、次の長さは受ける端。
+    fn check_reads(&mut self) -> Result<(), String> {
+        let not_held = Some(Error::Refused(Refusal::NotHeld));
+        let mut reached = Vec::new();
+        for process in self.processes.iter().copied().filter(self.alive()) {
+            for object in self.objects.iter().copied().filter(self.exists()) {
+                let held = self.k.object_holds(process, object).is_ok_and(|held| held > 0);
+                let (got, seen) = (self.k.signal_count(process, object), self.k.observe().signal_count(object));
+                if (held && got != seen) || (!held && got.err() != not_held) {
+                    return Err(format!("S2: {process:?} が {object:?} の数を読むと {got:?} (保持 {held}、数 {seen:?})"));
+                }
+                reached.push(if held { "read:held" } else { "read:not-held" });
+            }
+            for backing in self.backings.iter().copied().filter(self.backed()) {
+                let held = self.k.backing_holds(process, backing).is_ok_and(|held| held > 0);
+                let (got, seen) = (self.k.backing_len(process, backing), self.k.observe().backing_len(backing));
+                if (held && got != seen) || (!held && got.err() != not_held) {
+                    return Err(format!("S2: {process:?} が {backing:?} の長さを読むと {got:?} (保持 {held}、長さ {seen:?})"));
+                }
+            }
+            for (channel, (pipe, ..)) in self.pipes.iter().filter(|(_, (pipe, ..))| !pipe.gone()) {
+                let (sends, receives) = (pipe.holds(process, true), pipe.holds(process, false));
+                let (queued, seen) = (self.k.channel_queued(process, *channel), self.k.observe().channel_queued(*channel));
+                if ((sends || receives) && queued != seen) || (!(sends || receives) && queued.err() != not_held) {
+                    return Err(format!("S2: {process:?} が {channel:?} の量を読むと {queued:?} (送る端 {sends}、受ける端 {receives}、量 {seen:?})"));
+                }
+                let (next, seen) = (self.k.next_message_len(process, *channel), self.k.observe().next_message_len(*channel));
+                if (receives && next != seen) || (!receives && next.err() != not_held) {
+                    return Err(format!("S2: {process:?} が {channel:?} の次の長さを読むと {next:?} (受ける端 {receives}、長さ {seen:?})"));
+                }
+                if sends && !receives {
+                    reached.push("read:send-end-only");
+                }
+            }
+        }
+        self.reached.extend(reached);
+        Ok(())
+    }
+
     fn check_counts(&self) -> Result<(), String> {
         for (object, expected) in &self.counted {
-            let actual = self.k.signal_count(*object);
+            let actual = self.k.observe().signal_count(*object);
             if actual != Ok(*expected) {
                 return Err(format!("{object:?} の数が {actual:?}、増減の合計は {expected}"));
             }
@@ -1011,7 +1052,7 @@ impl Sim {
     fn check_pipes(&mut self) -> Result<(), String> {
         let mut reclaimed = Vec::new();
         for (channel, (pipe, readable, writable)) in &self.pipes {
-            let queued = self.k.channel_queued(*channel);
+            let queued = self.k.observe().channel_queued(*channel);
             if pipe.gone() {
                 if queued != Err(Error::Stale(Tag::Channel)) {
                     return Err(format!("IPC-1: 両端の保持が無い通信路が残っている: {channel:?} {queued:?}"));
@@ -1022,10 +1063,10 @@ impl Sim {
             }
             let wide = |len: usize| u64::try_from(len).map_err(|error| error.to_string());
             let next = pipe.next_len().map(wide).transpose()?;
-            if queued != Ok(wide(pipe.queued())?) || self.k.next_message_len(*channel) != Ok(next) {
+            if queued != Ok(wide(pipe.queued())?) || self.k.observe().next_message_len(*channel) != Ok(next) {
                 return Err(format!("IPC-1: 通信路 {channel:?} の中身が {queued:?}、モデルは {}", pipe.queued()));
             }
-            let levels = (self.k.signal_count(*readable), self.k.signal_count(*writable));
+            let levels = (self.k.observe().signal_count(*readable), self.k.observe().signal_count(*writable));
             if levels != (Ok(u64::from(pipe.readable())), Ok(u64::from(pipe.writable()))) {
                 return Err(format!(
                     "IPC-1: 通信路 {channel:?} の通知が {levels:?}、モデルは 読める {} 書ける {}",
@@ -1041,8 +1082,8 @@ impl Sim {
             self.outlived.extend(ends.into_iter().filter(|end| !self.gone_objects.contains(end)));
         }
         for object in &self.outlived {
-            if self.k.signal_count(*object) != Ok(1) {
-                return Err(format!("IPC-1: 回収した通信路の通知 {object:?} が {:?}、終端では 1", self.k.signal_count(*object)));
+            if self.k.observe().signal_count(*object) != Ok(1) {
+                return Err(format!("IPC-1: 回収した通信路の通知 {object:?} が {:?}、終端では 1", self.k.observe().signal_count(*object)));
             }
             self.reached.insert("notice-outlived");
         }
@@ -1162,14 +1203,27 @@ impl Sim {
                 let expected = self.spaces.get(&process).map_or(Expect::Unmapped, |model| model.expect(start / PAGE, start % PAGE, Touch::Execute));
                 // 二つに一つは、他の表へ知らせない (使う前に合わせるときに気づく。レビュー 3d324ba §2)。
                 let tell = (start / PAGE).is_multiple_of(2);
-                let crowded = self.k.running_count() > 1;
-                let translated = self.fast.translate_code(&self.k, process, start, expected, tell)?;
-                self.reached.insert(match (translated, tell, crowded) {
-                    (true, true, _) => "fast:code-translated",
-                    (true, false, _) => "fast:code-untold",
-                    (false, _, true) => "fast:code-writers-running",
-                    (false, _, false) => "fast:code-fault",
+                // 変換する側の実行を、場所の頁の中の位置で選ぶ: 実行の外、このプロセスの実行の中、貸した実行のどれか
+                // (他のプロセスのものでありうる) の中 (自前レビュー 282563c §N1)。
+                let by = match start % 3 {
+                    0 => None,
+                    1 => self.held.iter().find(|held| held.permit.process() == process),
+                    _ => self.held.first(),
+                }
+                .map(|held| &held.permit);
+                let own = usize::from(by.is_some());
+                let (crowded, elsewhere) = (self.k.running_count() > own, by.is_some_and(|permit| permit.process() != process));
+                let translated = self.fast.translate_code(&self.k, process, start, expected, tell, by)?;
+                self.reached.insert(match (translated, tell, elsewhere, crowded) {
+                    (true, true, _, _) => "fast:code-translated",
+                    (true, false, _, _) => "fast:code-untold",
+                    (false, _, true, _) => "fast:code-run-of-another-process",
+                    (false, _, false, true) => if by.is_some() { "fast:code-writers-running" } else { "fast:code-idle-while-running" },
+                    (false, _, false, false) => "fast:code-fault",
                 });
+                if translated && by.is_some() {
+                    self.reached.insert("fast:code-translated-in-run");
+                }
                 if translated {
                     // 変換した直後のコードの頁へ書き込みを試す。書ける頁でも速い経路に載ってはならない。
                     let write = self.spaces.get(&process).map_or(Expect::Unmapped, |model| model.expect(start / PAGE, start % PAGE, Touch::Write));
@@ -1481,7 +1535,7 @@ impl Sim {
                 let holder = self.k.process_of(thread).ok();
                 let mut targets = Vec::new();
                 for _ in 0..r.below(4) {
-                    let held = |object: &ObjectId| self.k.signal_count(*object).is_ok() && holder.is_some_and(|process| self.k.object_holds(process, *object).is_ok_and(|held| held > 0));
+                    let held = |object: &ObjectId| self.k.observe().signal_count(*object).is_ok() && holder.is_some_and(|process| self.k.object_holds(process, *object).is_ok_and(|held| held > 0));
                     targets.extend(r.prefer(&self.objects, held));
                 }
                 let mode = if r.flag() { WaitMode::All } else { WaitMode::Any };
@@ -2301,6 +2355,7 @@ impl Sim {
         self.steps = self.steps.saturating_add(1);
         // 実行権を返したスレッドの古い世代の印は、Held ごと消えている。
         self.check_counts()?;
+        self.check_reads()?;
         self.check_bounds(&bounded)?;
         if code & 0x40 != 0 {
             while self.quiet("poll_effect", |k| k.poll_effect()).is_some() {}

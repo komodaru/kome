@@ -189,7 +189,7 @@ fn exit_signal_outlives_the_thread_while_someone_holds_it() {
             Effect::ThreadExited { thread: worker, process: p, code: ExitCode::new(3) },
         ]
     );
-    assert_eq!(k.signal_count(worker_exit), Ok(1));
+    assert_eq!(k.observe().signal_count(worker_exit), Ok(1));
     ok!(k, k.release_object(p, worker_exit));
     assert_eq!(drain(&mut k), vec![Effect::ObjectReclaimed { object: worker_exit }]);
 }
@@ -220,7 +220,7 @@ fn an_exit_signal_moves_only_with_the_exit() {
     assert_eq!(k.thread_phase(watcher), Ok(ThreadPhase::Servicing));
     // 終わったスレッドの通知は下ろせない。後から待つ者もすぐに成立する。
     assert_eq!(k.signal(p, target_exit, SignalOp::Set(0)), Err(driven), "終わったスレッドの終了の通知を下ろせた");
-    assert_eq!(k.signal_count(target_exit), Ok(1));
+    assert_eq!(k.observe().signal_count(target_exit), Ok(1));
     assert_eq!(wait_any(&mut k, watcher, &[target_exit]), WaitStart::Done(WaitOutcome::Signaled { index: 0 }));
     // 終了の通知は待機の対象と I/O の対象 (固定するだけ) には使える。
     let io = ok!(k, k.prepare_io(p, IoLinks::NONE.with_target(process_exit)));
@@ -554,9 +554,9 @@ fn a_satisfied_wait_does_not_register() {
     ok!(k, k.signal(p, ev, SignalOp::Set(1)));
     assert_eq!(trap(&mut k, W0), t);
     assert_eq!(wait_any(&mut k, t, &[sem]), WaitStart::Done(WaitOutcome::Signaled { index: 0 }));
-    assert_eq!(k.signal_count(sem), Ok(0), "消費する資源の数が減っていない");
+    assert_eq!(k.observe().signal_count(sem), Ok(0), "消費する資源の数が減っていない");
     assert_eq!(wait_any(&mut k, t, &[sem, ev]), WaitStart::Done(WaitOutcome::Signaled { index: 1 }));
-    assert_eq!(k.signal_count(ev), Ok(1), "消費しない資源の数が変わった");
+    assert_eq!(k.observe().signal_count(ev), Ok(1), "消費しない資源の数が変わった");
     assert_eq!(k.thread_phase(t), Ok(ThreadPhase::Servicing));
     assert!(drain(&mut k).is_empty());
 }
@@ -577,7 +577,7 @@ fn waiters_are_woken_in_registration_order() {
         .map(|thread| Effect::WaitDone { thread: *thread, outcome: WaitOutcome::Signaled { index: 0 } })
         .collect();
     assert_eq!(drain(&mut k), expected);
-    assert_eq!(k.signal_count(sem), Ok(0));
+    assert_eq!(k.observe().signal_count(sem), Ok(0));
     assert_eq!(k.thread_phase(threads[2]), Ok(ThreadPhase::Blocked));
     assert_eq!(k.signal(p, sem, SignalOp::Add(11)), Err(Error::Refused(Refusal::SignalOverflow)));
     assert_eq!(k.signal(p, sem, SignalOp::Set(11)), Err(Error::Refused(Refusal::SignalOverflow)));
@@ -691,7 +691,7 @@ fn a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order() {
                 assert_eq!(k.objects.get(*object).unwrap().pins, u32::try_from(queue.len()).unwrap(), "round {round}: 固定の数");
             }
             for (object, count) in objects.iter().zip(counts) {
-                assert_eq!(k.signal_count(*object), Ok(count), "round {round}: 数");
+                assert_eq!(k.observe().signal_count(*object), Ok(count), "round {round}: 数");
             }
         }
         // 閉じた資源は、最後の待機者が去ったとき、その WaitDone の後に破棄される (他の資源の通知で去る待機者も含む)。
@@ -780,13 +780,13 @@ fn wait_all_takes_everything_at_once_or_nothing() {
     // a だけが成立: 「すべて」の待機は a を先に取らない。後から登録した待機が a を取る。
     ok!(k, k.signal(p, a, SignalOp::Add(1)));
     assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: any, outcome: WaitOutcome::Signaled { index: 0 } }]);
-    assert_eq!(k.signal_count(a), Ok(0));
+    assert_eq!(k.observe().signal_count(a), Ok(0));
     ok!(k, k.signal(p, b, SignalOp::Add(1)));
     assert!(drain(&mut k).is_empty());
-    assert_eq!(k.signal_count(b), Ok(1), "「すべて」の待機が一部だけを消費した");
+    assert_eq!(k.observe().signal_count(b), Ok(1), "「すべて」の待機が一部だけを消費した");
     ok!(k, k.signal(p, a, SignalOp::Add(1)));
     assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: all, outcome: WaitOutcome::AllSignaled }]);
-    assert_eq!((k.signal_count(a), k.signal_count(b)), (Ok(0), Ok(0)));
+    assert_eq!((k.observe().signal_count(a), k.observe().signal_count(b)), (Ok(0), Ok(0)));
 }
 
 #[test]
@@ -849,7 +849,7 @@ fn a_released_object_is_reclaimed_when_its_last_waiter_is_woken() {
     let done = effects.iter().position(|effect| matches!(effect, Effect::WaitDone { thread, .. } if *thread == watcher));
     let reclaimed = effects.iter().position(|effect| *effect == Effect::ObjectReclaimed { object: target_exit });
     assert!(matches!((done, reclaimed), (Some(done), Some(reclaimed)) if done < reclaimed), "{effects:?}");
-    assert_eq!(k.signal_count(target_exit), Err(Error::Stale(Tag::Object)));
+    assert_eq!(k.observe().signal_count(target_exit), Err(Error::Stale(Tag::Object)));
     k.audit().unwrap();
 }
 
@@ -988,7 +988,7 @@ fn periodic_timer_refires_and_stops_when_disarmed() {
     );
     ok!(k, k.arm_timer(timer, at(5), Some(min)));
     assert_eq!(ok!(k, k.advance(at(5 + 2 * period.nanos()))).fired(), 3);
-    assert_eq!(k.signal_count(sem), Ok(3));
+    assert_eq!(k.observe().signal_count(sem), Ok(3));
     assert_eq!(k.next_deadline(), Some(at(5 + 3 * period.nanos())));
     // 置き換え: 古い期限は残らない。
     ok!(k, k.arm_timer(timer, at(k.now().nanos() + 1), None));
@@ -1013,7 +1013,7 @@ fn a_timer_set_in_the_past_fires_at_the_current_time() {
     ok!(k, k.arm_timer(timer, at(10), None));
     assert_eq!(ok!(k, k.advance(at(1000))).fired(), 1);
     assert_eq!(k.now(), at(1000));
-    assert_eq!(k.signal_count(e), Ok(1));
+    assert_eq!(k.observe().signal_count(e), Ok(1));
 }
 
 #[test]
@@ -1056,7 +1056,7 @@ fn completion_wakes_the_waiter_only_after_publication() {
     assert_eq!(ok!(k, k.complete(completion(&k, io, DONE))), IoSettled::Held(DONE));
     assert_eq!(k.io_phase(io), Ok(IoPhase::Settled));
     assert!(drain(&mut k).is_empty(), "出力を公開する前に待機を解除した");
-    assert_eq!(k.signal_count(done), Ok(0));
+    assert_eq!(k.observe().signal_count(done), Ok(0));
     assert_eq!(ok!(k, k.publish_io(io)), DONE);
     assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: t, outcome: WaitOutcome::Signaled { index: 0 } }]);
     assert_eq!(k.publish_io(io), Err(Error::Refused(Refusal::IoNotPublishable)));
@@ -1244,7 +1244,7 @@ fn map_refuses_bad_placements_without_changing_state() {
     assert_eq!(k.map(p, range(0x8000, PAGE), MapSource::Reserved, rw), Err(Error::Exhausted(Resource::Mappings)));
     assert_eq!(k.create_backing(p, 0), Err(Error::Refused(Refusal::EmptyBacking)));
     assert_eq!(k.create_backing(p, 6 * PAGE + 1), Err(Error::Exhausted(Resource::BackingBytes)));
-    assert_eq!(k.backing_len(b), Ok(2 * PAGE));
+    assert_eq!(k.observe().backing_len(b), Ok(2 * PAGE));
 }
 
 #[test]
@@ -1294,7 +1294,7 @@ fn a_mapped_backing_outlives_its_last_hold() {
     assert_eq!(read(&k, p, 0x5000, 1).unwrap().backing(), b);
     ok!(k, k.unmap(p, range(0x5000, PAGE)));
     assert_eq!(drain(&mut k), vec![Effect::BackingReclaimed { backing: b }]);
-    assert_eq!(k.backing_len(b), Err(Error::Stale(Tag::Backing)));
+    assert_eq!(k.observe().backing_len(b), Err(Error::Stale(Tag::Backing)));
 }
 
 #[test]
@@ -1549,8 +1549,38 @@ fn audit_detects_a_corrupt_free_list() {
 #[test]
 fn audit_detects_a_lost_wakeup() {
     let mut w = world();
-    w.k.objects.get_mut(w.event).unwrap().count = 1;
+    w.k.objects.get_mut(w.event).unwrap().corrupt_count(1);
     assert_eq!(broken(&w.k), Invariant::WaitNoLostWake);
+}
+
+/// 二つの資源を「すべて」で待つスレッド。片方だけ数が 1。
+fn waiting_for_all() -> (Kernel, ThreadId, [ObjectId; 2]) {
+    let (mut k, p, t, first) = serviced_with_event();
+    let second = event(&mut k, p);
+    ok!(k, k.signal(p, first, SignalOp::Set(1)));
+    let started = k.wait(t, &[first, second], WaitMode::All, Deadline::Never, Interruptible::No);
+    assert_eq!(ok!(k, started), WaitStart::Blocked);
+    (k, t, [first, second])
+}
+
+#[test]
+fn audit_detects_a_wrong_count_of_unset_targets() {
+    for wrong in [0, 2] {
+        let (mut k, t, _) = waiting_for_all();
+        assert_eq!(wait_mut(&mut k, t).unset, 1);
+        wait_mut(&mut k, t).unset = wrong;
+        assert_eq!(broken(&k), Invariant::WaitNoLostWake);
+    }
+}
+
+#[test]
+fn audit_detects_a_wrong_count_of_waits_for_all() {
+    for wrong in [0, 2] {
+        let (mut k, _, [first, _]) = waiting_for_all();
+        assert_eq!(k.objects.get(first).unwrap().all_waiters, 1);
+        k.objects.get_mut(first).unwrap().all_waiters = wrong;
+        assert_eq!(broken(&k), Invariant::WaitOnce);
+    }
 }
 
 #[test]
@@ -1709,7 +1739,7 @@ fn tla_wait_table() -> String {
                         WaitStart::Done(WaitOutcome::AllSignaled) => "All",
                         WaitStart::Done(other) => panic!("期限も中断も無い待機が {other:?} で終わった"),
                     };
-                    let after = objects.map(|o| k.signal_count(o).unwrap());
+                    let after = objects.map(|o| k.observe().signal_count(o).unwrap());
                     let names: Vec<String> = order.iter().map(|at| format!("\"{}\"", NAMES[*at])).collect();
                     rows.push(format!(
                         "    (<<{a}, {b}, <<{}>>, \"{mode:?}\">> :> <<\"{verdict}\", {}, {}>>)",
@@ -2002,7 +2032,7 @@ fn tla_exit_table() -> String {
             if let Some(permit) = permit {
                 // 実行中のスレッドが残る間は、何も手放さない。
                 assert_eq!((life_name(&k, p), io_name(&k, io)), ("Exiting", state));
-                assert!(k.signal_count(held).is_ok());
+                assert!(k.observe().signal_count(held).is_ok());
                 assert_eq!(k.exit_process(p, code), Err(Error::Refused(Refusal::ProcessExiting)));
                 assert_eq!(ok!(k, k.relinquish(permit, Stop::Yielded, Budget::new(1))), ThreadFate::Exited(code));
             }
@@ -2011,7 +2041,7 @@ fn tla_exit_table() -> String {
             let exited = effects.iter().filter(|effect| matches!(effect, Effect::ProcessExited { .. })).count();
             // 終了の通知は一度だけで、プロセスが持っていた参照はその時点で全て手放している。
             assert_eq!(exited, 1);
-            assert_eq!(k.signal_count(held), Err(Error::Stale(Tag::Object)));
+            assert_eq!(k.observe().signal_count(held), Err(Error::Stale(Tag::Object)));
             (k, p, io, cancels)
         };
         let (mut k, p, io, cancels) = finish(false);
@@ -2305,13 +2335,23 @@ fn audit_names_every_violation_it_can_report() {
                     w.k.objects.get_mut(lone).unwrap().handles = 0;
                 }),
             ),
-            ("資源の数が上限を超えている", bent(|w| w.k.objects.get_mut(w.event).unwrap().count = 2)),
+            ("資源の数が上限を超えている", bent(|w| w.k.objects.get_mut(w.event).unwrap().corrupt_count(2))),
             (
                 "待機が対象の待機列にちょうど一度現れない",
                 bent(|w| assert!(w.k.objects.get_mut(w.event).unwrap().waiters.pop_front().is_some())),
             ),
             ("待機の対象が重複している", bent(|w| wait_mut(&mut w.k, w.blocked).targets.push(w.event).unwrap())),
-            ("成立している待機が登録されたまま残っている", bent(|w| w.k.objects.get_mut(w.event).unwrap().count = 1)),
+            ("「すべて」の待機が持つ、数が 0 の対象の数が、対象の今の数と合わない", {
+                let (mut k, t, _) = waiting_for_all();
+                wait_mut(&mut k, t).unset = 2;
+                k
+            }),
+            ("資源が数える「すべて」の待機の数が、登録中の待機と合わない", {
+                let (mut k, _, [first, _]) = waiting_for_all();
+                k.objects.get_mut(first).unwrap().all_waiters = 2;
+                k
+            }),
+            ("成立している待機が登録されたまま残っている", bent(|w| w.k.objects.get_mut(w.event).unwrap().corrupt_count(1))),
             ("待機の期限が期限の列にちょうど一度現れない", bent(|w| w.k.due.get_mut(0).unwrap().seq = 999)),
             ("期限を過ぎた待機が登録されたまま残っている", bent(|w| w.k.now = at(100))),
             (
@@ -2484,7 +2524,7 @@ fn audit_names_every_violation_it_can_report() {
                 "通信路の通知の数が中身と一致しない",
                 piped(|k, _, c| {
                     let readable = k.channels.get(c).unwrap().readable;
-                    k.objects.get_mut(readable).unwrap().count = 0;
+                    k.objects.get_mut(readable).unwrap().corrupt_count(0);
                 }),
             ),
             (
@@ -2562,24 +2602,24 @@ fn messages_keep_their_boundaries_and_order() {
     let (p, _) = process(&mut k);
     let made = pipe(&mut k, p);
     let c = made.channel();
-    assert_eq!((k.signal_count(made.readable()), k.signal_count(made.writable())), (Ok(0), Ok(1)));
+    assert_eq!((k.observe().signal_count(made.readable()), k.observe().signal_count(made.writable())), (Ok(0), Ok(1)));
     assert_eq!(take(&mut k, p, c, 8), Err(Received::Empty));
     assert_eq!(k.send(p, c, b"123456789", None), Err(Error::Refused(Refusal::MessageTooLong)));
     assert_eq!(ok!(k, k.send(p, c, b"ab", None)), Sent::Accepted(2));
-    assert_eq!((k.signal_count(made.readable()), k.signal_count(made.writable())), (Ok(1), Ok(1)));
+    assert_eq!((k.observe().signal_count(made.readable()), k.observe().signal_count(made.writable())), (Ok(1), Ok(1)));
     // 長さ 0 のメッセージも一つのメッセージである。
     assert_eq!(ok!(k, k.send(p, c, b"", None)), Sent::Accepted(0));
-    assert_eq!(k.signal_count(made.writable()), Ok(0));
+    assert_eq!(k.observe().signal_count(made.writable()), Ok(0));
     let before = k.snapshot().unwrap();
     assert_eq!(ok!(k, k.send(p, c, b"cd", None)), Sent::Full);
     assert_eq!(k.receive(p, c, &mut [0u8; 1]), Err(Error::Refused(Refusal::BufferTooSmall)));
     assert_eq!(k, before, "受け付けなかった送信と受信が状態を変えた");
-    assert_eq!((k.channel_queued(c), k.next_message_len(c)), (Ok(2), Ok(Some(2))));
+    assert_eq!((k.observe().channel_queued(c), k.observe().next_message_len(c)), (Ok(2), Ok(Some(2))));
     assert_eq!(take(&mut k, p, c, 8), Ok((b"ab".to_vec(), None)));
-    assert_eq!(k.next_message_len(c), Ok(Some(0)));
-    assert_eq!(k.signal_count(made.writable()), Ok(1));
+    assert_eq!(k.observe().next_message_len(c), Ok(Some(0)));
+    assert_eq!(k.observe().signal_count(made.writable()), Ok(1));
     assert_eq!(take(&mut k, p, c, 0), Ok((Vec::new(), None)));
-    assert_eq!((k.signal_count(made.readable()), k.next_message_len(c)), (Ok(0), Ok(None)));
+    assert_eq!((k.observe().signal_count(made.readable()), k.observe().next_message_len(c)), (Ok(0), Ok(None)));
     // 満杯まで入れて取り出すことを繰り返しても、順序と内容は保たれる (入れ物は輪になっている)。
     for round in 0u8..20 {
         assert_eq!(ok!(k, k.send(p, c, &[round; 8], None)), Sent::Accepted(8));
@@ -2604,12 +2644,12 @@ fn a_channel_of_empty_messages_holds_only_their_count() {
         assert_eq!(ok!(k, k.send(p, c, b"", None)), Sent::Accepted(0));
     }
     assert_eq!(ok!(k, k.send(p, c, b"", None)), Sent::Full);
-    assert_eq!((k.signal_count(made.readable()), k.signal_count(made.writable())), (Ok(1), Ok(0)));
+    assert_eq!((k.observe().signal_count(made.readable()), k.observe().signal_count(made.writable())), (Ok(1), Ok(0)));
     for _ in 0..8 {
         assert_eq!(take(&mut k, p, c, 0), Ok((Vec::new(), None)));
     }
     assert_eq!(take(&mut k, p, c, 0), Err(Received::Empty));
-    assert_eq!((k.signal_count(made.readable()), k.signal_count(made.writable())), (Ok(0), Ok(1)));
+    assert_eq!((k.observe().signal_count(made.readable()), k.observe().signal_count(made.writable())), (Ok(0), Ok(1)));
     k.audit().unwrap();
 }
 
@@ -2620,11 +2660,11 @@ fn a_stream_takes_what_fits_and_has_no_boundaries() {
     let made = ok!(k, k.create_channel(p, ChannelSpec::stream(4)));
     let c = made.channel();
     assert_eq!(ok!(k, k.send(p, c, b"abcdef", None)), Sent::Accepted(4));
-    assert_eq!(k.signal_count(made.writable()), Ok(0));
+    assert_eq!(k.observe().signal_count(made.writable()), Ok(0));
     assert_eq!(ok!(k, k.send(p, c, b"ef", None)), Sent::Full);
     assert_eq!(take(&mut k, p, c, 3), Ok((b"abc".to_vec(), None)));
     assert_eq!(ok!(k, k.send(p, c, b"efgh", None)), Sent::Accepted(3));
-    assert_eq!((k.channel_queued(c), k.next_message_len(c)), (Ok(4), Ok(Some(4))));
+    assert_eq!((k.observe().channel_queued(c), k.observe().next_message_len(c)), (Ok(4), Ok(Some(4))));
     assert_eq!(take(&mut k, p, c, 8), Ok((b"defg".to_vec(), None)));
     assert_eq!(take(&mut k, p, c, 8), Err(Received::Empty));
     assert_eq!(ok!(k, k.send(p, c, b"", None)), Sent::Accepted(0));
@@ -2701,7 +2741,7 @@ fn waiting_for_both_ends_never_mixes_old_and_new_levels() {
         // 容量 1: 空なら書けるだけ、満杯なら読めるだけ。両方が成り立つ時点は無い。
         let (mut k, p, _, made) = waiting_for_both_ends(tight);
         let c = made.channel();
-        let levels = |k: &Kernel| (k.signal_count(made.readable()), k.signal_count(made.writable()));
+        let levels = |k: &Kernel| (k.observe().signal_count(made.readable()), k.observe().signal_count(made.writable()));
         assert_eq!(ok!(k, k.send(p, c, one, None)), Sent::Accepted(1));
         assert_eq!((levels(&k), drain(&mut k)), ((Ok(1), Ok(0)), vec![]));
         assert_eq!(take(&mut k, p, c, 8), Ok((one.to_vec(), None)));
@@ -2739,12 +2779,12 @@ fn a_closed_end_is_seen_by_the_other_side() {
     assert_eq!(k.retain_channel(p, c, End::Send), Err(Error::Refused(Refusal::EndClosed)));
     assert_eq!(take(&mut k, q, c, 8), Ok((b"last".to_vec(), None)));
     assert_eq!(take(&mut k, q, c, 8), Err(Received::Ended));
-    assert_eq!(k.signal_count(made.readable()), Ok(1), "終わりは「読める」として通知する");
+    assert_eq!(k.observe().signal_count(made.readable()), Ok(1), "終わりは「読める」として通知する");
     // 最後の端が無くなると回収し、通知の資源も破棄する。
     assert_eq!(k.census().channels(), 1);
     ok!(k, k.release_channel(q, c, End::Receive));
     assert_eq!(k.census().channels(), 0);
-    assert_eq!(k.channel_queued(c), Err(Error::Stale(Tag::Channel)));
+    assert_eq!(k.observe().channel_queued(c), Err(Error::Stale(Tag::Channel)));
     assert_eq!(
         drain(&mut k),
         vec![Effect::ObjectReclaimed { object: made.readable() }, Effect::ObjectReclaimed { object: made.writable() }]
@@ -2760,13 +2800,13 @@ fn a_channel_without_receivers_drops_its_content() {
     let carried = event(&mut k, p);
     assert_eq!(ok!(k, k.send(p, c, b"abc", Some(Parcel::Object(carried)))), Sent::Accepted(3));
     assert_eq!(ok!(k, k.send(p, c, b"de", None)), Sent::Accepted(2));
-    assert_eq!(k.signal_count(made.writable()), Ok(0));
+    assert_eq!(k.observe().signal_count(made.writable()), Ok(0));
     ok!(k, k.release_channel(p, c, End::Receive));
     // 運んでいた保持は誰にも渡らずに手放され、資源は破棄される。
     assert_eq!(drain(&mut k), vec![Effect::ObjectReclaimed { object: carried }]);
-    assert_eq!((k.channel_queued(c), k.signal_count(made.writable())), (Ok(0), Ok(1)));
+    assert_eq!((k.observe().channel_queued(c), k.observe().signal_count(made.writable())), (Ok(0), Ok(1)));
     assert_eq!(ok!(k, k.send(p, c, b"x", None)), Sent::NoReceiver);
-    assert_eq!(k.channel_queued(c), Ok(0));
+    assert_eq!(k.observe().channel_queued(c), Ok(0));
     assert_eq!(k.retain_channel(p, c, End::Receive), Err(Error::Refused(Refusal::EndClosed)));
 }
 
@@ -2790,7 +2830,7 @@ fn a_message_carries_a_hold_from_sender_to_receiver() {
     assert_eq!(k.release_object(p, o), Err(Error::Refused(Refusal::NotHeld)));
     assert_eq!(k.release_backing(p, b), Err(Error::Refused(Refusal::NotHeld)));
     assert!(drain(&mut k).is_empty());
-    assert_eq!((k.signal_count(o), k.backing_len(b)), (Ok(0), Ok(PAGE)));
+    assert_eq!((k.observe().signal_count(o), k.observe().backing_len(b)), (Ok(0), Ok(PAGE)));
     // 受け手が保持を増やせなければ、メッセージは残る。
     let (first, second) = (event(&mut k, q), event(&mut k, q));
     let before = k.snapshot().unwrap();
@@ -3038,7 +3078,7 @@ fn the_last_close_leaves_retained_notifications_at_their_final_levels() {
                     ok!(k, k.release_channel(owner, made.channel(), end));
                 }
                 assert_eq!(k.census().channels(), 0, "{case:?}");
-                assert_eq!(ends.map(|end| k.signal_count(end)), [Ok(1), Ok(1)], "{case:?}");
+                assert_eq!(ends.map(|end| k.observe().signal_count(end)), [Ok(1), Ok(1)], "{case:?}");
                 let woken = drain(&mut k).into_iter().filter(|e| matches!(e, Effect::WaitDone { thread, .. } if *thread == t)).count();
                 let blocked = matches!(started, WaitStart::Blocked);
                 assert_eq!(woken, usize::from(blocked), "{case:?}: 待機者が起きない");
@@ -3059,7 +3099,7 @@ fn process_exit_wakes_those_waiting_on_retained_notifications() {
     assert_eq!(wait_any(&mut k, writer, &[made.writable()]), WaitStart::Blocked);
     assert_eq!(wait_for_both_ends(&mut k, both, &made), WaitStart::Blocked);
     ok!(k, k.exit_process(owner, ExitCode::new(0)));
-    assert_eq!([made.readable(), made.writable()].map(|end| k.signal_count(end)), [Ok(1), Ok(1)]);
+    assert_eq!([made.readable(), made.writable()].map(|end| k.observe().signal_count(end)), [Ok(1), Ok(1)]);
     let woken: Vec<Effect> = drain(&mut k).into_iter().filter(|e| matches!(e, Effect::WaitDone { .. })).collect();
     assert_eq!(
         woken,
@@ -3346,7 +3386,7 @@ fn an_initial_count_may_equal_the_maximum() {
     let mut k = kernel();
     let (p, _) = process(&mut k);
     let full = ok!(k, k.create_object(p, SignalSpec::new(SignalMode::Consume, 2).starting_at(2)));
-    assert_eq!(k.signal_count(full), Ok(2));
+    assert_eq!(k.observe().signal_count(full), Ok(2));
     assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Consume, 2).starting_at(3)), Err(Error::Refused(Refusal::BadSignalSpec)));
 }
 
@@ -3585,7 +3625,7 @@ fn the_shortest_period_still_lets_time_advance() {
     assert_eq!(ok!(k, k.advance(at(0))).fired(), 1);
     assert_eq!(k.next_deadline(), Some(at(1)));
     assert_eq!(ok!(k, k.advance(at(9))).fired(), 9);
-    assert_eq!((k.now(), k.signal_count(sem), k.next_deadline()), (at(9), Ok(10), Some(at(10))));
+    assert_eq!((k.now(), k.observe().signal_count(sem), k.next_deadline()), (at(9), Ok(10), Some(at(10))));
 }
 
 // ---- 一度の advance の仕事は進めた長さに比例しない (レビュー 3.2 の再現例) ----
@@ -3626,7 +3666,7 @@ fn a_long_jump_returns_after_a_bounded_amount_of_work() {
     let advanced = ok!(k, k.advance(at(u64::MAX)));
     // 時刻 0 から u64::MAX まで、u64::MAX + 1 回。数は上限で止まり、次回は表せないのでタイマは止まる。
     assert_eq!((advanced.fired(), advanced.taken(), advanced.more(), advanced.reached()), (u32::MAX, 1, false, at(u64::MAX)));
-    assert_eq!((k.now(), k.signal_count(sem), k.next_deadline()), (at(u64::MAX), Ok(u64::MAX), None));
+    assert_eq!((k.now(), k.observe().signal_count(sem), k.next_deadline()), (at(u64::MAX), Ok(u64::MAX), None));
     assert!(!ok!(k, k.disarm_timer(timer)));
     k.audit().unwrap();
 }
@@ -3654,7 +3694,7 @@ fn crowded_run(batch: u32) -> (Vec<Effect>, [u64; 3], Option<Instant>, u64, u32)
     let _ = drain(&mut k);
     // 一つの時刻に並ぶ期限は、多くてもタイマ 3 つと待機 4 つ。
     let (calls, total) = advance_fully(&mut k, at(100), batch, 7);
-    let counts = [k.signal_count(a).unwrap(), k.signal_count(b).unwrap(), k.signal_count(c).unwrap()];
+    let counts = [k.observe().signal_count(a).unwrap(), k.observe().signal_count(b).unwrap(), k.observe().signal_count(c).unwrap()];
     (drain(&mut k), counts, k.next_deadline(), total, calls)
 }
 
@@ -3696,7 +3736,7 @@ fn deadlines_of_one_instant_are_never_split() {
     assert_eq!(k.next_deadline(), Some(at(15)));
     let advanced = ok!(k, k.advance(at(20)));
     assert_eq!((advanced.fired(), advanced.reached(), advanced.more()), (1, at(20), false));
-    assert_eq!(k.signal_count(e), Ok(1));
+    assert_eq!(k.observe().signal_count(e), Ok(1));
 }
 
 #[test]
@@ -3716,7 +3756,7 @@ fn catching_up_a_timer_set_in_the_past_takes_one_step() {
     ok!(k, k.arm_timer(timer, at(0), Some(Period::MIN)));
     let advanced = ok!(k, k.advance(at(1_000_000)));
     assert_eq!((advanced.fired(), advanced.taken(), advanced.reached(), advanced.more()), (1_000_001, 1, at(1_000_000), false));
-    assert_eq!((k.signal_count(sem), k.next_deadline()), (Ok(1_000_001), Some(at(1_000_001))));
+    assert_eq!((k.observe().signal_count(sem), k.next_deadline()), (Ok(1_000_001), Some(at(1_000_001))));
     k.audit().unwrap();
 }
 
@@ -3762,7 +3802,7 @@ fn periodic_run(stepwise: bool) -> (Vec<Effect>, [u64; 2], Option<Instant>, Inst
     ];
     let to = park_and_advance(&mut k, &threads, &waits, stepwise);
     assert_eq!(k.now(), to);
-    (drain(&mut k), [k.signal_count(a).unwrap(), k.signal_count(b).unwrap()], k.next_deadline(), k.now())
+    (drain(&mut k), [k.observe().signal_count(a).unwrap(), k.observe().signal_count(b).unwrap()], k.next_deadline(), k.now())
 }
 
 #[test]
@@ -3812,7 +3852,7 @@ fn shared_period_run(stepwise: bool) -> SharedRun {
         Due::Wait(_) => None,
     }).collect();
     due.sort_by_key(|(seq, at, _)| (*at, *seq));
-    let counts = [a, b, c, d, e].map(|object| k.signal_count(object).unwrap());
+    let counts = [a, b, c, d, e].map(|object| k.observe().signal_count(object).unwrap());
     // 次回の時刻は各タイマ自身の周期で決まる (まとめて進めても、周期の違うタイマを巻き込まない)。
     let next = |start: u64, period: u64| match to.nanos().checked_sub(start) {
         Some(gone) => at(gone.checked_div(period).and_then(|whole| whole.checked_add(1)).and_then(|count| count.checked_mul(period)).and_then(|span| start.checked_add(span)).unwrap()),
@@ -3851,7 +3891,7 @@ fn timers_sharing_a_period_catch_up_in_one_step() {
     }
     let advanced = ok!(k, k.advance(at(1_000_000)));
     assert_eq!((advanced.fired(), advanced.taken(), advanced.reached(), advanced.more()), (3_000_003, 3, at(1_000_000), false));
-    assert_eq!(sems.map(|sem| k.signal_count(sem)), [Ok(1_000_001); 3]);
+    assert_eq!(sems.map(|sem| k.observe().signal_count(sem)), [Ok(1_000_001); 3]);
     // 次回は設定した順で並ぶ。
     let mut due: Vec<(u64, TimerId)> = k.due.iter().map(|entry| match entry.what {
         Due::Timer(timer) => (entry.seq, timer),
@@ -3877,7 +3917,7 @@ fn out_of_phase_timers_catch_up_in_one_step() {
     ok!(k, k.arm_timer(second, at(1), two));
     let advanced = ok!(k, k.advance(at(99)));
     assert_eq!((advanced.fired(), advanced.taken(), advanced.more()), (100, 2, false));
-    assert_eq!(sems.map(|sem| k.signal_count(sem)), [Ok(50); 2]);
+    assert_eq!(sems.map(|sem| k.observe().signal_count(sem)), [Ok(50); 2]);
     assert_eq!(k.next_deadline(), Some(at(100)));
     // 区切って返るときも、時刻は最後に処理した周期まで進んでいる。先頭だけを進める経路 (次が待機の期限) と、
     // 列の全体を見る経路 (次も静かなタイマ) の両方で確かめる。遠い期限が並んでいても、先頭だけを進める経路は列を走査しない。
@@ -3919,7 +3959,7 @@ fn out_of_phase_timers_catch_up_in_one_step() {
     assert_eq!(u64::from(advanced.fired()), expected.iter().sum::<u64>());
     assert!(u64::from(advanced.taken()) <= count.saturating_mul(2), "過ぎた周期の数だけ取り出した: {advanced:?}");
     assert!(!advanced.more());
-    assert_eq!(plans.iter().map(|(sem, _, _)| k.signal_count(*sem).unwrap()).collect::<Vec<u64>>(), expected);
+    assert_eq!(plans.iter().map(|(sem, _, _)| k.observe().signal_count(*sem).unwrap()).collect::<Vec<u64>>(), expected);
     let mut next: Vec<Instant> = k.due.iter().map(|entry| entry.at).collect();
     let mut wanted: Vec<Instant> = plans.iter().zip(&expected).map(|((_, start, period), fired)| at(start.saturating_add(fired.saturating_mul(*period)))).collect();
     next.sort();
@@ -3957,7 +3997,7 @@ fn coasted_timers_meet_at_an_instant_in_the_order_of_their_last_periods() {
         }
         assert!(!ok!(k, k.advance(at(12))).more());
         assert_eq!(due_order(&k), vec![(at(16), Due::Timer(z)), (at(18), Due::Timer(y)), (at(18), Due::Timer(x))]);
-        assert_eq!(sems.map(|sem| k.signal_count(sem).unwrap()), [3, 2, 4, 1]);
+        assert_eq!(sems.map(|sem| k.observe().signal_count(sem).unwrap()), [3, 2, 4, 1]);
         // 登録順そのもの (時刻をまたいだ順) も、最後の周期を処理した順である。
         let mut by_seq: Vec<DueEntry> = k.due.iter().copied().collect();
         by_seq.sort_by_key(|entry| entry.seq);
@@ -3991,7 +4031,7 @@ fn a_timer_coasts_only_while_its_notice_wakes_no_one() {
     assert!(advanced.taken() <= 8, "誰も起こさない周期を一つずつ取り出した: {advanced:?}");
     let woke = [threads[0], threads[2]].map(|thread| Effect::WaitDone { thread, outcome: WaitOutcome::AllSignaled });
     assert_eq!(drain(&mut k), woke.to_vec());
-    assert_eq!([busy, never, idle].map(|sem| k.signal_count(sem)), [Ok(999_999), Ok(0), Ok(5)]);
+    assert_eq!([busy, never, idle].map(|sem| k.observe().signal_count(sem)), [Ok(999_999), Ok(0), Ok(5)]);
     assert_eq!(due_order(&k), vec![(at(1_000_001), Due::Timer(on_busy)), (at(1_000_002), Due::Timer(on_idle))]);
     k.audit().unwrap();
 }
@@ -4073,7 +4113,7 @@ fn coasting_run(mut picks: Picks, at_once: bool) -> CoastRun {
         }
     }
     while ok!(k, k.advance(to)).more() {}
-    let counts = objects.iter().map(|object| k.signal_count(*object).unwrap()).collect();
+    let counts = objects.iter().map(|object| k.observe().signal_count(*object).unwrap()).collect();
     (started, drain(&mut k), counts, due_order(&k), k.now())
 }
 
@@ -4146,11 +4186,11 @@ fn unmapping_the_same_backing_again_and_again_holds_it_once() {
     ok!(k, k.unmap(p, range(0x1000, PAGE)));
     ok!(k, k.release_backing(p, b));
     assert_eq!(drain(&mut k), vec![Effect::Interrupt { worker: W0, thread: t, run: lent.run() }]);
-    assert_eq!(k.backing_len(b), Ok(PAGE));
+    assert_eq!(k.observe().backing_len(b), Ok(PAGE));
     // 最後の古い実行権が返ると、保留が外れて解放される。
     assert_eq!(ok!(k, k.relinquish(lent, Stop::Yielded, Budget::new(1))), ThreadFate::Ready);
     assert_eq!(drain(&mut k), vec![Effect::BackingReclaimed { backing: b }]);
-    assert_eq!(k.backing_len(b), Err(Error::Stale(Tag::Backing)));
+    assert_eq!(k.observe().backing_len(b), Err(Error::Stale(Tag::Backing)));
     assert!(k.processes.get(p).unwrap().space.limbo.is_empty());
 }
 
@@ -4414,7 +4454,7 @@ fn a_resource_id_from_another_kernel_is_foreign() {
     assert_eq!(second.k.release_backing(second.p, first.b), Err(Error::Foreign));
     assert_eq!(second.k.map(first.p, range(0x8000, PAGE), MapSource::Reserved, Prot::NONE), Err(Error::Foreign));
     assert_eq!(second.k, before);
-    assert_eq!(second.k.backing_len(second.b), Ok(2 * PAGE));
+    assert_eq!(second.k.observe().backing_len(second.b), Ok(2 * PAGE));
     // 自分の ID は使える。
     ok!(first.k, first.k.release_backing(first.p, first.b));
 }
@@ -4510,16 +4550,24 @@ fn a_foreign_id_is_refused_in_every_position() {
     assert_eq!(k.suspend_count(ft), Err(Error::Foreign));
     assert_eq!(k.process_of(ft), Err(Error::Foreign));
     assert_eq!(k.executed(ft), Err(Error::Foreign));
-    assert_eq!(k.signal_count(fo), Err(Error::Foreign));
+    assert_eq!(k.signal_count(p, fo), Err(Error::Foreign));
+    assert_eq!(k.signal_count(fp, o), Err(Error::Foreign));
+    assert_eq!(k.observe().signal_count(fo), Err(Error::Foreign));
     assert_eq!(k.object_holds(fp, o), Err(Error::Foreign));
     assert_eq!(k.object_holds(p, fo), Err(Error::Foreign));
     assert_eq!(k.backing_holds(fp, b), Err(Error::Foreign));
     assert_eq!(k.backing_holds(p, fb), Err(Error::Foreign));
-    assert_eq!(k.backing_len(fb), Err(Error::Foreign));
+    assert_eq!(k.backing_len(p, fb), Err(Error::Foreign));
+    assert_eq!(k.backing_len(fp, b), Err(Error::Foreign));
+    assert_eq!(k.observe().backing_len(fb), Err(Error::Foreign));
     assert_eq!(k.io_phase(fio), Err(Error::Foreign));
     assert_eq!(k.io_outcome(fio), Err(Error::Foreign));
-    assert_eq!(k.channel_queued(fc), Err(Error::Foreign));
-    assert_eq!(k.next_message_len(fc), Err(Error::Foreign));
+    assert_eq!(k.channel_queued(p, fc), Err(Error::Foreign));
+    assert_eq!(k.channel_queued(fp, c), Err(Error::Foreign));
+    assert_eq!(k.next_message_len(p, fc), Err(Error::Foreign));
+    assert_eq!(k.next_message_len(fp, c), Err(Error::Foreign));
+    assert_eq!(k.observe().channel_queued(fc), Err(Error::Foreign));
+    assert_eq!(k.observe().next_message_len(fc), Err(Error::Foreign));
     assert_eq!(k.translate(fp, range(0x1000, 1), Access::Read), Err(Error::Foreign));
     assert_eq!(k.mapping_at(fp, addr), Err(Error::Foreign));
     assert_eq!(k.next_mapping(fp, addr), Err(Error::Foreign));
@@ -4540,7 +4588,7 @@ fn a_restored_state_keeps_the_ids_issued_before_the_snapshot_only() {
     let snapshot = original.k.snapshot().unwrap();
     let mut copy = snapshot.restore(InstanceId::new(2)).unwrap();
     // 写しの時点までの ID は、復元した状態でもそのまま使える。
-    assert_eq!(copy.backing_len(original.b), Ok(2 * PAGE));
+    assert_eq!(copy.observe().backing_len(original.b), Ok(2 * PAGE));
     assert_eq!(copy.thread_phase(original.t), Ok(ThreadPhase::Servicing));
     // 写しの後に、両方が同じスロット・同じ世代の資源を作る。発行元が違うので、取り違えない。
     let late = event(&mut original.k, original.p);
@@ -4548,23 +4596,23 @@ fn a_restored_state_keeps_the_ids_issued_before_the_snapshot_only() {
     assert_eq!((late.slot(), late.generation()), (fresh.slot(), fresh.generation()));
     assert_eq!((late.issuer(), fresh.issuer()), (InstanceId::new(1), InstanceId::new(2)));
     // 復元元が後から発行した ID は、復元した状態には無い資源である (発行元は祖先なので Stale)。
-    assert_eq!(copy.signal_count(late), Err(Error::Stale(Tag::Object)));
-    assert_eq!(copy.signal_count(fresh), Ok(0));
+    assert_eq!(copy.observe().signal_count(late), Err(Error::Stale(Tag::Object)));
+    assert_eq!(copy.observe().signal_count(fresh), Ok(0));
     // 復元した状態が発行した ID は、復元元にとっては別の実行インスタンスのもの。
-    assert_eq!(original.k.signal_count(fresh), Err(Error::Foreign));
+    assert_eq!(original.k.observe().signal_count(fresh), Err(Error::Foreign));
     // 解放して同じスロットを使い回しても、古い ID は古いままである。
     ok!(copy, copy.release_object(original.p, original.o));
-    assert_eq!(copy.signal_count(original.o), Ok(0), "タイマが固定している資源を破棄した");
+    assert_eq!(copy.observe().signal_count(original.o), Ok(0), "タイマが固定している資源を破棄した");
     ok!(copy, copy.drop_timer(original.timer));
-    assert_eq!(copy.signal_count(original.o), Err(Error::Stale(Tag::Object)));
+    assert_eq!(copy.observe().signal_count(original.o), Err(Error::Stale(Tag::Object)));
     let reused = event(&mut copy, original.p);
     assert_eq!(reused.slot(), original.o.slot());
-    assert_eq!(copy.signal_count(original.o), Err(Error::Stale(Tag::Object)));
+    assert_eq!(copy.observe().signal_count(original.o), Err(Error::Stale(Tag::Object)));
     // 孫の世代でも、祖先が発行した ID を引き継ぐ。
     let grandchild = copy.snapshot().unwrap().restore(InstanceId::new(3)).unwrap();
-    assert_eq!(grandchild.backing_len(original.b), Ok(2 * PAGE));
-    assert_eq!(grandchild.signal_count(fresh), Ok(0));
-    assert_eq!(grandchild.signal_count(late), Err(Error::Stale(Tag::Object)));
+    assert_eq!(grandchild.observe().backing_len(original.b), Ok(2 * PAGE));
+    assert_eq!(grandchild.observe().signal_count(fresh), Ok(0));
+    assert_eq!(grandchild.observe().signal_count(late), Err(Error::Stale(Tag::Object)));
     assert_eq!(copy.audit(), Ok(()));
     assert_eq!(grandchild.audit(), Ok(()));
 }
@@ -5902,7 +5950,7 @@ fn only_a_holder_may_name_a_resource() {
     assert_eq!(parcel.err(), Some(not_held), "保持していない実体を運べた");
     // 拒んだ操作は何も変えない。
     assert_eq!(k.census(), before);
-    assert_eq!(k.signal_count(object), Ok(0));
+    assert_eq!(k.observe().signal_count(object), Ok(0));
     assert_eq!(k.mapping_at(q, GuestAddr::new(0x1000)), Ok(None));
     assert!(k.audit().is_ok());
 
@@ -5919,4 +5967,210 @@ fn only_a_holder_may_name_a_resource() {
     ok!(k, k.map(q, range(0x1000, PAGE), backed(backing, 0), Prot::READ));
     assert_eq!(ok!(k, k.send(q, channel, b"x", Some(Parcel::Object(object)))), Sent::Accepted(1));
     assert!(k.audit().is_ok());
+}
+
+/// 自前レビュー e1d5472 §S2: 読むだけの口 (`signal_count`、`channel_queued`、`next_message_len`、`backing_len`) は、
+/// ID を知っていれば誰の資源でも読めた。名指す操作と同じく、名指したプロセスが保持しているときだけ答え、
+/// 保持していなければ `Refused(NotHeld)`。古い ID は保持より先に `Stale` で答える。保持を確かめない読み出しは
+/// `Kernel::observe` (機能 `observe`、試験だけが使う) だけにある。
+#[test]
+fn reading_a_resource_needs_a_hold_like_naming_it() {
+    let not_held = Some(Error::Refused(Refusal::NotHeld));
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (q, _) = process(&mut k);
+    let object = event(&mut k, p);
+    ok!(k, k.signal(p, object, SignalOp::Set(1)));
+    let backing = ok!(k, k.create_backing(p, PAGE));
+    let channel = ok!(k, k.create_channel(p, ChannelSpec::messages(4).each_up_to(16))).channel();
+    assert_eq!(ok!(k, k.send(p, channel, b"abc", None)), Sent::Accepted(3));
+    // 保持しているプロセスには答える。保持を確かめない読み出しと同じ値。
+    assert_eq!((k.signal_count(p, object), k.observe().signal_count(object)), (Ok(1), Ok(1)));
+    assert_eq!((k.backing_len(p, backing), k.observe().backing_len(backing)), (Ok(PAGE), Ok(PAGE)));
+    assert_eq!((k.channel_queued(p, channel), k.observe().channel_queued(channel)), (Ok(3), Ok(3)));
+    assert_eq!((k.next_message_len(p, channel), k.observe().next_message_len(channel)), (Ok(Some(3)), Ok(Some(3))));
+    // 保持していないプロセスには答えない。
+    let before = k.census();
+    assert_eq!(k.signal_count(q, object).err(), not_held);
+    assert_eq!(k.backing_len(q, backing).err(), not_held);
+    assert_eq!(k.channel_queued(q, channel).err(), not_held);
+    assert_eq!(k.next_message_len(q, channel).err(), not_held);
+    assert_eq!(k.census(), before);
+    // 送る端だけなら量は読めるが、次の長さ (受ける側の問い) は読めない。受ける端を得れば読める。
+    ok!(k, k.retain_channel(q, channel, End::Send));
+    assert_eq!((k.channel_queued(q, channel), k.next_message_len(q, channel).err()), (Ok(3), not_held));
+    ok!(k, k.retain_channel(q, channel, End::Receive));
+    ok!(k, k.release_channel(q, channel, End::Send));
+    assert_eq!((k.channel_queued(q, channel), k.next_message_len(q, channel)), (Ok(3), Ok(Some(3))));
+    // 保持を得れば答え、手放せばまた答えない。
+    ok!(k, k.retain_object(q, object));
+    ok!(k, k.retain_backing(q, backing));
+    assert_eq!((k.signal_count(q, object), k.backing_len(q, backing)), (Ok(1), Ok(PAGE)));
+    ok!(k, k.release_object(q, object));
+    ok!(k, k.release_backing(q, backing));
+    assert_eq!((k.signal_count(q, object).err(), k.backing_len(q, backing).err()), (not_held, not_held));
+    // 古い ID は保持より先に分かる。終了したプロセス (スレッドが無く、もう表に無い) も古い ID と答える。
+    let gone = ok!(k, k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
+    ok!(k, k.release_object(p, gone));
+    assert_eq!(k.signal_count(p, gone), Err(Error::Stale(Tag::Object)));
+    assert_eq!(k.observe().signal_count(gone), Err(Error::Stale(Tag::Object)));
+    ok!(k, k.exit_process(q, ExitCode::new(0)));
+    assert_eq!(k.signal_count(q, object), Err(Error::Stale(Tag::Process)));
+    assert!(k.audit().is_ok());
+}
+
+/// 自前レビュー e1d5472 §P2: 成立しない「すべて」の待機は、通知のたびに全ての対象を見直していた (64 個を待つ 255 本で
+/// 通知一回 27 µs)。待機ごとに数が 0 の対象の数を持ち、対象の数が 0 と 0 でないの間を移るたびに直す。資源ごとに
+/// 「すべて」の待機の数も持ち、0 なら移っても待機列をたどらない。数が 0 の対象の数が 0 になったときだけ成立する。
+#[test]
+fn a_waiter_for_all_counts_its_unset_targets() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (t, _) = thread(&mut k, p);
+    let (u, _) = thread(&mut k, p);
+    let targets: Vec<ObjectId> = (0..4).map(|_| semaphore(&mut k, p, 0, 2)).collect();
+    ok!(k, k.signal(p, targets[2], SignalOp::Set(1)));
+    assert_eq!(trap(&mut k, W0), t);
+    assert_eq!(trap(&mut k, W0), u);
+    let started = k.wait(t, &targets, WaitMode::All, Deadline::Never, Interruptible::No);
+    assert_eq!(ok!(k, started), WaitStart::Blocked);
+    let all_waiters = |k: &Kernel| targets.iter().map(|object| k.objects.get(*object).unwrap().all_waiters).collect::<Vec<_>>();
+    assert_eq!((wait_mut(&mut k, t).unset, all_waiters(&k)), (3, vec![1; 4]));
+    // 「どれか一つ」の待機は数えない。
+    let started = k.wait(u, &targets[..1], WaitMode::Any, Deadline::Never, Interruptible::No);
+    assert_eq!(ok!(k, started), WaitStart::Blocked);
+    assert_eq!(all_waiters(&k), vec![1; 4]);
+    // 0 でない数を増やしても変わらない。0 から移れば一つ減り、0 へ戻れば一つ増える。
+    ok!(k, k.signal(p, targets[2], SignalOp::Add(1)));
+    assert_eq!(wait_mut(&mut k, t).unset, 3);
+    ok!(k, k.signal(p, targets[1], SignalOp::Set(1)));
+    assert_eq!(wait_mut(&mut k, t).unset, 2);
+    ok!(k, k.signal(p, targets[1], SignalOp::Set(0)));
+    assert_eq!(wait_mut(&mut k, t).unset, 3);
+    // 先頭の対象の通知では、先に並んだ「どれか一つ」の u が消費して 0 に戻す。t は数え直して 3 のまま。
+    ok!(k, k.signal(p, targets[0], SignalOp::Set(1)));
+    assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: u, outcome: WaitOutcome::Signaled { index: 0 } }]);
+    assert_eq!(wait_mut(&mut k, t).unset, 3);
+    for at in [1, 3, 0] {
+        ok!(k, k.signal(p, targets[at], SignalOp::Set(1)));
+    }
+    assert_eq!(drain(&mut k), vec![Effect::WaitDone { thread: t, outcome: WaitOutcome::AllSignaled }]);
+    // 消費して 0 に戻った。数えていた資源の「すべて」の待機の数も 0 に戻る。
+    let counts: Vec<u64> = targets.iter().map(|object| k.observe().signal_count(*object).unwrap()).collect();
+    assert_eq!((counts, all_waiters(&k)), (vec![0, 0, 1, 0], vec![0; 4]));
+}
+
+/// 数が 0 の対象の数で見直しを省いても、待機の起こし方は全てを見直したときと同じ: 待機と数の変更の乱数の列について、
+/// 起きる待機・順序・結果・数を、全てを見直す素朴なモデル (この試験の中に書く) と比べる。
+#[test]
+fn counted_rechecks_wake_exactly_like_full_rechecks() {
+    /// 素朴なモデル: 資源ごとの数と待機列、スレッドごとの待機。
+    struct Model {
+        counts: Vec<u64>,
+        consume: Vec<bool>,
+        queues: Vec<Vec<usize>>,
+        waits: Vec<Option<(Vec<usize>, WaitMode)>>,
+    }
+    impl Model {
+        fn evaluate(&self, targets: &[usize], mode: WaitMode) -> Option<WaitOutcome> {
+            let set = |at: &usize| self.counts[*at] != 0;
+            match mode {
+                WaitMode::Any => targets.iter().position(set).map(|index| WaitOutcome::Signaled { index: u32::try_from(index).unwrap() }),
+                WaitMode::All => targets.iter().all(set).then_some(WaitOutcome::AllSignaled),
+            }
+        }
+        fn consume(&mut self, targets: &[usize], outcome: WaitOutcome) {
+            let used: Vec<usize> = match outcome {
+                WaitOutcome::Signaled { index } => vec![targets[usize::try_from(index).unwrap()]],
+                WaitOutcome::AllSignaled => targets.to_vec(),
+                WaitOutcome::TimedOut | WaitOutcome::Interrupted => Vec::new(),
+            };
+            for at in used {
+                if self.consume[at] {
+                    self.counts[at] -= 1;
+                }
+            }
+        }
+        fn settle(&mut self, object: usize, woken: &mut Vec<(usize, WaitOutcome)>) {
+            let mut read = 0;
+            while read < self.queues[object].len() && self.counts[object] != 0 {
+                let waiter = self.queues[object][read];
+                let (targets, mode) = self.waits[waiter].clone().unwrap();
+                match self.evaluate(&targets, mode) {
+                    Some(outcome) => {
+                        self.consume(&targets, outcome);
+                        self.waits[waiter] = None;
+                        for queue in &mut self.queues {
+                            queue.retain(|queued| *queued != waiter);
+                        }
+                        woken.push((waiter, outcome));
+                    }
+                    None => read += 1,
+                }
+            }
+        }
+    }
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % u64::try_from(below).unwrap()).unwrap()
+    };
+    for _ in 0..rounds(40) {
+        let mut k = kernel();
+        let (p, _) = process(&mut k);
+        let objects: Vec<ObjectId> = (0..6)
+            .map(|at| {
+                let mode = if at % 2 == 0 { SignalMode::Keep } else { SignalMode::Consume };
+                ok!(k, k.create_object(p, SignalSpec::new(mode, 2)))
+            })
+            .collect();
+        let threads: Vec<ThreadId> = (0..10)
+            .map(|_| {
+                let (made, _) = thread(&mut k, p);
+                assert_eq!(trap(&mut k, W0), made);
+                made
+            })
+            .collect();
+        let mut model = Model { counts: vec![0; 6], consume: (0..6).map(|at| at % 2 == 1).collect(), queues: vec![Vec::new(); 6], waits: vec![None; 10] };
+        for _ in 0..200 {
+            let mut woken = Vec::new();
+            let who = next(threads.len());
+            if model.waits[who].is_none() && next(3) != 0 {
+                let mut targets: Vec<usize> = Vec::new();
+                for _ in 0..=next(4) {
+                    let at = next(6);
+                    if !targets.contains(&at) {
+                        targets.push(at);
+                    }
+                }
+                let mode = if next(3) == 0 { WaitMode::Any } else { WaitMode::All };
+                let named: Vec<ObjectId> = targets.iter().map(|at| objects[*at]).collect();
+                let started = ok!(k, k.wait(threads[who], &named, mode, Deadline::Never, Interruptible::No));
+                match model.evaluate(&targets, mode) {
+                    Some(outcome) => {
+                        model.consume(&targets, outcome);
+                        assert_eq!(started, WaitStart::Done(outcome));
+                    }
+                    None => {
+                        assert_eq!(started, WaitStart::Blocked);
+                        for at in &targets {
+                            model.queues[*at].push(who);
+                        }
+                        model.waits[who] = Some((targets, mode));
+                    }
+                }
+            } else {
+                let (object, value) = (next(6), u64::try_from(next(3)).unwrap());
+                ok!(k, k.signal(p, objects[object], SignalOp::Set(value)));
+                model.counts[object] = value;
+                model.settle(object, &mut woken);
+            }
+            let expected: Vec<Effect> = woken.iter().map(|(who, outcome)| Effect::WaitDone { thread: threads[*who], outcome: *outcome }).collect();
+            assert_eq!(drain(&mut k), expected);
+            let counts: Vec<u64> = objects.iter().map(|object| k.observe().signal_count(*object).unwrap()).collect();
+            assert_eq!(counts, model.counts);
+        }
+    }
 }

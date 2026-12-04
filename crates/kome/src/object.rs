@@ -14,6 +14,8 @@ use crate::id::{ObjectId, ProcessId, ThreadId};
 use crate::kernel::Kernel;
 use crate::process::Metered;
 use crate::store::{Queue, TryClone};
+use crate::thread::Run;
+use crate::wait::WaitMode;
 
 /// 待機が成立したときの扱い。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,7 +108,7 @@ pub enum SignalOp {
 
 impl TryClone for Object {
     fn try_clone(&self) -> Result<Object, Error> {
-        let Object { mode, count, max, handles, pins, driven, waiters, sweep } = self;
+        let Object { mode, count, max, handles, pins, driven, waiters, sweep, all_waiters } = self;
         Ok(Object {
             mode: *mode,
             count: *count,
@@ -116,6 +118,7 @@ impl TryClone for Object {
             driven: *driven,
             waiters: waiters.try_clone()?,
             sweep: *sweep,
+            all_waiters: *all_waiters,
         })
     }
 }
@@ -123,7 +126,9 @@ impl TryClone for Object {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Object {
     pub(crate) mode: SignalMode,
-    pub(crate) count: u64,
+    /// 今の数。書き換えは [`Kernel::set_count`] だけ (この型の外からは書けない)。数が 0 と 0 でないの間を移るとき、
+    /// 「すべて」の待機が持つ数 0 の対象の数も直すためである (自前レビュー e1d5472 §P2)。
+    count: u64,
     pub(crate) max: u64,
     pub(crate) handles: u32,
     pub(crate) pins: u32,
@@ -134,6 +139,9 @@ pub(crate) struct Object {
     /// [`Kernel::settle`] の間だけ: 別の資源の通知で確定した待機が、この資源の待機列に残した跡の数と、
     /// 跡を持つ次の資源。settle が最後にまとめて詰める。操作の外では `None` (監査が確かめる)。
     pub(crate) sweep: Option<Sweep>,
+    /// この資源を対象に含む、登録中の「すべて」の待機の数。0 なら、数が 0 と 0 でないの間を移っても待機を見ない
+    /// ([`Kernel::set_count`]。自前レビュー e1d5472 §P2)。
+    pub(crate) all_waiters: u32,
 }
 
 /// 待機列にまとめて詰める跡 ([`Object::sweep`])。
@@ -146,6 +154,26 @@ pub(crate) struct Sweep {
 }
 
 impl Object {
+    /// 今の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 今の数
+    pub(crate) const fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// 数を直に書き換える。検査が、数と待機の食い違いを検出できることを確かめる試験のための入口。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 数が `count` になる (待機は直さない)
+    /// - 変える: self.count
+    #[cfg(test)]
+    pub(crate) fn corrupt_count(&mut self, count: u64) {
+        self.count = count;
+    }
+
     /// 作ったプロセスが一つ保持する、数を Personality が決める資源 ([`Kernel::create_object`] だけが作る)。
     ///
     /// 保持と固定の数を引数で受け取らない。kome が数を決める資源 (終了の通知、通信路の通知) を、
@@ -155,7 +183,7 @@ impl Object {
     /// - 前: なし
     /// - 後: 数が `spec` の最初の数で、保持 1、固定 0、待機者の無い、外から数を変えられる資源
     pub(crate) const fn guest(spec: SignalSpec) -> Object {
-        Object { mode: spec.mode, count: spec.initial, max: spec.max, handles: 1, pins: 0, driven: false, waiters: Queue::new(), sweep: None }
+        Object { mode: spec.mode, count: spec.initial, max: spec.max, handles: 1, pins: 0, driven: false, waiters: Queue::new(), sweep: None, all_waiters: 0 }
     }
 
     /// kome が数を決める資源: スレッドとプロセスの終了の通知、通信路の読める・書けるの通知。数は 0 か 1 で、
@@ -166,7 +194,7 @@ impl Object {
     /// - 前: なし
     /// - 後: 数が `on` なら 1、でなければ 0 で、上限 1、固定 1 の、kome が数を決める資源
     pub(crate) const fn driven(on: bool) -> Object {
-        Object { mode: SignalMode::Keep, count: if on { 1 } else { 0 }, max: 1, handles: 0, pins: 1, driven: true, waiters: Queue::new(), sweep: None }
+        Object { mode: SignalMode::Keep, count: if on { 1 } else { 0 }, max: 1, handles: 0, pins: 1, driven: true, waiters: Queue::new(), sweep: None, all_waiters: 0 }
     }
 
     /// 固定を一つ足す。足してよいかは [`Kernel::can_pin`] で確かめてある。
@@ -294,20 +322,84 @@ impl Kernel {
             SignalOp::Add(amount) => previous.checked_add(amount).filter(|next| *next <= entry.max),
             SignalOp::Set(value) => Some(value).filter(|next| *next <= entry.max),
         };
-        entry.count = next.ok_or(Error::Refused(Refusal::SignalOverflow))?;
+        self.set_count(object, next.ok_or(Error::Refused(Refusal::SignalOverflow))?)?;
         self.settle(object)?;
         Ok(previous)
     }
 
-    /// 現在の数。
+    /// 現在の数。読むだけでも、名指したプロセスが保持している資源に限る (自前レビュー e1d5472 §S2)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`、`process` が生きていなければ `Stale`/`Foreign`、`process` が `object` を保持していなければ `Refused(NotHeld)` @test(reading_a_resource_needs_a_hold_like_naming_it)
+    /// - 後: 現在の数 @test(a_satisfied_wait_does_not_register)
+    /// - 順序: なし
+    pub fn signal_count(&self, process: ProcessId, object: ObjectId) -> Result<u64, Error> {
+        let entry = self.objects.find(object, &self.lineage)?;
+        self.processes.find(process, &self.lineage)?.objects.require(object)?;
+        Ok(entry.count)
+    }
+
+    /// 現在の数。保持を確かめない ([`crate::Observe`] だけが使う)。
     ///
     /// # 契約
     /// - 前: なし
     /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`
-    /// - 後: 現在の数 @test(a_satisfied_wait_does_not_register)
+    /// - 後: 現在の数 @test(reading_a_resource_needs_a_hold_like_naming_it)
     /// - 順序: なし
-    pub fn signal_count(&self, object: ObjectId) -> Result<u64, Error> {
+    pub(crate) fn count_unheld(&self, object: ObjectId) -> Result<u64, Error> {
         Ok(self.objects.find(object, &self.lineage)?.count)
+    }
+
+    /// 資源の数を `next` にする。数を書くのはここだけ (lint `unset-targets`)。0 と 0 でないの間を移り、この資源を
+    /// 「すべて」で待つ待機があれば、待機列を一度たどって各待機の「数が 0 の対象の数」を直す (自前レビュー e1d5472
+    /// §P2)。たどるのは移ったときだけで、手数はこの資源の待機列の長さに比例する。待機を確定はしない (呼んだ側が
+    /// 必要なら settle を呼ぶ)。確保しない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `object` が無ければ `Broken(WaitOnce)`。待機列のスレッドが無いか、数が 0 の対象の数が溢れれば `Broken(WaitOnce)`
+    /// - 後: 数が `next` になり、この資源を対象に含む登録中の「すべて」の待機の、数が 0 の対象の数が今の数と合う @test(a_waiter_for_all_counts_its_unset_targets) @test(counted_rechecks_wake_exactly_like_full_rechecks)
+    /// - 変える: self.objects, self.threads
+    /// - 失敗: 変えうる self.objects, self.threads — 待機列のスレッドが食い違えば、それまでの待機を直したまま `Broken` を返す (内部の障害で、状態はもう信用できない)
+    /// - 不変: 「すべて」の待機の、数が 0 の対象の数は、対象の今の数と一致する @inv(WAIT-2)
+    #[inline(always)]
+    pub(crate) fn set_count(&mut self, object: ObjectId, next: u64) -> Result<(), Error> {
+        let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
+        let moved = (entry.count != 0) != (next != 0);
+        entry.count = next;
+        if moved && entry.all_waiters != 0 {
+            return self.recount_unset(object, next != 0);
+        }
+        Ok(())
+    }
+
+    /// 数が 0 と 0 でないの間を移った資源の待機列をたどり、「すべて」の待機の数が 0 の対象の数を一つずつ直す
+    /// ([`Kernel::set_count`] の続き。通知のたびの手数を増やさないよう、呼ぶ側に展開しない)。
+    ///
+    /// # 契約
+    /// - 前: `object` の数が、`now` なら 0 から 0 でない数へ、でなければ 0 でない数から 0 へ移ったところ
+    /// - 拒む: `object` か待機列のスレッドが無いか、数が 0 の対象の数が溢れれば `Broken(WaitOnce)`
+    /// - 後: この資源を対象に含む登録中の「すべて」の待機の、数が 0 の対象の数が今の数と合う @test(a_waiter_for_all_counts_its_unset_targets)
+    /// - 変える: self.threads
+    /// - 失敗: 変えうる self.threads — 待機列のスレッドが食い違えば、それまでの待機を直したまま `Broken` を返す (内部の障害で、状態はもう信用できない)
+    /// - 不変: 「すべて」の待機の、数が 0 の対象の数は、対象の今の数と一致する @inv(WAIT-2)
+    #[cold]
+    #[inline(never)]
+    fn recount_unset(&mut self, object: ObjectId, now: bool) -> Result<(), Error> {
+        let Kernel { objects, threads, .. } = self;
+        let entry = objects.get(object).ok_or(Error::Broken(Invariant::WaitOnce))?;
+        // 待機列には、待機中のスレッドが一度ずつと、settle の途中なら確定した待機の跡 (もう待機中でない) がある。
+        for waiter in entry.waiters.iter() {
+            let thread = threads.get_mut(*waiter).ok_or(Error::Broken(Invariant::WaitOnce))?;
+            if let Run::Blocked(wait) = &mut thread.run
+                && wait.mode == WaitMode::All
+            {
+                let unset = if now { wait.unset.checked_sub(1) } else { wait.unset.checked_add(1) };
+                wait.unset = unset.ok_or(Error::Broken(Invariant::WaitOnce))?;
+            }
+        }
+        Ok(())
     }
 
     /// 数を 1 増やす (上限で止まる)。kome 自身の通知 (タイマ、I/O、終了) に使う。
@@ -320,8 +412,8 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 成立した待機を登録したまま残さない @inv(WAIT-2)
     pub(crate) fn raise(&mut self, object: ObjectId) -> Result<(), Error> {
-        let entry = self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
-        entry.count = entry.count.saturating_add(1).min(entry.max);
+        let entry = self.objects.get(object).ok_or(Error::Broken(Invariant::ObjectRefs))?;
+        self.set_count(object, entry.count.saturating_add(1).min(entry.max))?;
         self.settle(object)
     }
 

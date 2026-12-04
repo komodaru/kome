@@ -92,6 +92,34 @@ fn crowded_wait(bench: &Bench) {
     bench.measure("待機者 1024 本を通知一回で起こす", || wake_all(&mut k, p, &[gate], &waiters));
 }
 
+/// 「すべて」で 64 個の資源を待つスレッドが 255 本いて、最後の資源だけが数 0 のまま残るとき (自前レビュー
+/// e1d5472 §P2)。先頭の資源の数を 1 と 0 で切り替えるたびに、待機ごとに 64 個の対象を見直すと、手数が
+/// 待機者の数と対象の数の積になる。一回の測定で、先頭の資源の数を 1 にして 0 に戻す (誰も起きない)。
+fn waiting_for_all(bench: &Bench) {
+    const WAITERS: usize = 255;
+    const TARGETS: usize = 64;
+    let (mut k, p) = kernel();
+    let targets: Vec<ObjectId> = (0..TARGETS)
+        .map(|at| {
+            let object = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
+            if at != 0 && at != TARGETS - 1 {
+                must(k.signal(p, object, SignalOp::Set(1)));
+            }
+            object
+        })
+        .collect();
+    for _ in 0..WAITERS {
+        let thread = parked(&mut k, p);
+        assert_eq!(must(k.wait(thread, &targets, WaitMode::All, Deadline::Never, Interruptible::No)), WaitStart::Blocked);
+    }
+    let first = some(targets.first().copied());
+    bench.measure("「すべて」で 64 個を待つ 255 本がいる資源の数を 1 にして 0 に戻す", || {
+        must(k.signal(p, first, SignalOp::Set(1)));
+        must(k.signal(p, first, SignalOp::Set(0)));
+        assert!(k.poll_effect().is_none(), "最後の資源が数 0 のままなのに待機が成立した");
+    });
+}
+
 /// 待機を始めずに実行権を返したスレッドを一本作る。
 fn parked(k: &mut Kernel, p: ProcessId) -> ThreadId {
     let (thread, _) = must(k.create_thread(p, Start::Ready));
@@ -467,6 +495,7 @@ fn main() {
     scheduling(&bench);
     waiting(&bench);
     crowded_wait(&bench);
+    waiting_for_all(&bench);
     channels(&bench);
     memory(&bench);
     timers(&bench);

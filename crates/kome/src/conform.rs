@@ -406,7 +406,7 @@ impl Driven for WaitRace {
                 Run::Ready | Run::Running { .. } => panic!("待機の筋書きに無い状態"),
             })
             .collect();
-        let counts = objects.map(|object| k.signal_count(object).unwrap());
+        let counts = objects.map(|object| k.observe().signal_count(object).unwrap());
         let names = |picked: &[usize]| picked.iter().map(|object| quoted(OBJECTS[*object])).collect::<Vec<_>>().join(", ");
         Some(state_text(vec![
             format!("count = [a |-> {}, b |-> {}]", counts[0], counts[1]),
@@ -1167,7 +1167,7 @@ impl Driven for ObjectLife {
                 }
             }
             // 資源が無くなった後は、最後に見た数を持ち続ける。
-            count = k.signal_count(object).unwrap_or(count);
+            count = k.observe().signal_count(object).unwrap_or(count);
         }
         k.audit().unwrap();
         let holds: Vec<u32> = owners.iter().map(|owner| k.processes.get(*owner).map_or(0, |owner| owner.objects.count_of(object))).collect();
@@ -1247,7 +1247,7 @@ impl Driven for ChannelWait {
         for end in ends {
             k.retain_object(p, end).unwrap();
         }
-        let levels = |k: &Kernel| ends.map(|end| k.signal_count(end).unwrap());
+        let levels = |k: &Kernel| ends.map(|end| k.observe().signal_count(end).unwrap());
         let mut want: [Option<(usize, WaitMode)>; 2] = [None; 2];
         let mut result: [Option<(WaitOutcome, [u64; 2])>; 2] = [None; 2];
         for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
@@ -1324,7 +1324,7 @@ impl Driven for ChannelWait {
         };
         // 回収した通信路は、中身も端も 0 として見る。
         let (queued, senders, receivers) = match k.channels.get(c) {
-            Some(entry) => (k.channel_queued(c).unwrap(), entry.senders, entry.receivers),
+            Some(entry) => (k.observe().channel_queued(c).unwrap(), entry.senders, entry.receivers),
             None => (0, 0, 0),
         };
         Some(state_text(vec![
@@ -1505,7 +1505,7 @@ impl Timers {
             Run::Ready | Run::Running { .. } => panic!("タイマの筋書きに無い状態"),
         };
         let per_timer = |cells: [String; 2]| format!("(T1 :> {} @@ T2 :> {})", cells[0], cells[1]);
-        let counts = objects.map(|object| k.signal_count(object).unwrap());
+        let counts = objects.map(|object| k.observe().signal_count(object).unwrap());
         Some(state_text(vec![
             format!("now = {}", ticks(k.now)),
             format!("book = <<{}>>", book.join(", ")),

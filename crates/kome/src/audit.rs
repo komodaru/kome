@@ -16,6 +16,7 @@ use crate::addr::{Access, Prot};
 use crate::process::{Charged, Life};
 use crate::runq::Waiting;
 use crate::thread::Run;
+use crate::wait::WaitMode;
 
 /// 破れていた不変条件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,7 +395,7 @@ impl Kernel {
             ensure(u64::from(object.handles) == handles, Invariant::ObjectRefs, "資源の保持数が一致しない")?;
             ensure(u64::from(object.pins) == self.pins_of(id), Invariant::ObjectRefs, "資源の固定数が一致しない")?;
             ensure(handles > 0 || object.pins > 0, Invariant::ObjectRefs, "参照の無い資源が残っている")?;
-            ensure(object.count <= object.max, Invariant::ObjectRefs, "資源の数が上限を超えている")?;
+            ensure(object.count() <= object.max, Invariant::ObjectRefs, "資源の数が上限を超えている")?;
             // 終了の通知は kome が数を決める。外から立てられると終わっていないスレッドを終わったと見せ、
             // 下ろせると終わったスレッドを待つ者が起きなくなる (レビュー 38ccff8 §E1)。
             let exit = self.threads.iter().any(|(_, thread)| thread.exit_signal == id)
@@ -406,7 +407,7 @@ impl Kernel {
 
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 待機の登録が対象と食い違うか、成立した待機が残っていれば `WaitOnce` か `WaitNoLostWake` の違反 @test(audit_detects_a_lost_wakeup) @test(audit_detects_a_wait_missing_from_its_target) @test(audit_detects_a_wait_resolved_twice)
+    /// - 拒む: 待機の登録が対象と食い違うか、成立した待機が残っていれば `WaitOnce` か `WaitNoLostWake` の違反 @test(audit_detects_a_lost_wakeup) @test(audit_detects_a_wait_missing_from_its_target) @test(audit_detects_a_wait_resolved_twice)。「すべて」の待機の数が 0 の対象の数か、資源が数える「すべて」の待機の数が食い違えば同じ違反 @test(audit_detects_a_wrong_count_of_unset_targets) @test(audit_detects_a_wrong_count_of_waits_for_all)
     /// - 後: 待機の登録は対象・期限と一対一で、成立した待機は残っていない @inv(WAIT-1) @inv(WAIT-2)
     fn audit_waits(&self) -> Result<(), Violation> {
         for (id, thread) in self.threads.iter() {
@@ -423,6 +424,11 @@ impl Kernel {
             }
             let satisfiable = self.evaluate(wait.targets.as_slice(), wait.mode).ok().flatten().is_some();
             ensure(!satisfiable, Invariant::WaitNoLostWake, "成立している待機が登録されたまま残っている")?;
+            // 「すべて」の待機は、数が 0 の対象の数で成立を判断する (自前レビュー e1d5472 §P2)。食い違えば起床を失う。
+            if wait.mode == WaitMode::All {
+                let unset = count(wait.targets.iter().filter(|target| self.objects.get(**target).is_some_and(|object| object.count() == 0)));
+                ensure(u64::from(wait.unset) == unset, Invariant::WaitNoLostWake, "「すべて」の待機が持つ、数が 0 の対象の数が、対象の今の数と合わない")?;
+            }
             if let Some(booking) = wait.due {
                 let listed = count(
                     self.due.iter().filter(|e| e.at == booking.at && e.seq == booking.seq && e.what == Due::Wait(id)),
@@ -438,6 +444,10 @@ impl Kernel {
                 )
             });
             ensure(real, Invariant::WaitOnce, "待機列に、この資源を待っていないスレッドがある")?;
+            let all = count(object.waiters.iter().filter(|waiter| {
+                self.threads.get(**waiter).is_some_and(|thread| matches!(&thread.run, Run::Blocked(wait) if wait.mode == WaitMode::All))
+            }));
+            ensure(u64::from(object.all_waiters) == all, Invariant::WaitOnce, "資源が数える「すべて」の待機の数が、登録中の待機と合わない")?;
             ensure(object.sweep.is_none(), Invariant::WaitOnce, "待機列に詰め残した跡の印が、操作の後に残っている")?;
         }
         Ok(())
@@ -629,7 +639,7 @@ impl Kernel {
                 Invariant::ChannelKept,
                 "受ける端の無い通信路に中身が残っている",
             )?;
-            let level = |object: ObjectId| self.objects.get(object).map(|entry| (entry.count, entry.driven));
+            let level = |object: ObjectId| self.objects.get(object).map(|entry| (entry.count(), entry.driven));
             ensure(
                 level(channel.readable) == Some((u64::from(channel.readable_now()), true))
                     && level(channel.writable) == Some((u64::from(channel.writable_now()), true)),

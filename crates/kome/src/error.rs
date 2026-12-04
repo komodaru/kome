@@ -41,6 +41,8 @@ pub enum Refusal {
     CodeChangesOverflow,
     /// 他の worker が実行権を持っている間は、コードの頁を守れない (その worker の表から、守る前の頁へ書ける)。
     CodeWritersRunning,
+    /// コードを変換する実行のプロセスが、表のプロセスと違う。
+    RunOfAnotherProcess,
     /// スレッドは待機していない。
     NotWaiting,
     /// 待機は割り込みを受け付けない条件で登録されている。

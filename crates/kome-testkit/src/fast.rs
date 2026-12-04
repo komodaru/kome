@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kome::{
     Access, BackingId, BackingPage, CodePages, Error, GuestAddr, Kernel, LinearLayout, MapChange, MapGen, MemFaultKind, NotFast, NotPlaced, PageSize, ProcessId, Refusal,
-    SoftTlb, SpaceObserver,
+    RunPermit, SoftTlb, SpaceObserver, Translator,
 };
 
 use crate::pages::{Expect, Pages, Touch};
@@ -283,20 +283,28 @@ impl Fast {
 
     /// `addr` のコードを変換する。モデルが実行を許す場所だけが通り、その頁は全ての表で書けなくなる。
     /// `tell` なら他の表へ [`SoftTlb::bar_writes`] で知らせ、そうでなければ知らせない (他の表は、使う前に
-    /// 合わせるときに気づく)。変換できたら `true`。
-    pub fn translate_code(&mut self, kernel: &Kernel, process: ProcessId, addr: u64, expected: Expect, tell: bool) -> Result<bool, String> {
+    /// 合わせるときに気づく)。`by` は変換する側の実行 (実行の外なら `None`)。変換できたら `true`。
+    pub fn translate_code(&mut self, kernel: &Kernel, process: ProcessId, addr: u64, expected: Expect, tell: bool, by: Option<&RunPermit>) -> Result<bool, String> {
         let guest = GuestAddr::new(addr);
         self.catch_up_one(kernel, process);
         let Some(tlb) = self.tlbs.get_mut(&process) else { return Err(format!("MEM-4: {process:?} の表が無い")) };
-        // 他の worker が実行している間は、どの場所でも拒まれ、コードの頁は増えない (自前レビュー e1d5472 §S1)。
-        if kernel.running_count() > 1 {
+        let translator = by.map_or(Translator::Idle, Translator::Run);
+        // 変換する実行のほかに実行がある間と、他のプロセスの実行の中からは、どの場所でも拒まれ、コードの頁は
+        // 増えない (自前レビュー e1d5472 §S1、282563c §N1)。モデルは呼ぶ側の実行を自分で数える。
+        let own = usize::from(by.is_some());
+        let refusal = match by {
+            Some(permit) if permit.process() != process => Some(Refusal::RunOfAnotherProcess),
+            Some(_) | None if kernel.running_count() > own => Some(Refusal::CodeWritersRunning),
+            Some(_) | None => None,
+        };
+        if let Some(refusal) = refusal {
             let before = (self.code.len(), self.code.changes());
-            return match tlb.protect_code(kernel, &mut self.code, guest) {
-                Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))) if (self.code.len(), self.code.changes()) == before => Ok(false),
-                got => Err(format!("MEM-4: 実行権を {} 貸している間の {addr:#x} のコードの変換が {got:?}", kernel.running_count())),
+            return match tlb.protect_code(kernel, &mut self.code, guest, translator) {
+                Err(NotFast::Kernel(Error::Refused(got))) if got == refusal && (self.code.len(), self.code.changes()) == before => Ok(false),
+                got => Err(format!("MEM-4: 実行権を {} 貸している間の {addr:#x} のコードの変換 ({by:?}) が {got:?}、モデルは {refusal:?}", kernel.running_count())),
             };
         }
-        match (tlb.protect_code(kernel, &mut self.code, guest), expected) {
+        match (tlb.protect_code(kernel, &mut self.code, guest, translator), expected) {
             (Ok(page), Expect::Reaches(backing, offset)) if (page.backing(), page.offset().get()) == (backing, offset / self.page * self.page) => {
                 self.translated.insert((backing, page.offset().get()), page);
                 for (other, tlb) in &mut self.tlbs {
@@ -469,7 +477,7 @@ mod tests {
         assert_eq!(w.fast.access(&w.kernel, second, PAGE + 8, true, reaches), Ok(Reached::At(w.backing, 8)));
         assert_eq!(w.fast.check(&w.spaces, 8), Ok(()));
         // 一つめのプロセスの表だけでコードを変換し、二つめの表には知らせない。
-        let page = w.fast.tlbs.get_mut(&first).unwrap().protect_code(&w.kernel, &mut w.fast.code, GuestAddr::new(PAGE)).unwrap();
+        let page = w.fast.tlbs.get_mut(&first).unwrap().protect_code(&w.kernel, &mut w.fast.code, GuestAddr::new(PAGE), Translator::Idle).unwrap();
         w.fast.translated.insert((w.backing, 0), page);
         assert!(w.fast.check(&w.spaces, 8).is_err_and(|message| message.starts_with("MEM-4") && message.contains("コード")));
         // 知らせれば、書き込みの側が空いて、モデルと合う。その後の書き込みは速い経路に載らない。
@@ -493,11 +501,11 @@ mod tests {
             let second = w.show();
             let reaches = Expect::Reaches(w.backing, 8);
             // 実体の頁 1 のコードを変換し (知らせる)、二つめの表は頁 0 を書けるようにする。
-            assert_eq!(w.fast.translate_code(&w.kernel, first, 2 * PAGE, Expect::Reaches(w.backing, PAGE), true), Ok(true));
+            assert_eq!(w.fast.translate_code(&w.kernel, first, 2 * PAGE, Expect::Reaches(w.backing, PAGE), true, None), Ok(true));
             assert_eq!(w.fast.access(&w.kernel, second, PAGE + 8, true, reaches), Ok(Reached::At(w.backing, 8)));
             // 全てのコードを捨て、頁 0 のコードを変換する。二つめの表には知らせない。
             assert_eq!(w.fast.discard_code(how), Ok(()));
-            assert_eq!(w.fast.translate_code(&w.kernel, first, PAGE, reaches, false), Ok(true));
+            assert_eq!(w.fast.translate_code(&w.kernel, first, PAGE, reaches, false, None), Ok(true));
             assert!(w.fast.check(&w.spaces, 8).is_err_and(|message| message.starts_with("MEM-4") && message.contains("コード")), "{replace}");
             w.fast.catch_up(&w.kernel);
             assert_eq!(w.fast.check(&w.spaces, 8), Ok(()), "{replace}");

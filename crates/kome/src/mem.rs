@@ -577,14 +577,27 @@ impl Kernel {
         Ok(self.processes.find(process, &self.lineage)?.space.mapped_bytes())
     }
 
-    /// 実体の長さ。
+    /// 実体の長さ。読むだけでも、名指したプロセスが保持している実体に限る (自前レビュー e1d5472 §S2)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `backing` が無ければ `Stale`/`Foreign`、`process` が生きていなければ `Stale`/`Foreign`、`process` が `backing` を保持していなければ `Refused(NotHeld)` @test(reading_a_resource_needs_a_hold_like_naming_it)
+    /// - 後: 実体の長さ @test(a_mapped_backing_outlives_its_last_hold)
+    /// - 順序: なし
+    pub fn backing_len(&self, process: ProcessId, backing: BackingId) -> Result<u64, Error> {
+        let entry = self.backings.find(backing, &self.lineage)?;
+        self.processes.find(process, &self.lineage)?.backings.require(backing)?;
+        Ok(entry.len)
+    }
+
+    /// 実体の長さ。保持を確かめない ([`crate::Observe`] だけが使う)。
     ///
     /// # 契約
     /// - 前: なし
     /// - 拒む: `backing` が無ければ `Stale`/`Foreign`
-    /// - 後: 実体の長さ @test(a_mapped_backing_outlives_its_last_hold)
+    /// - 後: 実体の長さ @test(reading_a_resource_needs_a_hold_like_naming_it)
     /// - 順序: なし
-    pub fn backing_len(&self, backing: BackingId) -> Result<u64, Error> {
+    pub(crate) fn len_unheld(&self, backing: BackingId) -> Result<u64, Error> {
         Ok(self.backings.find(backing, &self.lineage)?.len)
     }
 
