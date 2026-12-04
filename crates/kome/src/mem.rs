@@ -33,6 +33,7 @@ use crate::effect::Effect;
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{BackingId, ProcessId};
 use crate::kernel::Kernel;
+use crate::process::{Metered, wide};
 use crate::lookup;
 use crate::store::{List, TryClone, plain_try_clone};
 use crate::thread::Run;
@@ -512,12 +513,12 @@ impl Kernel {
             .checked_add(len)
             .filter(|total| *total <= self.limits.backing_bytes())
             .ok_or(Error::Exhausted(Resource::BackingBytes))?;
-        let limit = self.holdings_limit(process);
-        let owner = self.alive(process)?;
-        let charged = owner.charged.backing_bytes.checked_add(len).filter(|charged| *charged <= owner.quota.backing_bytes());
-        let charged = charged.ok_or(Error::Exhausted(Resource::BackingBytes))?;
+        let ceiling = self.ceiling(process, Metered::Holdings);
+        let before = self.alive(process)?.charged.backing_bytes;
+        let charged = before.checked_add(len).ok_or(Error::Exhausted(Resource::BackingBytes))?;
+        self.ceiling(process, Metered::BackingBytes).admit(before, charged, Resource::BackingBytes)?;
         let owner = self.alive_mut(process)?;
-        owner.backings.room_for_new(limit)?;
+        owner.backings.room_for_new(ceiling)?;
         self.backings.reserve()?;
         self.effects.promise(1)?;
         let backing = self.backings.insert_reserved(Backing { len, owner: process, holds: 1, maps: 0, executable: 0, limbo: 0, transit: 0 })?;
@@ -539,11 +540,11 @@ impl Kernel {
     /// - 順序: なし
     /// - 不変: 保持の数は保持者の数と一致する @inv(MEM-1)
     pub fn retain_backing(&mut self, process: ProcessId, backing: BackingId) -> Result<(), Error> {
-        let limit = self.holdings_limit(process);
+        let ceiling = self.ceiling(process, Metered::Holdings);
         let holds = self.backings.find(backing, &self.lineage)?.holds;
         let holds = holds.checked_add(1).ok_or(Error::Refused(Refusal::HoldOverflow))?;
         let owner = self.alive_mut(process)?;
-        owner.backings.add(backing, limit)?;
+        owner.backings.add(backing, ceiling)?;
         self.backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?.holds = holds;
         Ok(())
     }
@@ -612,9 +613,8 @@ impl Kernel {
         if !lookup::free_at(space.maps.as_slice(), place, last) {
             return Err(Error::Refused(Refusal::Overlap));
         }
-        if self.mappings_limit(process).refuses(space.maps.len(), space.maps.len().saturating_add(1)) {
-            return Err(Error::Exhausted(Resource::Mappings));
-        }
+        let count = wide(space.maps.len());
+        self.ceiling(process, Metered::Mappings).admit(count, count.saturating_add(1), Resource::Mappings)?;
         let generation = space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
         let (prot, mapped) = match source {
             MapSource::Reserved => (Prot::NONE, None),
@@ -632,12 +632,9 @@ impl Kernel {
                     return Err(Error::Refused(Refusal::BeyondBacking));
                 }
                 entry.maps.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
-                let total = space
-                    .mapped_bytes()
-                    .checked_add(span)
-                    .and_then(|total| total.checked_add(1))
-                    .filter(|total| *total <= owner.quota.mapped_bytes())
-                    .ok_or(Error::Exhausted(Resource::MappedBytes))?;
+                let total = space.mapped_bytes().checked_add(span).and_then(|total| total.checked_add(1));
+                let total = total.ok_or(Error::Exhausted(Resource::MappedBytes))?;
+                self.ceiling(process, Metered::MappedBytes).admit(space.mapped_bytes(), total, Resource::MappedBytes)?;
                 (prot, Some((backing, total)))
             }
         };
@@ -703,9 +700,7 @@ impl Kernel {
         let generation = space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
         let backed = space.backed.checked_sub(cut_bytes).ok_or(Error::Broken(Invariant::MemLayout))?;
         let count = space.maps.len().saturating_add(usize::from(split)).saturating_sub(removed);
-        if self.mappings_limit(process).refuses(space.maps.len(), count) {
-            return Err(Error::Exhausted(Resource::Mappings));
-        }
+        self.ceiling(process, Metered::Mappings).admit(wide(space.maps.len()), wide(count), Resource::Mappings)?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.space.maps.reserve(usize::from(split))?;
         owner.space.limbo.reserve(usize::try_from(cut_backed).map_err(|_| Error::Exhausted(Resource::HostMemory))?)?;
@@ -841,9 +836,7 @@ impl Kernel {
             merges = merges.saturating_add(usize::from(piece.continues_into(after)));
         }
         let count = space.maps.len().saturating_add(extra).saturating_sub(merges);
-        if self.mappings_limit(process).refuses(space.maps.len(), count) {
-            return Err(Error::Exhausted(Resource::Mappings));
-        }
+        self.ceiling(process, Metered::Mappings).admit(wide(space.maps.len()), wide(count), Resource::Mappings)?;
         let generation = space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         let maps = &mut owner.space.maps;

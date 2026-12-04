@@ -14,7 +14,7 @@ use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ProcessId, ThreadId};
 use crate::kernel::Kernel;
 use crate::object::Object;
-use crate::process::{ExitCode, Life};
+use crate::process::{ExitCode, Life, Metered, wide};
 use crate::sched::{Priority, WorkerId};
 use crate::store::{List, TryClone};
 use crate::wait::Wait;
@@ -138,10 +138,9 @@ impl Kernel {
     /// - 順序: 終了の通知 `ThreadExited` と資源の破棄の席を、作るときに予約する @test(a_full_effect_queue_refuses_before_accepting)
     /// - 不変: プロセスとスレッドの所属は相互に一致する @inv(PROC-1) @inv(RUN-2) @inv(OBJ-1) @inv(FX-1)
     pub fn create_thread(&mut self, process: ProcessId, start: Start) -> Result<ThreadCreated, Error> {
+        let count = wide(self.alive(process)?.threads.len());
+        self.ceiling(process, Metered::Threads).admit(count, count.saturating_add(1), Resource::ProcessThreads)?;
         let owner = self.alive_mut(process)?;
-        if u64::try_from(owner.threads.len()).unwrap_or(u64::MAX) >= u64::from(owner.quota.threads()) {
-            return Err(Error::Exhausted(Resource::ProcessThreads));
-        }
         owner.threads.reserve(1)?;
         self.threads.reserve()?;
         self.objects.reserve()?;

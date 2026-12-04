@@ -105,6 +105,15 @@ pub(crate) struct Holdings<K: Kind> {
     carried: u32,
 }
 
+/// 受け取る参照を送ったのが、受け取るプロセス自身か。自身なら、その運ばれている数を受け取りと同時に減らす。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sender {
+    /// 受け取るプロセス自身が送った。
+    Myself,
+    /// 他のプロセスが送ったか、運ばれていた参照ではない。
+    Other,
+}
+
 impl<K: Kind> Holdings<K> {
     /// # 契約
     /// - 前: なし
@@ -118,7 +127,7 @@ impl<K: Kind> Holdings<K> {
     /// # 契約
     /// - 前: なし
     /// - 後: 種類数と運ばれている数の和 (溢れれば `u64::MAX`) @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
-    fn used(&self) -> u64 {
+    pub(crate) fn used(&self) -> u64 {
         u64::try_from(self.list.len()).unwrap_or(u64::MAX).saturating_add(u64::from(self.carried))
     }
 
@@ -130,18 +139,18 @@ impl<K: Kind> Holdings<K> {
         self.list.as_slice().binary_search_by(|held| held.id.cmp(&id))
     }
 
-    /// 新しい種類の参照を一つ追加できることを保証する。
+    /// 新しい種類の参照を一つ追加できることを保証する。種類数が一つ増える操作なので、増えた後の数が
+    /// 上限を超えれば拒む。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 種類数が `limit` 以上か、一つ分の容量が取れなければ `Exhausted(..)` @test(holdings_limit_counts_kinds_not_references)
+    /// - 拒む: 種類数と運ばれている数の和が一つ増えて `ceiling` を超えるか、一つ分の容量が取れなければ `Exhausted(..)` @test(holdings_limit_counts_kinds_not_references)
     /// - 後: 新しい種類を一つ確保なしで入れられる。中身は変えない
     /// - 変える: self.list @capacity
     /// - 失敗: 何も変えない
-    pub(crate) fn room_for_new(&mut self, limit: u32) -> Result<(), Error> {
-        if self.used() >= u64::from(limit) {
-            return Err(Error::Exhausted(Resource::Holdings));
-        }
+    pub(crate) fn room_for_new(&mut self, ceiling: Ceiling) -> Result<(), Error> {
+        let before = self.used();
+        ceiling.admit(before, before.saturating_add(1), Resource::Holdings)?;
         self.list.reserve(1)
     }
 
@@ -149,22 +158,45 @@ impl<K: Kind> Holdings<K> {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 数が `u32` を超えれば `Refused(HoldOverflow)`、新しい種類が `limit` を超えるか容量が取れなければ `Exhausted(Holdings)` @test(holdings_limit_counts_kinds_not_references)
+    /// - 拒む: 数が `u32` を超えれば `Refused(HoldOverflow)`、新しい種類が `ceiling` を超えるか容量が取れなければ `Exhausted(Holdings)` @test(holdings_limit_counts_kinds_not_references)
     /// - 後: `id` の数が一つ増え、一覧は ID の昇順のまま @test(holdings_count_and_stay_sorted)
-    /// - 変える: self.list
+    /// - 変える: self.list, self.carried
     /// - 失敗: 何も変えない @test(holdings_limit_counts_kinds_not_references)
-    pub(crate) fn add(&mut self, id: Id<K>, limit: u32) -> Result<(), Error> {
+    pub(crate) fn add(&mut self, id: Id<K>, ceiling: Ceiling) -> Result<(), Error> {
+        self.arrive(id, ceiling, Sender::Other)
+    }
+
+    /// 運ばれていた参照 (送り手が `sender`) を一つ受け取る。送り手が自分なら、運ばれている数を一つ減らし、
+    /// その一つ分と合わせて判定する。上限と比べるのは、公開操作の全体の前後の数 (種類数と運ばれている数の
+    /// 和) で、増えないなら上限が今の数より小さくても拒まない (レビュー 3d324ba §1)。割り当てによる拒否と、
+    /// 新しい種類を入れる場所の確保は別で、増えなくても場所は確保する。失敗したら何も変えない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: 数が `u32` を超えれば `Refused(HoldOverflow)`。送り手が自分で運ばれている数が 0 なら `Broken(ChannelKept)`。全体の前後で和が増え、後の和が `ceiling` を超えれば `Exhausted(Holdings)`。新しい種類の場所が取れなければ `Exhausted(HostMemory)` @test(a_lowered_holdings_quota_refuses_only_growth_of_the_whole_operation) @test(holdings_limit_counts_kinds_not_references)
+    /// - 後: `id` の数が一つ増え、送り手が自分なら運ばれている数が一つ減る。一覧は ID の昇順のまま @test(a_lowered_holdings_quota_refuses_only_growth_of_the_whole_operation)
+    /// - 変える: self.list, self.carried
+    /// - 失敗: 何も変えない @test(a_lowered_holdings_quota_refuses_only_growth_of_the_whole_operation)
+    pub(crate) fn arrive(&mut self, id: Id<K>, ceiling: Ceiling, sender: Sender) -> Result<(), Error> {
+        let carried = match sender {
+            Sender::Myself => self.carried.checked_sub(1).ok_or(Error::Broken(Invariant::ChannelKept))?,
+            Sender::Other => self.carried,
+        };
+        let before = self.used();
         match self.find(id) {
             Ok(at) => {
+                // 種類は増えない。運ばれている数が減るか同じなので、和は増えない。
                 let held = self.list.get_mut(at).ok_or(Error::Broken(Invariant::ObjectRefs))?;
                 held.count = held.count.checked_add(1).ok_or(Error::Refused(Refusal::HoldOverflow))?;
-                Ok(())
             }
             Err(at) => {
-                self.room_for_new(limit)?;
-                self.list.insert(at, Held { id, count: 1 }, Invariant::ObjectRefs)
+                let after = wide(self.list.len()).saturating_add(1).saturating_add(u64::from(carried));
+                ceiling.admit(before, after, Resource::Holdings)?;
+                self.list.insert(at, Held { id, count: 1 }, Invariant::ObjectRefs)?;
             }
         }
+        self.carried = carried;
+        Ok(())
     }
 
     /// 前もって [`Holdings::room_for_new`] で場所を取った一覧へ、持っていない `id` を一つ目の参照として入れる。
@@ -199,21 +231,22 @@ impl<K: Kind> Holdings<K> {
         Ok(())
     }
 
-    /// 参照を一つ、通信路で運ばれる状態へ移せるか。受理前の検査。
+    /// 参照を一つ、通信路で運ばれる状態へ移せるか。受理前の検査。送る操作の全体の前後で、種類数と運ばれて
+    /// いる数の和を比べる。最後の一つを送れば種類が一つ減り運ばれている数が一つ増えるので、和は変わらず、
+    /// 上限が今の和より小さくても拒まない (レビュー 3d324ba §1)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `id` を持っていなければ `Refused(NotHeld)`。移した後の種類数と運ばれている数の和が `limit` を超えるか、運ばれている数が溢れれば `Exhausted(Holdings)` @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
+    /// - 拒む: `id` を持っていなければ `Refused(NotHeld)`。運ばれている数が溢れるか、和が増えて後の和が `ceiling` を超えれば `Exhausted(Holdings)` @test(a_carried_resource_counts_against_the_holdings_of_its_sender) @test(a_lowered_holdings_quota_refuses_only_growth_of_the_whole_operation)
     /// - 後: [`Holdings::depart`] が同じ `id` で失敗しない
-    pub(crate) fn can_depart(&self, id: Id<K>, limit: u32) -> Result<(), Error> {
+    pub(crate) fn can_depart(&self, id: Id<K>, ceiling: Ceiling) -> Result<(), Error> {
         let count = self.count_of(id);
         if count == 0 {
             return Err(Error::Refused(Refusal::NotHeld));
         }
-        self.carried.checked_add(1).ok_or(Error::Exhausted(Resource::Holdings))?;
-        // 最後の一つを送れば種類が一つ減り、運ばれている数が一つ増えるので、和は変わらない。
-        let after = if count == 1 { self.used() } else { self.used().saturating_add(1) };
-        if after > u64::from(limit) { Err(Error::Exhausted(Resource::Holdings)) } else { Ok(()) }
+        let carried = self.carried.checked_add(1).ok_or(Error::Exhausted(Resource::Holdings))?;
+        let kinds = if count == 1 { self.list.len().saturating_sub(1) } else { self.list.len() };
+        ceiling.admit(self.used(), wide(kinds).saturating_add(u64::from(carried)), Resource::Holdings)
     }
 
     /// 参照を一つ減らし、運ばれている数を一つ増やす。[`Holdings::can_depart`] で確かめた後に呼ぶ。
@@ -244,17 +277,20 @@ impl<K: Kind> Holdings<K> {
         Ok(())
     }
 
-    /// [`Holdings::landed`] で減らした数を戻す。受け手が受け取れなかったときに使う。
+    /// 運ばれている数を一つ減らせるか ([`Holdings::landed`] の前の検査)。
     ///
     /// # 契約
-    /// - 前: 直前に `landed` が成功した @caller
-    /// - 拒む: 運ばれている数が溢れれば `Broken(ChannelKept)` で、何も変えない
-    /// - 後: 運ばれている数が一つ増える @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
-    /// - 変える: self.carried
-    /// - 失敗: 何も変えない
-    pub(crate) fn relaunch(&mut self) -> Result<(), Error> {
-        self.carried = self.carried.checked_add(1).ok_or(Error::Broken(Invariant::ChannelKept))?;
-        Ok(())
+    /// - 前: なし
+    /// - 拒む: 運ばれている数が 0 なら `Broken(ChannelKept)` @test(holdings_refuse_to_count_carried_resources_past_zero_or_max)
+    /// - 後: `landed` が失敗しない
+    pub(crate) fn can_land(&self) -> Result<(), Error> {
+        if self.carried == 0 { Err(Error::Broken(Invariant::ChannelKept)) } else { Ok(()) }
+    }
+
+    /// 運ばれている数を書き換える。検査が違反を検出できることを確かめる試験のための入口。
+    #[cfg(test)]
+    pub(crate) fn corrupt_carried(&mut self, carried: u32) {
+        self.carried = carried;
     }
 
     /// # 契約
@@ -356,7 +392,8 @@ impl TryClone for Process {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Process {
     pub(crate) life: Life,
-    pub(crate) quota: Quota,
+    /// 割り当て。読むのは [`Kernel::ceiling`] だけで、比べ方は [`Ceiling::refuses`] の一つになる (レビュー 3d324ba §1)。
+    quota: Quota,
     pub(crate) exit_signal: ObjectId,
     pub(crate) threads: List<ThreadId>,
     pub(crate) objects: Holdings<kind::Object>,
@@ -457,22 +494,29 @@ quota! {
     channel_bytes / with_channel_bytes: u64;
 }
 
-/// 数の上限。中の数は読めず、比べられるのは操作の前後の数 ([`Ceiling::refuses`]) だけである。
+/// 数の上限。中の数は読めず、比べられるのは公開操作の前後の数 ([`Ceiling::refuses`]) だけである。
 ///
 /// 割り当ては使用量より下げてもよく、既にあるものは取り上げない。そのため上限は「操作の後の数」と
 /// 比べるのではなく、数を増やす操作にだけ当てる (レビュー cfdfa0a §1.3)。後の数だけと比べる書き方は、
-/// 中の数を読めないので書けない。
+/// 中の数を読めないので書けない。前と後は、公開操作の全体 (受理を確かめる前と、全てを変えた後) の数で
+/// ある。操作の途中の数で判定すると、全体では増えない操作を拒む (レビュー 3d324ba §1)。
+///
+/// 割り当て ([`Quota`]) は、プロセスの記録の外からは [`Kernel::ceiling`] を通してだけ読める。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Ceiling(u32);
+pub(crate) struct Ceiling(u64);
 
 impl Ceiling {
+    /// 上限なし。検査が違反を検出できることを確かめる試験が、壊した状態を作るのに使う。
+    #[cfg(test)]
+    pub(crate) const UNBOUNDED: Ceiling = Ceiling(u64::MAX);
+
     /// Kani の証明だけが、任意の上限から作る。
     ///
     /// # 契約
     /// - 前: なし
     /// - 後: 上限 `limit` @kani(a_ceiling_refuses_only_growth_past_it)
     #[cfg(kani)]
-    pub(crate) const fn of(limit: u32) -> Ceiling {
+    pub(crate) const fn of(limit: u64) -> Ceiling {
         Ceiling(limit)
     }
 
@@ -482,9 +526,49 @@ impl Ceiling {
     /// # 契約
     /// - 前: なし
     /// - 後: `after > before` かつ `after` が上限を超えるときだけ真 @test(a_lowered_mapping_quota_refuses_only_growth) @kani(a_ceiling_refuses_only_growth_past_it)
-    pub(crate) fn refuses(self, before: usize, after: usize) -> bool {
-        after > before && u64::try_from(after).unwrap_or(u64::MAX) > u64::from(self.0)
+    pub(crate) fn refuses(self, before: u64, after: u64) -> bool {
+        after > before && after > self.0
     }
+
+    /// [`Ceiling::refuses`] が真なら `Exhausted(over)`。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `after > before` かつ `after` が上限を超えれば `Exhausted(over)` @test(a_lowered_quota_refuses_only_operations_that_grow_the_count)
+    /// - 後: 拒まなければ `Ok`
+    pub(crate) fn admit(self, before: u64, after: u64, over: Resource) -> Result<(), Error> {
+        if self.refuses(before, after) { Err(Error::Exhausted(over)) } else { Ok(()) }
+    }
+}
+
+/// 数の幅を揃える (`usize` は 64 ビットを超えない機械でだけ動かすが、超えても上へ丸めて比べる)。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: `count` を `u64` で表した値。表せなければ `u64::MAX` @test(a_lowered_quota_refuses_only_operations_that_grow_the_count)
+pub(crate) fn wide(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+/// 割り当てで縛る量。[`Kernel::ceiling`] が、その量の上限を作る。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Metered {
+    /// スレッドの数。
+    Threads,
+    /// I/O 要求の数。
+    Ios,
+    /// 参照できる資源の種類数 (送ってまだ届いていない資源を含む)。状態全体の上限とも比べる。
+    Holdings,
+    /// アドレス空間のマッピング数。状態全体の上限とも比べる。
+    Mappings,
+    /// 実体つきで対応づけているバイト数。
+    MappedBytes,
+    /// 作ったタイマの数。
+    Timers,
+    /// 作った実体の長さの合計。
+    BackingBytes,
+    /// 作った通信路の記憶域の合計。
+    ChannelBytes,
 }
 
 impl Kernel {
@@ -543,22 +627,26 @@ impl Kernel {
         self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))
     }
 
-    /// # 契約
-    /// - 前: なし
-    /// - 後: 状態全体の上限と、プロセスの割り当ての小さい方 (プロセスが無ければ状態全体の上限) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
-    pub(crate) fn holdings_limit(&self, process: ProcessId) -> u32 {
-        let quota = self.processes.get(process).map_or(u32::MAX, |entry| entry.quota.holdings);
-        self.limits.holdings().min(quota)
-    }
-
-    /// `process` のアドレス空間のマッピング数: 状態全体の上限と、プロセスへの割り当ての小さい方。
+    /// `process` の量 `what` の上限。保持の種類数とマッピング数は、状態全体の上限とプロセスへの割り当ての
+    /// 小さい方。他は割り当て (状態全体の上限は、全体の量と別に比べる)。プロセスが無ければ割り当ては無い
+    /// として扱う。割り当てを読むのはここだけで、比べ方は [`Ceiling::refuses`] の一つだけになる。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 状態全体の上限と、プロセスの割り当ての小さい方 (プロセスが無ければ状態全体の上限) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
-    pub(crate) fn mappings_limit(&self, process: ProcessId) -> Ceiling {
-        let quota = self.processes.get(process).map_or(u32::MAX, |entry| entry.quota.mappings);
-        Ceiling(self.limits.mappings().min(quota))
+    /// - 後: `what` の上限 (保持の種類数とマッピング数は、状態全体の上限との小さい方) @test(a_quota_bounds_one_process_and_leaves_the_others_alone) @test(a_lowered_quota_refuses_only_operations_that_grow_the_count)
+    pub(crate) fn ceiling(&self, process: ProcessId, what: Metered) -> Ceiling {
+        let quota = self.processes.get(process).map_or(Quota::UNLIMITED, |entry| entry.quota);
+        let limit = match what {
+            Metered::Threads => u64::from(quota.threads),
+            Metered::Ios => u64::from(quota.ios),
+            Metered::Holdings => u64::from(self.limits.holdings().min(quota.holdings)),
+            Metered::Mappings => u64::from(self.limits.mappings().min(quota.mappings)),
+            Metered::MappedBytes => quota.mapped_bytes,
+            Metered::Timers => u64::from(quota.timers),
+            Metered::BackingBytes => quota.backing_bytes,
+            Metered::ChannelBytes => quota.channel_bytes,
+        };
+        Ceiling(limit)
     }
 
     /// プロセスと、その終了時に数が 1 になる資源を作る。資源の数は kome が決める (スレッドの終了の通知と同じ)。
@@ -747,8 +835,8 @@ mod tests {
         let b = arena.insert(()).unwrap();
         let mut held = Holdings::new();
         assert!(held.is_empty() && held.well_formed());
-        held.add(a, 8).unwrap();
-        held.add(b, 8).unwrap();
+        held.add(a, Ceiling(8)).unwrap();
+        held.add(b, Ceiling(8)).unwrap();
         assert!(!held.is_empty() && held.well_formed());
         let mut zero = held.try_clone().unwrap();
         zero.corrupt_first_count(0);
@@ -770,9 +858,9 @@ mod tests {
         let a = arena.insert(()).unwrap();
         let b = arena.insert(()).unwrap();
         let mut held = Holdings::new();
-        held.add(b, 8).unwrap();
-        held.add(a, 8).unwrap();
-        held.add(b, 8).unwrap();
+        held.add(b, Ceiling(8)).unwrap();
+        held.add(a, Ceiling(8)).unwrap();
+        held.add(b, Ceiling(8)).unwrap();
         assert!(held.well_formed());
         assert_eq!((held.count_of(a), held.count_of(b)), (1, 2));
         held.sub(b).unwrap();
@@ -787,16 +875,21 @@ mod tests {
         let mut held: Holdings<kind::Object> = Holdings::new();
         assert_eq!(held.landed(), Err(Error::Broken(Invariant::ChannelKept)));
         assert_eq!(held.carried(), 0);
-        held.carried = u32::MAX;
-        assert_eq!(held.relaunch(), Err(Error::Broken(Invariant::ChannelKept)));
-        assert_eq!(held.carried(), u32::MAX);
-        held.landed().unwrap();
-        held.relaunch().unwrap();
-        assert_eq!(held.carried(), u32::MAX);
-        // 持っていない資源は送り出せない (送る前に確かめる)。
+        assert_eq!(held.can_land(), Err(Error::Broken(Invariant::ChannelKept)));
         let mut arena = Arena::<kind::Object, ()>::new(crate::InstanceId::new(1), 8);
         let absent = arena.insert(()).unwrap();
-        assert_eq!(held.can_depart(absent, u32::MAX), Err(Error::Refused(Refusal::NotHeld)));
+        // 自分が送った資源を、運ばれている数が 0 のまま受け取ることはない (内部の食い違い)。何も変えない。
+        assert_eq!(held.arrive(absent, Ceiling(u64::MAX), Sender::Myself), Err(Error::Broken(Invariant::ChannelKept)));
+        assert!(held.is_empty() && held.carried() == 0);
+        held.carried = u32::MAX;
+        held.can_land().unwrap();
+        // 持っていない資源は送り出せない (送る前に確かめる)。
+        assert_eq!(held.can_depart(absent, Ceiling(u64::MAX)), Err(Error::Refused(Refusal::NotHeld)));
+        // 運ばれている数が溢れるなら送り出せない。
+        held.add(absent, Ceiling(u64::MAX)).unwrap();
+        assert_eq!(held.can_depart(absent, Ceiling(u64::MAX)), Err(Error::Exhausted(Resource::Holdings)));
+        held.landed().unwrap();
+        assert_eq!(held.carried(), u32::MAX - 1);
     }
 
     #[test]
@@ -808,9 +901,9 @@ mod tests {
         // 空の一覧には、書き換える先頭が無い。
         held.corrupt_first_count(0);
         assert!(held.is_empty() && held.well_formed());
-        held.add(a, 1).unwrap();
-        held.add(a, 1).unwrap();
-        assert_eq!(held.add(b, 1), Err(Error::Exhausted(Resource::Holdings)));
+        held.add(a, Ceiling(1)).unwrap();
+        held.add(a, Ceiling(1)).unwrap();
+        assert_eq!(held.add(b, Ceiling(1)), Err(Error::Exhausted(Resource::Holdings)));
         assert_eq!(held.count_of(a), 2);
     }
 
@@ -822,15 +915,90 @@ mod tests {
         // 場所を取っていなければ、確保せずに内部の誤りとして拒み、何も変えない。
         assert_eq!(held.add_new(ids[1]), Err(Error::Broken(Invariant::ObjectRefs)));
         assert!(held.is_empty());
-        held.room_for_new(8).unwrap();
+        held.room_for_new(Ceiling(8)).unwrap();
         held.add_new(ids[1]).unwrap();
         // 既に持っている種類は、一つ目の参照として入れられない。
         assert_eq!(held.add_new(ids[1]), Err(Error::Broken(Invariant::ObjectRefs)));
-        held.room_for_new(8).unwrap();
+        held.room_for_new(Ceiling(8)).unwrap();
         held.add_new(ids[0]).unwrap();
-        held.room_for_new(8).unwrap();
+        held.room_for_new(Ceiling(8)).unwrap();
         held.add_new(ids[2]).unwrap();
         assert!(held.well_formed());
         assert_eq!(ids.map(|id| held.count_of(id)), [1, 1, 1]);
+    }
+
+    /// 一覧の種類数 `kinds` (最初の `kinds` 個の ID を、`twice` なら最初の一つを二つ) と運ばれている数
+    /// `carried` を持つ保持。
+    fn holdings_of(ids: &[Id<kind::Object>], kinds: usize, carried: u32, twice: bool) -> Holdings<kind::Object> {
+        let mut held = Holdings::new();
+        for id in ids.iter().take(kinds) {
+            held.add(*id, Ceiling(u64::MAX)).unwrap();
+        }
+        if twice && kinds > 0 && let Some(first) = ids.first() {
+            held.add(*first, Ceiling(u64::MAX)).unwrap();
+        }
+        held.carried = carried;
+        held
+    }
+
+    /// 割り当てを下げても、操作の全体で種類数と運ばれている数の和が増えなければ拒まない。増えて上限を超えれば
+    /// 拒み、何も変えない (レビュー 3d324ba §1)。送り出し・自分が送ったものの受け取り・他から受け取りの全ての
+    /// 形を、種類数・運ばれている数・上限の組み合わせで、和の前後から決めた答えと比べる。
+    #[test]
+    fn a_lowered_holdings_quota_refuses_only_growth_of_the_whole_operation() {
+        let mut arena = Arena::<kind::Object, ()>::new(crate::InstanceId::new(1), 8);
+        let ids = [(), (), (), ()].map(|()| arena.insert(()).unwrap());
+        let mut seen = [false; 4];
+        for kinds in 0..=3usize {
+            for carried in 0..=2u32 {
+                for limit in 0..=6u64 {
+                    for twice in [false, true] {
+                        let before = wide(kinds).saturating_add(u64::from(carried));
+                        let refused = |after: u64| after > before && after > limit;
+                        // 送り出す: 最後の一つなら和は変わらない、二つ以上持つなら一つ増える。
+                        if let Some(first) = ids.first().filter(|_| kinds > 0) {
+                            let held = holdings_of(&ids, kinds, carried, twice);
+                            let after = if twice { before.saturating_add(1) } else { before };
+                            let got = held.can_depart(*first, Ceiling(limit));
+                            assert_eq!(got.is_err(), refused(after), "送り出し {kinds} {carried} {limit} {twice}");
+                            if got.is_ok() && !twice && before > limit {
+                                seen[0] = true;
+                            }
+                        }
+                        // 受け取る: 持っている種類か新しい種類か、送り手が自分か他か。
+                        for (new, sender) in [(false, Sender::Myself), (true, Sender::Myself), (false, Sender::Other), (true, Sender::Other)] {
+                            if (sender == Sender::Myself && carried == 0) || (!new && kinds == 0) || (new && kinds == ids.len()) {
+                                continue;
+                            }
+                            let mut held = holdings_of(&ids, kinds, carried, twice);
+                            let copy = held.try_clone().unwrap();
+                            let id = if new { ids[kinds] } else { ids[0] };
+                            let after = before.saturating_add(u64::from(new)).saturating_sub(u64::from(sender == Sender::Myself));
+                            match held.arrive(id, Ceiling(limit), sender) {
+                                Err(error) => {
+                                    assert!(refused(after), "受け取り {kinds} {carried} {limit} {new} {sender:?}: {error:?}");
+                                    assert_eq!(error, Error::Exhausted(Resource::Holdings));
+                                    assert_eq!(held, copy, "拒んだ受け取りが保持を変えた");
+                                }
+                                Ok(()) => {
+                                    assert!(!refused(after), "受け取り {kinds} {carried} {limit} {new} {sender:?} を受理した");
+                                    assert_eq!(held.used(), after);
+                                    assert_eq!(held.count_of(id), copy.count_of(id).saturating_add(1));
+                                    assert!(held.well_formed());
+                                    if before > limit {
+                                        seen[if sender == Sender::Myself { 1 } else { 2 }] = true;
+                                    }
+                                    if refused(before.saturating_add(1)) && new && sender == Sender::Myself {
+                                        seen[3] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 上限より多く使っている所で、増えない送り出し・受け取りを受理した (空回りしていない)。
+        assert_eq!(seen, [true; 4]);
     }
 }

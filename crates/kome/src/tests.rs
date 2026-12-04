@@ -2201,11 +2201,11 @@ fn audit_names_every_violation_it_can_report() {
             ),
             (
                 "終了済みのプロセスが資源を持っている",
-                drained(|d| process_mut(&mut d.k, d.p).objects.add(d.object, 100).unwrap()),
+                drained(|d| process_mut(&mut d.k, d.p).objects.add(d.object, crate::process::Ceiling::UNBOUNDED).unwrap()),
             ),
             (
                 "終了済みのプロセスが資源を持っている",
-                drained(|d| process_mut(&mut d.k, d.p).backings.add(d.backing, 100).unwrap()),
+                drained(|d| process_mut(&mut d.k, d.p).backings.add(d.backing, crate::process::Ceiling::UNBOUNDED).unwrap()),
             ),
             (
                 "終了済みのプロセスが資源を持っている",
@@ -2442,7 +2442,7 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             ("通信路の記憶域のバイト数が、中身とメッセージの記録の合計と一致しない", piped(|k, _, c| k.channels.get_mut(c).unwrap().footprint -= 1)),
-            ("プロセスが送って運ばれている資源の数が、通信路の中身から数え直した値と合わない", piped(|k, p, _| process_mut(k, p).objects.relaunch().unwrap())),
+            ("プロセスが送って運ばれている資源の数が、通信路の中身から数え直した値と合わない", piped(|k, p, _| { let held = process_mut(k, p); let carried = held.objects.carried(); held.objects.corrupt_carried(carried + 1) })),
             ("通信路が持てるバイト数の合計が一致しない", piped(|k, _, _| k.channel_bytes += 1)),
             ("通信路が持てるバイト数の合計が一致しない", piped(|k, _, _| k.limits = k.limits.with_channel_bytes(1))),
             ("通信路が、容量ぶんの記憶域を持っていない", piped(|k, _, c| k.channels.get_mut(c).unwrap().frames.corrupt_capacity())),
@@ -2835,6 +2835,83 @@ fn a_carried_resource_counts_against_the_holdings_of_its_sender() {
     assert_eq!(again.len(), 4);
     assert_eq!(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)), Err(Error::Exhausted(Resource::Holdings)));
     k.audit().unwrap();
+}
+
+/// 割り当てを今の使用量より下げても、操作の全体で使用量が増えなければ拒まない (レビュー 3d324ba §1)。
+/// 最後の保持の送り出しと、自分が送った資源の受け取りは、種類数と運ばれている数の和を変えない。資源の種類
+/// (待機可能な資源・実体)、元の状態と写しから復元した状態、割り当て 0 (使用量 1) と 1 (使用量 2) の 16 通りで
+/// 受理し、使用量が変わらないことを確かめる。同じ割り当ての下で増やす操作は、何も変えずに拒む。
+#[test]
+fn a_lowered_quota_refuses_only_operations_that_grow_the_count() {
+    #[derive(Clone, Copy, Debug)]
+    enum What {
+        Object,
+        Backing,
+    }
+    let mut accepted = 0;
+    for what in [What::Object, What::Backing] {
+        for receiving in [false, true] {
+            for restored in [false, true] {
+                for used in [1u32, 2] {
+                    let mut k = kernel();
+                    let (p, _) = process(&mut k);
+                    let c = ok!(k, k.create_channel(p, ChannelSpec::messages(64).each_up_to(0))).channel();
+                    let parcels: Vec<Parcel> = (0..used)
+                        .map(|_| match what {
+                            What::Object => Parcel::Object(ok!(k, k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)))),
+                            What::Backing => Parcel::Backing(ok!(k, k.create_backing(p, PAGE))),
+                        })
+                        .collect();
+                    let first = parcels[0];
+                    if receiving {
+                        assert_eq!(ok!(k, k.send(p, c, &[], Some(first))), Sent::Accepted(0));
+                    }
+                    ok!(k, k.set_quota(p, Quota::UNLIMITED.with_holdings(used - 1)));
+                    if restored {
+                        k = k.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
+                    }
+                    let usage = |k: &Kernel| match what {
+                        What::Object => k.processes.get(p).map(|entry| entry.objects.used()),
+                        What::Backing => k.processes.get(p).map(|entry| entry.backings.used()),
+                    };
+                    assert_eq!(usage(&k), Some(u64::from(used)));
+                    // 増やす操作は、何も変えずに拒む。
+                    let before = k.snapshot().unwrap();
+                    let grow = match what {
+                        What::Object => k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)).map(|_| ()),
+                        What::Backing => k.create_backing(p, PAGE).map(|_| ()),
+                    };
+                    assert_eq!(grow, Err(Error::Exhausted(Resource::Holdings)), "{what:?} {receiving} {restored} {used}");
+                    assert_eq!(k, before);
+                    // 増やさない操作は受理する。
+                    if receiving {
+                        let mut buffer = [0xeeu8; 4];
+                        assert_eq!(k.receive(p, c, &mut buffer), Ok(Received::Data { bytes: 0, parcel: Some(first) }), "{what:?} {restored} {used}");
+                        assert_eq!(buffer, [0xee; 4]);
+                    } else {
+                        assert_eq!(k.send(p, c, &[], Some(first)), Ok(Sent::Accepted(0)), "{what:?} {restored} {used}");
+                    }
+                    assert_eq!(usage(&k), Some(u64::from(used)));
+                    k.audit().unwrap();
+                    accepted += 1;
+                    // 二つ持つ資源の一つを送ると和が増えるので、何も変えずに拒む。
+                    if !receiving {
+                        continue;
+                    }
+                    ok!(k, k.set_quota(p, Quota::UNLIMITED));
+                    match first {
+                        Parcel::Object(object) => ok!(k, k.retain_object(p, object)),
+                        Parcel::Backing(backing) => ok!(k, k.retain_backing(p, backing)),
+                    }
+                    ok!(k, k.set_quota(p, Quota::UNLIMITED.with_holdings(used - 1)));
+                    let before = k.snapshot().unwrap();
+                    assert_eq!(k.send(p, c, &[], Some(first)), Err(Error::Exhausted(Resource::Holdings)));
+                    assert_eq!(k, before);
+                }
+            }
+        }
+    }
+    assert_eq!(accepted, 16);
 }
 
 #[test]

@@ -20,7 +20,7 @@ use crate::effect::{Completion, CompletionKind, Effect};
 use crate::error::{Error, Invariant, Refusal};
 use crate::id::{IoId, ObjectId, ProcessId};
 use crate::kernel::Kernel;
-use crate::process::Life;
+use crate::process::{Life, Metered};
 use crate::store::plain_try_clone;
 
 /// ホストが報告する失敗の番号。意味はホスト実装とサービスの間で決める。
@@ -285,9 +285,7 @@ impl Kernel {
         let IoLinks { target, notify } = links;
         let owner = self.alive(process)?;
         let ios = owner.ios.checked_add(1).ok_or(Error::Exhausted(crate::error::Resource::Ios))?;
-        if ios > owner.quota.ios() {
-            return Err(Error::Exhausted(crate::error::Resource::ProcessIos));
-        }
+        self.ceiling(process, Metered::Ios).admit(u64::from(owner.ios), u64::from(ios), crate::error::Resource::ProcessIos)?;
         match (target, notify) {
             (Some(target), Some(notify)) if target == notify => self.can_notify(process, target, 2)?,
             (target, notify) => {

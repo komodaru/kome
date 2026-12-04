@@ -59,6 +59,13 @@ const COVER_RS: &str = "crates/kome-lint/src/cover.rs";
 const ISSUER_GUARD: &str = "if slot.generation != id.generation || slot.issuer != id.issuer {";
 const BACKING_UNCHARGED: &str = "maker.charged.backing_bytes = maker.charged.backing_bytes.checked_sub(len)";
 const CHARGED_AUDITED: &str = "ensure(process.charged == recount, Invariant::ProcessTree,";
+/// 割り当ての比べ方 (レビュー 3d324ba §1): 規則 process-quota が場所を確かめ、自己試験が消す行。
+const QUOTA_THREADS: &str = "self.ceiling(process, Metered::Threads).admit(count, count.saturating_add(1), Resource::ProcessThreads)?;";
+const QUOTA_TIMERS_BEFORE: &str = "        let before = self.alive(process)?.charged.timers;\n";
+const QUOTA_BACKING_BYTES: &str = "self.ceiling(process, Metered::BackingBytes).admit(before, charged, Resource::BackingBytes)?;";
+const QUOTA_CHANNEL_BYTES: &str = "self.ceiling(process, Metered::ChannelBytes).admit(before, charged, Resource::ChannelBytes)?;";
+/// 新しい種類を入れる場所の検査 (種類数と運ばれている数の和で比べる)。
+const ROOM_FOR_NEW: &str = "        let before = self.used();\n        ceiling.admit(before, before.saturating_add(1), Resource::Holdings)?;\n";
 const BENCH_GATE: &str = "docs/bench-gate.tsv";
 const BENCH_LIB: &str = "crates/kome-bench/src/lib.rs";
 const BENCH_SH: &str = "scripts/ci/bench-gate.sh";
@@ -486,7 +493,7 @@ pub const RULES: &[Rule] = &[
         ],
         breaks: &[
             |repo| repo.edit(IPC_RS, |text| text.replacen(".checked_add(footprint)", ".checked_add(capacity)", 1)),
-            |repo| repo.edit(IPC_RS, |text| text.replace("owner.charged.channel_bytes.checked_add(footprint)", "owner.charged.channel_bytes.checked_add(capacity)")),
+            |repo| repo.edit(IPC_RS, |text| text.replace("let charged = before.checked_add(footprint)", "let charged = before.checked_add(capacity)")),
             |repo| repo.edit(AUDIT_RS, |text| text.replace("bytes.saturating_add(channel.footprint)", "bytes.saturating_add(channel.capacity)")),
         ],
     },
@@ -495,7 +502,7 @@ pub const RULES: &[Rule] = &[
         about: "通信路が運んでいる資源は、届くか捨てられるまで送ったプロセスの保持の上限に数える (自前レビュー 538391c §S2)",
         check: carried_holdings,
         keeps: &[
-            Keep { path: PROCESS_RS, needle: "        if self.used() >= u64::from(limit) {", why: "新しい種類を入れる場所の検査が、運ばれている数を足した量で比べる", broken: "        if false {" },
+            Keep { path: PROCESS_RS, needle: ROOM_FOR_NEW, why: "新しい種類を入れる場所の検査が、運ばれている数を足した量で比べる", broken: "        let before = 0;\n        ceiling.admit(before, before.saturating_add(1), Resource::Holdings)?;\n" },
             Keep { path: IPC_RS, needle: "            let frame = Frame { len: take, carried: parcel.map(|parcel| Carried { parcel, sender: process }) };", why: "運ぶ記録が送ったプロセスを持つ (届いたときに、その数を減らす)", broken: "            let frame = Frame { len: take, carried: None };" },
             Keep { path: IPC_RS, needle: "        self.parcel_landed(carried)?;\n        match carried.parcel {", why: "捨てた中身も、送ったプロセスの運ばれている数から外す", broken: "        match carried.parcel {" },
             Keep { path: AUDIT_RS, needle: "process.objects.carried() == objects && process.backings.carried() == backings,", why: "監査が、運ばれている数を通信路の中身から数え直す", broken: "true," },
@@ -504,8 +511,8 @@ pub const RULES: &[Rule] = &[
         breaks: &[
             |repo| repo.edit(IPC_RS, |text| text.replace("owner.objects.depart(object)", "owner.objects.sub(object)")),
             |repo| repo.edit(IPC_RS, |text| text.replace("owner.backings.depart(backing)", "owner.backings.sub(backing)")),
-            |repo| repo.edit(PROCESS_RS, |text| text.replace("        if self.used() >= u64::from(limit) {", "        if u64::try_from(self.list.len()).unwrap_or(u64::MAX) >= u64::from(limit) {")),
-            |repo| repo.edit(IPC_RS, |text| text.replace("                owner.objects.can_depart(object, limit)", "                owner.objects.require(object)")),
+            |repo| repo.edit(PROCESS_RS, |text| text.replace(ROOM_FOR_NEW, "        let before = wide(self.list.len());\n        ceiling.admit(before, before.saturating_add(1), Resource::Holdings)?;\n")),
+            |repo| repo.edit(IPC_RS, |text| text.replace("                owner.objects.can_depart(object, ceiling)", "                owner.objects.require(object)")),
         ],
     },
     Rule {
@@ -708,29 +715,41 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "process-quota",
-        about: "プロセスごとの上限を見る箇所は、プロセスへの割り当て (Quota) も見る",
+        about: "プロセスごとの上限を見る箇所は、プロセスへの割り当て (Quota) も見る。割り当ては Kernel::ceiling を通してだけ読み、比べ方は公開操作の前後を比べる Ceiling::refuses の一つだけにする (レビュー 3d324ba §1)",
         check: process_quota,
         keeps: &[
             Keep { path: SIM_RS, needle: "Ok(()) if after > quota => Err(", why: "決定的シミュレーションが、割り当てを超える受理を検出しない", broken: "Ok(()) if false => Err(" },
             Keep { path: TIMER_RS, needle: "            let found = self.timers.iter_from(slot).find(|(_, timer)| timer.process == process).map(|(id, _)| id);\n            let Some(timer) = found else { return Ok(()) };\n            slot = timer.slot().saturating_add(1);\n", why: "終了するプロセスのタイマは、前に見つけたスロットの次から探す (毎回先頭から探すとタイマの数の二乗。レビュー 38ccff8 §P4)", broken: "            let found = self.timers.iter().find(|(_, timer)| timer.process == process).map(|(id, _)| id);\n            let Some(timer) = found else { return Ok(()) };\n" },
             Keep { path: SIM_RS, needle: "            Err(Error::Exhausted(resource)) if resource == over && after <= quota && total <= limit => {\n", why: "決定的シミュレーションが、割り当てにも全体の上限にも収まるのに拒んだタイマ・実体・通信路の作成を検出する (レビュー 38ccff8 §S1)", broken: "            Err(Error::Exhausted(resource)) if false => {\n" },
             Keep { path: SIM_TESTS_RS, needle: "        \"quota:timers\",\n        \"quota:backing-bytes\",\n        \"quota:channel-bytes\",\n", why: "決定的シミュレーションが、タイマ・実体の長さ・通信路の容量の割り当ての拒否に到達する", broken: "" },
-            Keep { path: "crates/kome/src/process.rs", needle: "pub(crate) struct Ceiling(u32);", why: "上限の中の数は読めず、操作の前後の数でしか比べられない (後の数だけと比べて、下げた割り当てで増やさない操作を拒む誤りを書けない。レビュー cfdfa0a §1.3)", broken: "pub(crate) struct Ceiling(pub(crate) u32);" },
+            Keep { path: PROCESS_RS, needle: "pub(crate) struct Ceiling(u64);", why: "上限の中の数は読めず、操作の前後の数でしか比べられない (後の数だけと比べて、下げた割り当てで増やさない操作を拒む誤りを書けない。レビュー cfdfa0a §1.3)", broken: "pub(crate) struct Ceiling(pub(crate) u64);" },
+            Keep { path: PROCESS_RS, needle: "        after > before && after > self.0\n", why: "上限は増やす操作にだけ当てる (後の数だけと比べない)", broken: "        after > self.0\n" },
+            Keep { path: PROCESS_RS, needle: "    /// 割り当て。読むのは [`Kernel::ceiling`] だけで、比べ方は [`Ceiling::refuses`] の一つになる (レビュー 3d324ba §1)。\n    quota: Quota,\n", why: "割り当てはプロセスの記録の外から触れられない (Kernel::ceiling を通さない比べ方を書けない)", broken: "    pub(crate) quota: Quota,\n" },
+            Keep { path: PROCESS_RS, needle: "        ceiling.admit(self.used(), wide(kinds).saturating_add(u64::from(carried)), Resource::Holdings)\n", why: "送り出しは、送る操作の全体の前後の和で判定する (最後の一つを送れば増えない。レビュー 3d324ba §1)", broken: "        ceiling.admit(0, wide(kinds).saturating_add(u64::from(carried)), Resource::Holdings)\n" },
+            Keep { path: PROCESS_RS, needle: "            Sender::Myself => self.carried.checked_sub(1).ok_or(Error::Broken(Invariant::ChannelKept))?,\n", why: "自分が送ったものの受け取りは、運ばれている数を減らすのと保持を増やすのを一つの判定で行う (レビュー 3d324ba §1)", broken: "            Sender::Myself => self.carried,\n" },
+            Keep { path: IPC_RS, needle: "        let sender = if carried.sender == process { Sender::Myself } else { Sender::Other };\n", why: "受け手が送り手自身なら、受け取りの判定に運ばれている一つ分を含める", broken: "        let sender = Sender::Other;\n" },
+            Keep { path: SIM_RS, needle: "                    (Err(error), Some(put)) if matches!(admit, None | Some(Admit::Accept { .. })) => {\n", why: "決定的シミュレーションが、受理条件を満たす資源つきの送信の拒否を検出する (レビュー 3d324ba §1)", broken: "                    (Err(error), Some(put)) if admit.is_none() => {\n" },
+            Keep { path: SIM_RS, needle: "                    (Err(error), Some(Got::Data(_, Some(_)))) if matches!(admit, Some(Admit::Accept { .. })) => {\n", why: "決定的シミュレーションが、受理条件を満たす資源つきの受信の拒否を検出する (レビュー 3d324ba §1)", broken: "                    (Err(error), Some(Got::Data(_, Some(_)))) if false => {\n" },
+            Keep { path: SIM_RS, needle: "        Ok(if after > used && after > bound { Admit::Quota } else { Admit::Accept { over: used > bound } })\n", why: "受理条件のモデルは、操作の全体の前後の和で判定する", broken: "        Ok(if after > bound { Admit::Quota } else { Admit::Accept { over: used > bound } })\n" },
+            Keep { path: SIM_TESTS_RS, needle: "        \"quota:holdings\",\n        \"quota:holdings-kept-send\",\n        \"quota:holdings-kept-receive\",\n", why: "決定的シミュレーションが、下げた保持の割り当ての下で、増やさない送り出し・自分が送ったものの受け取りと、増やす受け取りの拒否に到達する", broken: "" },
+            Keep { path: TESTS_RS, needle: "fn a_lowered_quota_refuses_only_operations_that_grow_the_count() {", why: "レビュー 3d324ba §1 の 16 通り (資源の種類・送り出しと受け取り・復元・割り当て 0 と 1)", broken: "fn lowered_quota() {" },
             Keep { path: SIM_RS, needle: "                        if after <= before || wide(after) <= quota {\n", why: "決定的シミュレーションが、割り当てを外せば増やさずに通る操作を Mappings で拒んだことを検出する", broken: "                        if false {\n" },
             Keep { path: SIM_RS, needle: "                            if let Outcome::Refused(Error::Exhausted(Resource::Mappings)) = self.protect_step(process, first, count, perm)? {\n", why: "決定的シミュレーションが、下げた割り当ての下でマッピング全体の権限を変える", broken: "                            if false {\n" },
             Keep { path: "crates/kome/src/tests.rs", needle: "fn a_lowered_mapping_quota_refuses_only_growth() {", why: "割り当てを下げた後の、増やさない・減らす・増やす操作", broken: "fn a_lowered_quota()" },
         ],
         breaks: &[
-            |repo| repo.edit(OBJECT_RS, |text| text.replacen("let limit = self.holdings_limit(process);", "let limit = self.limits.holdings();", 1)),
-            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replacen("self.mappings_limit(process).refuses(", "crate::process::Ceiling(self.limits.mappings()).refuses(", 1)),
-            |repo| repo.edit("crates/kome/src/thread.rs", |text| text.replace(">= u64::from(owner.quota.threads()) {", ">= u64::MAX {")),
-            |repo| repo.edit(IO_RS, |text| text.replace("if ios > owner.quota.ios() {", "if false {")),
-            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("total <= owner.quota.mapped_bytes()", "total <= u64::MAX")),
+            |repo| repo.edit(OBJECT_RS, |text| text.replacen("let ceiling = self.ceiling(process, Metered::Holdings);", "let ceiling = Ceiling(self.limits.holdings());", 1)),
+            |repo| repo.edit(MEM_RS, |text| text.replacen("self.ceiling(process, Metered::Mappings).admit(", "Ceiling(self.limits.mappings()).admit(", 1)),
+            |repo| repo.edit("crates/kome/src/thread.rs", |text| text.replace(QUOTA_THREADS, "")),
+            |repo| repo.edit(IO_RS, |text| text.replace("self.ceiling(process, Metered::Ios).admit(", "Ok::<(), Error>(()).and(")),
+            |repo| repo.edit(MEM_RS, |text| text.replace("self.ceiling(process, Metered::MappedBytes).admit(", "Ok::<(), Error>(()).and(")),
+            |repo| repo.edit(TIMER_RS, |text| text.replace(QUOTA_TIMERS_BEFORE, "        let before = self.alive(process)?.quota.timers();\n")),
+            |repo| repo.edit(PROCESS_RS, |text| text.replace("            Metered::Ios => u64::from(quota.ios),\n", "            Metered::Ios => u64::MAX,\n")),
             |repo| repo.edit("crates/kome/src/audit.rs", |text| text.replace("space.backed == space.count_mapped_bytes()", "space.backed == space.backed")),
-            |repo| repo.edit("crates/kome/src/process.rs", |text| text.replace("self.limits.holdings().min(quota)", "self.limits.holdings()")),
-            |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("*charged <= owner.quota.backing_bytes()", "*charged <= u64::MAX")),
-            |repo| repo.edit(IPC_RS, |text| text.replace("*charged <= owner.quota.channel_bytes()", "*charged <= u64::MAX")),
-            |repo| repo.edit(TIMER_RS, |text| text.replace("*charged <= owner.quota.timers()", "*charged <= u32::MAX")),
+            |repo| repo.edit(PROCESS_RS, |text| text.replace("self.limits.holdings().min(quota.holdings)", "self.limits.holdings()")),
+            |repo| repo.edit(MEM_RS, |text| text.replace(QUOTA_BACKING_BYTES, "")),
+            |repo| repo.edit(IPC_RS, |text| text.replace(QUOTA_CHANNEL_BYTES, "")),
+            |repo| repo.edit(TIMER_RS, |text| text.replace("self.ceiling(process, Metered::Timers).admit(", "Ok::<(), Error>(()).and(")),
             |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace(BACKING_UNCHARGED, "maker.charged.backing_bytes = maker.charged.backing_bytes.checked_sub(0)")),
             |repo| repo.edit("crates/kome/src/audit.rs", |text| text.replace(CHARGED_AUDITED, "ensure(process.charged == process.charged || recount == recount, Invariant::ProcessTree,")),
         ],
@@ -1404,8 +1423,17 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome/src/exec.rs", |text| text.replacen("        if matches!(slot.seat, Seat::Loaded(_)) {\n            return Err(Error::Refused(Refusal::ContextBusy));\n        }\n        let Seat::Parked(context) = core::mem::replace(&mut slot.seat, Seat::Loaded(ticket)) else {\n            return Err(Error::Broken(Invariant::RunOnePermit));\n        };\n", "        let Seat::Parked(context) = core::mem::replace(&mut slot.seat, Seat::Loaded(ticket)) else {\n            return Err(Error::Refused(Refusal::ContextBusy));\n        };\n", 1)),
             // `@rollback` は「失敗」か「拒む」にだけ添える。
             |repo| repo.edit("crates/kome/src/id.rs", |text| text.replacen(" @rollback(a_refused_remove_puts_back_what_it_took_out)\n", "\n", 1).replacen("    /// - 変える: self.slots, self.free, self.live\n    /// - 不変: 解放済みの ID", "    /// - 変える: self.slots, self.free, self.live @rollback(a_refused_remove_puts_back_what_it_took_out)\n    /// - 不変: 解放済みの ID", 1)),
-            // マクロの中で宣言した型 (`Quota`) に `&mut self` のメソッドが加わると、そのメソッドは受け手を変えうる。
-            |repo| repo.edit("crates/kome/src/process.rs", |text| text.replacen("            /// 全ての割り当ての名前と値。\n", "            /// 使い切る。\n            pub fn spend(&mut self) {}\n\n            /// 全ての割り当ての名前と値。\n", 1)),
+            // マクロの中で宣言した型 (`Quota`) に `&mut self` のメソッドが加わると、そのメソッドは受け手を変えうる
+            // (加わらなければ、同じ呼び出しは書き込みに数えない。この壊し方の後半だけでは検出しない)。
+            |repo| {
+                repo.edit(PROCESS_RS, |text| {
+                    text.replacen("            /// 全ての割り当ての名前と値。\n", "            /// 使い切る。\n            pub fn spend(&mut self) {}\n\n            /// 全ての割り当ての名前と値。\n", 1).replacen(
+                        "        let entry = self.processes.find_mut(process, &self.lineage)?;\n        Ok(core::mem::replace(&mut entry.quota, quota))\n",
+                        "        let entry = self.processes.find_mut(process, &self.lineage)?;\n        entry.quota.spend();\n        self.alive(process)?;\n        Ok(core::mem::replace(&mut entry.quota, quota))\n",
+                        1,
+                    )
+                })
+            },
             // 別名 (`let maps = &mut owner.space.maps;`) を通した書き込みの後の失敗。
             |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replacen("        let maps = &mut owner.space.maps;\n        maps.reserve(extra)?;\n", "        let maps = &mut owner.space.maps;\n        maps.clear();\n        maps.reserve(extra)?;\n", 1)),
             // `&mut` の引数で渡した先が、失敗の前に変えうる関数なら、その後の失敗は書き込みの後である。
@@ -1520,7 +1548,7 @@ fn carried_holdings(repo: &Repo, report: &mut Report) {
     for (path, wrong) in [
         (IPC_RS, "owner.objects.sub(object).map_err(|_| Error::Broken(Invariant::ChannelKept))"),
         (IPC_RS, "owner.backings.sub(backing).map_err(|_| Error::Broken(Invariant::ChannelKept))"),
-        (PROCESS_RS, "u64::try_from(self.list.len()).unwrap_or(u64::MAX) >= u64::from(limit)"),
+        (PROCESS_RS, "let before = wide(self.list.len());"),
     ] {
         if repo.text(path).contains(wrong) {
             report.add_at(repo, path, wrong, "送った資源は Holdings::depart で運ばれている数へ移し、上限は種類数と運ばれている数の和 (used) で比べる");
@@ -3362,35 +3390,49 @@ fn holders_name(repo: &Repo, report: &mut Report) {
 }
 
 fn process_quota(repo: &Repo, report: &mut Report) {
-    let process_rs = "crates/kome/src/process.rs";
-    // 状態全体の上限のうち、プロセスごとに数えるものは、割り当てと合わせる関数を通してだけ読む。
+    // 割り当てと、プロセスごとに数える状態全体の上限は、Kernel::ceiling を通してだけ読む。比べ方は Ceiling の
+    // 一つだけになる (レビュー 3d324ba §1)。
     for (path, text) in kernel_files(repo) {
-        if path == process_rs || path.ends_with("/audit.rs") || path.ends_with("/tests.rs") {
+        if path == PROCESS_RS || path.ends_with("/audit.rs") {
             continue;
         }
         for (at, line) in text.lines().enumerate() {
-            for (direct, helper) in [("self.limits.holdings()", "holdings_limit"), ("self.limits.mappings()", "mappings_limit")] {
+            for direct in ["self.limits.holdings()", "self.limits.mappings()", ".quota.", "Ceiling("] {
                 if line.contains(direct) {
-                    report.add(path, at.saturating_add(1), format!("`{direct}` を直接読んでいる。プロセスへの割り当ても見る `{helper}(process)` を使う"));
+                    report.add(path, at.saturating_add(1), format!("`{direct}` を直接読んでいる。割り当ても見る `self.ceiling(process, Metered::..)` の上限と、その `admit` で比べる"));
                 }
             }
         }
     }
-    let process = repo.text(process_rs);
-    for needed in ["self.limits.holdings().min(quota)", "self.limits.mappings().min(quota)"] {
+    let process = repo.text(PROCESS_RS);
+    for needed in ["self.limits.holdings().min(quota.holdings)", "self.limits.mappings().min(quota.mappings)"] {
         if !process.contains(needed) {
-            report.add_at(repo, process_rs, "pub(crate) fn holdings_limit", format!("上限と割り当ての小さい方を取っていない (`{needed}`)"));
+            report.add_at(repo, PROCESS_RS, "pub(crate) fn ceiling", format!("上限と割り当ての小さい方を取っていない (`{needed}`)"));
+        }
+    }
+    // Metered の全ての変種は、割り当ての対応する項目を読む (上限なしに置き換えると落ちる)。
+    for (variant, field) in [
+        ("Threads", "u64::from(quota.threads)"),
+        ("Ios", "u64::from(quota.ios)"),
+        ("MappedBytes", "quota.mapped_bytes"),
+        ("Timers", "u64::from(quota.timers)"),
+        ("BackingBytes", "quota.backing_bytes"),
+        ("ChannelBytes", "quota.channel_bytes"),
+    ] {
+        if !process.contains(&format!("            Metered::{variant} => {field},\n")) {
+            report.add_at(repo, PROCESS_RS, "pub(crate) fn ceiling", format!("Metered::{variant} が割り当ての `{field}` を読んでいない"));
         }
     }
     let sites = [
-        ("crates/kome/src/thread.rs", ">= u64::from(owner.quota.threads()) {", "create_thread が、スレッドの数の割り当てを見ていない"),
-        (IO_RS, "if ios > owner.quota.ios() {", "prepare_io が、I/O 要求の数の割り当てを見ていない"),
-        ("crates/kome/src/mem.rs", "total <= owner.quota.mapped_bytes()", "map が、実体つきのバイト数の割り当てを見ていない"),
-        (TIMER_RS, "let charged = owner.charged.timers.checked_add(1).filter(|charged| *charged <= owner.quota.timers());", "create_timer が、タイマの数の割り当てを見ていない (レビュー 38ccff8 §S1)"),
-        ("crates/kome/src/mem.rs", "let charged = owner.charged.backing_bytes.checked_add(len).filter(|charged| *charged <= owner.quota.backing_bytes());", "create_backing が、作った実体の長さの割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
-        (IPC_RS, "let charged = owner.charged.channel_bytes.checked_add(footprint).filter(|charged| *charged <= owner.quota.channel_bytes());", "create_channel が、作った通信路の容量の割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
+        ("crates/kome/src/thread.rs", QUOTA_THREADS, "create_thread が、スレッドの数の割り当てを見ていない"),
+        (IO_RS, "self.ceiling(process, Metered::Ios).admit(u64::from(owner.ios), u64::from(ios), crate::error::Resource::ProcessIos)?;", "prepare_io が、I/O 要求の数の割り当てを見ていない"),
+        (MEM_RS, "self.ceiling(process, Metered::MappedBytes).admit(space.mapped_bytes(), total, Resource::MappedBytes)?;", "map が、実体つきのバイト数の割り当てを見ていない"),
+        (TIMER_RS, QUOTA_TIMERS_BEFORE, "create_timer が、タイマの数の割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §S1)"),
+        (TIMER_RS, "self.ceiling(process, Metered::Timers).admit(u64::from(before), u64::from(charged), Resource::Timers)?;", "create_timer が、タイマの数の割り当てを見ていない (レビュー 38ccff8 §S1)"),
+        (MEM_RS, QUOTA_BACKING_BYTES, "create_backing が、作った実体の長さの割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
+        (IPC_RS, QUOTA_CHANNEL_BYTES, "create_channel が、作った通信路の容量の割り当てを、プロセスの記録で見ていない (レビュー 38ccff8 §P3)"),
         (TIMER_RS, "maker.charged.timers = maker.charged.timers.checked_sub(1)", "タイマを消すときに、作ったプロセスの記録から引いていない"),
-        ("crates/kome/src/mem.rs", BACKING_UNCHARGED, "実体を回収するときに、作ったプロセスの記録から引いていない"),
+        (MEM_RS, BACKING_UNCHARGED, "実体を回収するときに、作ったプロセスの記録から引いていない"),
         (IPC_RS, "maker.charged.channel_bytes = maker.charged.channel_bytes.checked_sub(footprint)", "通信路を回収するときに、作ったプロセスの記録から引いていない"),
         ("crates/kome/src/audit.rs", CHARGED_AUDITED, "監査が、プロセスが作った資源の量の記録を、表から数え直した値と比べていない"),
         (TESTS_RS, "fn a_quota_bounds_the_timers_and_bytes_a_process_creates() {", "タイマ・実体の長さ・通信路の容量の割り当ての試験が無い"),

@@ -160,6 +160,9 @@ fn the_generator_reaches_every_quota() {
         "quota:timers",
         "quota:backing-bytes",
         "quota:channel-bytes",
+        "quota:holdings",
+        "quota:holdings-kept-send",
+        "quota:holdings-kept-receive",
     ];
     assert_eq!(reached, BTreeSet::from(all));
 }

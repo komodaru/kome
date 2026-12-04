@@ -191,10 +191,25 @@ struct Share {
     timers: u32,
     backing_bytes: u64,
     channel_bytes: u64,
+    holdings: u32,
 }
 
 impl Share {
-    const UNLIMITED: Share = Share { threads: u32::MAX, ios: u32::MAX, mapped: u64::MAX, mappings: u32::MAX, timers: u32::MAX, backing_bytes: u64::MAX, channel_bytes: u64::MAX };
+    const UNLIMITED: Share =
+        Share { threads: u32::MAX, ios: u32::MAX, mapped: u64::MAX, mappings: u32::MAX, timers: u32::MAX, backing_bytes: u64::MAX, channel_bytes: u64::MAX, holdings: u32::MAX };
+}
+
+/// 資源を運ぶ送信・受信の、モデルから決めた受理条件 (レビュー 3d324ba §1)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    /// 受理する。`over` なら、使用量が既に縛りを超えている (割り当てを下げた後の、増やさない操作)。
+    Accept { over: bool },
+    /// 操作の全体で保持の和が増え、後の和が縛りを超えるので `Exhausted(Holdings)` で拒む。
+    Quota,
+    /// 送り手が資源を保持していないので拒む (拒み方は `NotHeld` か、資源が無ければ `Stale`/`Foreign`)。
+    NotHeld,
+    /// 受け手が終了中で、受理条件をモデルが決めない (終了中の受け取りは拒まれる)。
+    Exiting,
 }
 
 struct Sim {
@@ -711,6 +726,43 @@ impl Sim {
     /// 自分で設定した割り当て。設定していなければ、割り当てなし。
     fn share(&self, process: ProcessId) -> Share {
         self.quotas.get(&process).copied().unwrap_or(Share::UNLIMITED)
+    }
+
+    /// `process` が `parcel` の資源を持つ数。
+    fn holds(&self, process: ProcessId, parcel: Parcel) -> u32 {
+        match parcel {
+            Parcel::Object(object) => self.k.object_holds(process, object).unwrap_or(0),
+            Parcel::Backing(backing) => self.k.backing_holds(process, backing).unwrap_or(0),
+        }
+    }
+
+    /// 保持の種類数の、操作の前後の和から決める受理条件 (レビュー 3d324ba §1)。`before` は和の前の値 (送ってまだ
+    /// 届いていない資源を含む) と縛り、`grows` は操作の全体で和が増えるか。増えて後の和が縛りを超えるときだけ拒む。
+    fn admit_holdings(&self, process: ProcessId, parcel: Parcel, grows: bool) -> Result<Admit, String> {
+        let what = match parcel {
+            Parcel::Object(_) => "holdings:objects",
+            Parcel::Backing(_) => "holdings:backings",
+        };
+        let Some((used, bound)) = self.bounded()?.get(&(process, what)).copied() else { return Ok(Admit::Exiting) };
+        let after = if grows { used.saturating_add(1) } else { used };
+        Ok(if after > used && after > bound { Admit::Quota } else { Admit::Accept { over: used > bound } })
+    }
+
+    /// `process` が `parcel` を送り出す操作の受理条件。最後の一つを送るなら和は変わらない。
+    fn departure(&self, process: ProcessId, parcel: Parcel) -> Result<Admit, String> {
+        match self.holds(process, parcel) {
+            0 => Ok(Admit::NotHeld),
+            held => self.admit_holdings(process, parcel, held > 1),
+        }
+    }
+
+    /// `process` が、`sender` の送った `parcel` を受け取る操作の受理条件。自分が送ったものなら運ばれている数が
+    /// 一つ減るので、持っていない種類でも和は変わらない。
+    fn arrival(&self, process: ProcessId, parcel: Parcel, sender: ProcessId) -> Result<Admit, String> {
+        if !self.alive()(&process) {
+            return Ok(Admit::Exiting);
+        }
+        self.admit_holdings(process, parcel, sender != process && self.holds(process, parcel) == 0)
     }
 
     /// マッピングの数を変えうる操作の結果 `result` が、マッピング数の割り当てに合っているか (レビュー cfdfa0a §1.3)。
@@ -1943,7 +1995,14 @@ impl Sim {
                         put @ (Put::Accepted(_) | Put::Full | Put::NoReceiver) => Some(put),
                     }
                 });
+                let admit = match parcel {
+                    Some(parcel) => Some(self.departure(process, parcel)?),
+                    None => None,
+                };
                 match (self.quiet("send", |k| k.send(process, channel, &data, parcel)), expected) {
+                    (Ok(sent), Some(_)) if matches!(admit, Some(Admit::Quota | Admit::NotHeld)) => {
+                        return Err(format!("受理条件 {admit:?} で拒むはずの、資源 {parcel:?} を運ぶ送信の結果が {sent:?}"));
+                    }
                     (Ok(sent), Some(put)) => {
                         let got = match sent {
                             Sent::Accepted(bytes) => Put::Accepted(usize::try_from(bytes).map_err(|error| error.to_string())?),
@@ -1952,6 +2011,9 @@ impl Sim {
                         };
                         if got != put {
                             return Err(format!("IPC-1: 送信の結果が {got:?}、モデルは {put:?}"));
+                        }
+                        if admit == Some(Admit::Accept { over: true }) {
+                            self.reached.insert("quota:holdings-kept-send");
                         }
                         let (pipe, ..) = self.pipes.get_mut(&channel).ok_or("モデルに無い通信路への送信を受理した")?;
                         pipe.put(&data, parcel.map(|parcel| (parcel, process)));
@@ -1967,9 +2029,12 @@ impl Sim {
                         Outcome::Accepted
                     }
                     (Ok(sent), None) => return Err(format!("IPC-1: モデルでは拒否される送信の結果が {sent:?}")),
-                    // 資源を載せた送信は、送り手がその資源を保持していなければ拒否される。モデルは保持を持たない。
-                    (Err(error), Some(put)) if parcel.is_none() => {
-                        return Err(format!("モデルでは {put:?} になる送信を拒否した: {error:?}"));
+                    // 資源を載せた送信は、モデルの受理条件 (保持と、操作の全体での保持の和) で決まる。
+                    (Err(error), Some(put)) if matches!(admit, None | Some(Admit::Accept { .. })) => {
+                        return Err(format!("モデルでは {put:?} になる送信 (受理条件 {admit:?}) を拒否した: {error:?}"));
+                    }
+                    (Err(error), Some(_)) if admit == Some(Admit::Quota) && error != Error::Exhausted(Resource::Holdings) => {
+                        return Err(format!("保持の和が縛りを超える送信を {error:?} で拒否した"));
                     }
                     (Err(error), Some(_) | None) => {
                         if matches!(error, Error::Refused(Refusal::MessageTooLong)) {
@@ -1987,7 +2052,14 @@ impl Sim {
                 let room = usize::try_from(r.below(7)).map_err(|error| error.to_string())?;
                 let mut buffer = vec![UNTOUCHED; room];
                 let expected = self.pipes.get(&channel).filter(|(pipe, ..)| pipe.holds(process, false)).map(|(pipe, ..)| pipe.peek(room));
+                let admit = match &expected {
+                    Some(Got::Data(_, Some((parcel, sender)))) => Some(self.arrival(process, *parcel, *sender)?),
+                    Some(Got::Data(_, None) | Got::Empty | Got::Ended | Got::TooSmall) | None => None,
+                };
                 match (self.loud("receive", |k| k.receive(process, channel, &mut buffer)), expected) {
+                    (Ok(received), Some(Got::Data(..))) if matches!(admit, Some(Admit::Quota | Admit::Exiting)) => {
+                        return Err(format!("受理条件 {admit:?} で拒むはずの、資源を運ぶ受信の結果が {received:?}"));
+                    }
                     (Ok(Received::Data { bytes, parcel }), Some(Got::Data(want, carried))) => {
                         let len = usize::try_from(bytes).map_err(|error| error.to_string())?;
                         let (filled, rest) = buffer.split_at_checked(len).ok_or("IPC-1: 受け取ったバイト数がバッファより長い")?;
@@ -1996,6 +2068,9 @@ impl Sim {
                         }
                         if rest.iter().any(|byte| *byte != UNTOUCHED) {
                             return Err("IPC-1: 受け取ったバイト数より後ろのバッファを書き換えた".to_owned());
+                        }
+                        if admit == Some(Admit::Accept { over: true }) {
+                            self.reached.insert(if carried.is_some_and(|(_, sender)| sender == process) { "quota:holdings-kept-receive" } else { "quota:holdings-kept-held" });
                         }
                         let (pipe, ..) = self.pipes.get_mut(&channel).ok_or("モデルに無い通信路からの受信を受理した")?;
                         pipe.take(len);
@@ -2019,8 +2094,17 @@ impl Sim {
                         self.reached.insert("too-small");
                         Outcome::Refused(Error::Refused(Refusal::BufferTooSmall))
                     }
-                    // 資源を運ぶメッセージは、受け手が保持を増やせなければ受け取れない。モデルは保持の上限を持たない。
+                    // 資源を運ぶメッセージは、モデルの受理条件 (受け手が生きていて、操作の全体での保持の和) で決まる。
+                    (Err(error), Some(Got::Data(_, Some(_)))) if matches!(admit, Some(Admit::Accept { .. })) => {
+                        return Err(format!("受理条件 {admit:?} を満たす、資源を運ぶ受信を拒否した: {error:?}"));
+                    }
+                    (Err(error), Some(Got::Data(_, Some(_)))) if admit == Some(Admit::Quota) && error != Error::Exhausted(Resource::Holdings) => {
+                        return Err(format!("保持の和が縛りを超える受信を {error:?} で拒否した"));
+                    }
                     (Err(error), Some(Got::Data(_, Some(_))) | None) => {
+                        if admit == Some(Admit::Quota) {
+                            self.reached.insert("quota:holdings");
+                        }
                         if buffer.iter().any(|byte| *byte != UNTOUCHED) {
                             return Err("IPC-1: 拒否した受信がバッファを書き換えた".to_owned());
                         }
@@ -2062,7 +2146,17 @@ impl Sim {
                     1 => 40,
                     _ => u64::MAX,
                 };
+                // 保持の種類数は、今の使用量の前後か、それより下に設定することが多い (下げた後で、和を増やさない
+                // 送り出しと自分が送ったものの受け取りを通す。レビュー 3d324ba §1)。
+                let held = self.bounded()?.get(&(process, "holdings:objects")).map_or(0, |(used, _)| u32::try_from(*used).unwrap_or(u32::MAX));
+                let holdings = match r.below(4) {
+                    0 => held.saturating_sub(1),
+                    1 => held,
+                    2 => 1,
+                    _ => u32::MAX,
+                };
                 let quota = Quota::UNLIMITED
+                    .with_holdings(holdings)
                     .with_threads(threads)
                     .with_ios(ios)
                     .with_mapped_bytes(mapped)
@@ -2080,11 +2174,12 @@ impl Sim {
                             timers: previous.timers(),
                             backing_bytes: previous.backing_bytes(),
                             channel_bytes: previous.channel_bytes(),
+                            holdings: previous.holdings(),
                         };
                         if had != self.share(process) {
                             return Err(format!("変える前の割り当てが {previous:?}、自分で設定した値は {:?}", self.share(process)));
                         }
-                        self.quotas.insert(process, Share { threads, ios, mapped, mappings, timers, backing_bytes, channel_bytes });
+                        self.quotas.insert(process, Share { threads, ios, mapped, mappings, timers, backing_bytes, channel_bytes, holdings });
                         // 下げた割り当ての下で、あるマッピング全体の権限を変える。数を増やさない (結合で減りうる)
                         // ので、割り当てを理由に拒んではならない (レビュー cfdfa0a §1.3)。
                         if let Some((first, count)) = self.whole_backed_mapping(process, r.below(PAGES)) {

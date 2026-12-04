@@ -12,6 +12,7 @@ use crate::effect::Effect;
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ProcessId, ThreadId};
 use crate::kernel::Kernel;
+use crate::process::Metered;
 use crate::store::{Queue, TryClone};
 
 /// 待機が成立したときの扱い。
@@ -210,9 +211,9 @@ impl Kernel {
         if spec.max == 0 || spec.initial > spec.max {
             return Err(Error::Refused(Refusal::BadSignalSpec));
         }
-        let limit = self.holdings_limit(process);
+        let ceiling = self.ceiling(process, Metered::Holdings);
         let owner = self.alive_mut(process)?;
-        owner.objects.room_for_new(limit)?;
+        owner.objects.room_for_new(ceiling)?;
         self.objects.reserve()?;
         self.effects.promise(1)?;
         let object = self.objects.insert_reserved(Object::guest(spec))?;
@@ -232,11 +233,11 @@ impl Kernel {
     /// - 順序: なし
     /// - 不変: 保持の数と保持者の数が一致する @inv(OBJ-1)
     pub fn retain_object(&mut self, process: ProcessId, object: ObjectId) -> Result<(), Error> {
-        let limit = self.holdings_limit(process);
+        let ceiling = self.ceiling(process, Metered::Holdings);
         let handles = self.objects.find(object, &self.lineage)?.handles;
         let handles = handles.checked_add(1).ok_or(Error::Refused(Refusal::HoldOverflow))?;
         let owner = self.alive_mut(process)?;
-        owner.objects.add(object, limit)?;
+        owner.objects.add(object, ceiling)?;
         self.objects.get_mut(object).ok_or(Error::Broken(Invariant::ObjectRefs))?.handles = handles;
         Ok(())
     }

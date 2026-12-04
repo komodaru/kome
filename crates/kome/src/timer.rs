@@ -20,6 +20,7 @@ use crate::due::Booking;
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ProcessId, TimerId};
 use crate::kernel::{Due, DueEntry, Kernel};
+use crate::process::Metered;
 use crate::store::plain_try_clone;
 use crate::time::{Instant, Period};
 use crate::wait::WaitOutcome;
@@ -103,10 +104,11 @@ impl Kernel {
     /// - 順序: なし
     /// - 不変: タイマの通知先は破棄されない @inv(OBJ-1)
     pub fn create_timer(&mut self, process: ProcessId, object: ObjectId) -> Result<TimerId, Error> {
-        let owner = self.alive(process)?;
-        let charged = owner.charged.timers.checked_add(1).filter(|charged| *charged <= owner.quota.timers());
+        let before = self.alive(process)?.charged.timers;
+        let charged = before.checked_add(1);
         self.can_notify(process, object, 1)?;
         let charged = charged.ok_or(Error::Exhausted(Resource::Timers))?;
+        self.ceiling(process, Metered::Timers).admit(u64::from(before), u64::from(charged), Resource::Timers)?;
         self.timers.reserve()?;
         let timer = self.timers.insert_reserved(Timer { process, object, armed: None })?;
         self.pin(object)?;

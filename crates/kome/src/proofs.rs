@@ -616,15 +616,15 @@ fn a_code_page_is_the_one_granule_that_holds_the_byte() {
 /// 数の上限は、数を増やして上限を超える操作だけを拒む。上限を今の数より下げても、同じか減らす操作は拒まない。
 #[kani::proof]
 fn a_ceiling_refuses_only_growth_past_it() {
-    let limit: u32 = kani::any();
-    let before: usize = kani::any();
-    let after: usize = kani::any();
+    let limit: u64 = kani::any();
+    let before: u64 = kani::any();
+    let after: u64 = kani::any();
     let refused = Ceiling::of(limit).refuses(before, after);
-    let past = u128::try_from(after).is_ok_and(|after| after > u128::from(limit));
-    assert_eq!(refused, after > before && past);
+    assert_eq!(refused, after > before && after > limit);
     if after <= before {
         assert!(!refused);
     }
+    assert_eq!(Ceiling::of(limit).admit(before, after, Resource::Holdings).is_err(), refused);
 }
 
 /// 粒度の違う二つの頁は、同じバイトを一つでも含むとき、そのときだけ重なる。
