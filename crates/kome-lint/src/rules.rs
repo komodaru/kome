@@ -237,6 +237,22 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "short-moves",
+        about: "store.rs の列のずらしは、一度の写しを MOVE_BYTES (1 KiB) までにする。標準の入れ物の insert / remove / drain は、ずらす要素を一度の memmove で写す。距離の短い大きな前向きの写しは、glibc が rep movsb で行い、CPU によって十倍遅い (2026-12-04、GitHub の Intel Xeon 6975P-C で、先頭のマッピングを置いて外すのが 53.7 µs。CI の時間の判定が、その機械に当たったときだけ落ちた)",
+        check: short_moves,
+        keeps: &[
+            Keep { path: STORE_RS, needle: "pub(crate) const MOVE_BYTES: usize = 1024;", why: "一度に写す量の上限が、測ったどの CPU の rep movsb の閾値 (2112 バイト以上) より小さい", broken: "pub(crate) const MOVE_BYTES: usize = 1 << 20;" },
+            Keep { path: STORE_RS, needle: "    fn shifting_in_windows_matches_one_rotation() {", why: "窓ごとに回すのが一度に回すのと同じ並びになることの試験", broken: "    fn shifting() {" },
+            Keep { path: STORE_RS, needle: "    fn a_queue_closes_gaps_and_removes_across_windows_and_the_wrap() {", why: "窓より長い待機列で、環状の端をまたいで区間や要素を外す試験", broken: "    fn queue_gaps() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(STORE_RS, |text| text.replacen("        let value = self.items.swap_remove(at);\n        rotate_one_left(tail_from(&mut self.items, at));\n        Some(value)", "        Some(self.items.remove(at))", 1)),
+            |repo| repo.edit(STORE_RS, |text| text.replacen("        if within_window::<T>(after.min(from)) {", "        if after.min(from) < 4096 {", 1)),
+            |repo| repo.edit(STORE_RS, |text| text.replacen("            self.items.drain(..gone);", "            self.items.drain(0..gone);", 1)),
+            |repo| repo.append(STORE_RS, "fn turn<T>(slice: &mut [T]) {\n    slice.rotate_left(1);\n}"),
+        ],
+    },
+    Rule {
         id: "no-pub-fields",
         about: "kome の構造体はフィールドを公開しない (不変条件を作る関数だけが値を作る)",
         check: no_pub_fields,
@@ -2107,6 +2123,88 @@ fn raw_collections(repo: &Repo, report: &mut Report) {
                 report.add(path, *line, format!("`{name}!` は確保に失敗すると止まる。store の包みを使う"));
             }
         }
+    }
+}
+
+/// 写しの大きさを窓で抑える関数 (ずらす量に比例する写しを、ここでだけ行う)。
+const MOVERS: [&str; 4] = ["rotate_one_left", "rotate_one_right", "move_toward_front", "move_toward_back"];
+
+fn short_moves(repo: &Repo, report: &mut Report) {
+    let text = repo.text(STORE_RS);
+    let file = match syn::parse_file(text) {
+        Ok(file) => file,
+        Err(error) => {
+            report.add(STORE_RS, 1, format!("読めない: {error}"));
+            return;
+        }
+    };
+    let mut moves = Moves { found: Vec::new(), func: String::new(), guarded: 0 };
+    for item in &file.items {
+        if let syn::Item::Fn(func) = item && !cfg_test(&func.attrs) {
+            moves.func = func.sig.ident.to_string();
+            syn::visit::Visit::visit_block(&mut moves, &func.block);
+        }
+        if let syn::Item::Impl(block) = item && !cfg_test(&block.attrs) {
+            for inner in &block.items {
+                if let syn::ImplItem::Fn(func) = inner && !cfg_test(&func.attrs) {
+                    moves.func = func.sig.ident.to_string();
+                    syn::visit::Visit::visit_block(&mut moves, &func.block);
+                }
+            }
+        }
+    }
+    for (line, message) in moves.found {
+        report.add(STORE_RS, line, message);
+    }
+    for mover in MOVERS {
+        let body = text.split(&format!("fn {mover}<")).nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap_or_default();
+        if !body.contains("move_window::<T>()") {
+            report.add_at(repo, STORE_RS, &format!("fn {mover}<"), format!("{mover} が、一度に写す数を move_window で抑えていない"));
+        }
+    }
+}
+
+/// `#[cfg(test)]` の付いた項目か。
+fn cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| attr.path().is_ident("cfg") && attr.parse_args::<syn::Ident>().is_ok_and(|name| name == "test"))
+}
+
+/// store.rs の本体で、写しの大きさを抑えずに要素をずらす呼び出しを集める。
+struct Moves {
+    found: Vec<(usize, String)>,
+    func: String,
+    /// `within_window` を条件とする `if` の、真の側の中にいる深さ。
+    guarded: usize,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for Moves {
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        let checked = quote::ToTokens::to_token_stream(&node.cond).to_string().replace(' ', "").contains("within_window::<T>(");
+        self.visit_expr(&node.cond);
+        if checked {
+            self.guarded = self.guarded.saturating_add(1);
+        }
+        self.visit_block(&node.then_branch);
+        if checked {
+            self.guarded = self.guarded.saturating_sub(1);
+        }
+        if let Some((_, otherwise)) = &node.else_branch {
+            self.visit_expr(otherwise);
+        }
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let method = node.method.to_string();
+        let line = node.method.span().start().line;
+        let receiver = quote::ToTokens::to_token_stream(&node.receiver).to_string().replace(' ', "");
+        let prefix_drain = method == "drain" && matches!(node.args.first(), Some(syn::Expr::Range(range)) if range.start.is_none());
+        if receiver == "self.items" && ["insert", "remove", "drain", "splice"].contains(&method.as_str()) && !prefix_drain && self.guarded == 0 {
+            self.found.push((line, format!("`self.items.{method}` は、ずらす要素を一度の memmove で写す。within_window::<T>(..) が真の側でだけ使うか、窓ごとに回す (rotate_one_left / rotate_one_right / move_toward_front / move_toward_back)")));
+        }
+        if ["rotate_left", "rotate_right", "copy_within"].contains(&method.as_str()) && !MOVERS.contains(&self.func.as_str()) {
+            self.found.push((line, format!("`{method}` は {} の外で使わない (写す量が並びの長さに比例し、一度の大きな写しになる)", MOVERS.join(" / "))));
+        }
+        syn::visit::visit_expr_method_call(self, node);
     }
 }
 

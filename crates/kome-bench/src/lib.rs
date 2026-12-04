@@ -346,7 +346,8 @@ impl Bench {
     fn decide(baseline: &str, least: &[(String, f64)], reference: f64, limit: f64, all: bool) -> Result<(), String> {
         let verdicts = judge(baseline, least, reference, limit)?;
         let mut failed = 0u32;
-        println!("\n名前\t今の比\t記録の比\t判定 (記録の {limit} 倍まで)");
+        println!("\n機械: {}", machine());
+        println!("名前\t今の比\t記録の比\t判定 (記録の {limit} 倍まで)");
         for (name, verdict) in verdicts.iter().filter(|(_, verdict)| all || *verdict != Verdict::NotMeasured) {
             match verdict {
                 Verdict::Within(ratio, recorded) => println!("{name}\t{ratio:.3}\t{recorded:.3}\tok"),
@@ -483,6 +484,15 @@ fn report(name: &str, samples: &mut [f64]) -> f64 {
     let least = samples.first().copied().unwrap_or(f64::NAN);
     println!("{name}\t{median:.1}\t{least:.1}");
     least
+}
+
+/// 測った機械の CPU の名前 (/proc/cpuinfo の model name)。比は CPU の種類で変わる (docs/bench.md の
+/// 「CPU ごとの比」) ので、落ちたときにどの CPU で測ったかを結果に残す。読めなければ、読めないと返す。
+fn machine() -> String {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|info| info.lines().find_map(|line| line.strip_prefix("model name").and_then(|rest| rest.split_once(':')).map(|(_, name)| name.trim().to_string())))
+        .unwrap_or_else(|| "CPU の名前を読めない".to_string())
 }
 
 #[cfg(test)]

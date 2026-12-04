@@ -487,14 +487,14 @@ pub struct Funcs {
 }
 
 /// 標準ライブラリの、受け手を変えるメソッド。
-const STD_UNIQUE: [&str; 59] = [
+const STD_UNIQUE: [&str; 60] = [
     "push", "push_back", "push_front", "pop", "pop_back", "pop_front", "insert", "remove", "clear", "extend", "extend_from_slice",
     "truncate", "retain", "retain_mut", "sort", "sort_by", "sort_by_key", "sort_unstable", "sort_unstable_by", "sort_unstable_by_key",
     "dedup", "drain", "append", "split_off", "swap", "swap_remove", "get_mut", "iter_mut", "values_mut", "last_mut", "first_mut",
     "entry", "take", "replace", "copy_from_slice", "clone_from_slice", "fill", "reverse", "rotate_left", "rotate_right", "resize",
     "reserve", "try_reserve", "try_reserve_exact", "reserve_exact", "shrink_to_fit", "as_mut", "as_mut_slice", "chunks_mut",
     "split_at_mut", "as_mut_ptr", "get_or_insert", "get_or_insert_with", "make_contiguous", "pop_if", "pop_front_if", "pop_back_if",
-    "pop_first", "pop_last",
+    "pop_first", "pop_last", "copy_within",
 ];
 
 /// 貸すメソッドのうち、空きなら初めの値を入れるもの (貸す関数の外では書き込みと数える)。
