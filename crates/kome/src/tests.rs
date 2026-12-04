@@ -2334,7 +2334,6 @@ fn audit_names_every_violation_it_can_report() {
                 }),
             ),
             ("期限の列に、対応する待機もタイマも無い項目がある", bent(|w| w.k.due.get_mut(1).unwrap().seq += 1)),
-            ("まとめて通知する組の印が、操作の後に残っている", bent(|w| w.k.timers.get_mut(w.timer).unwrap().chain = Some(w.timer))),
             (
                 "期限を持つものが覚えている列の位置が、実際の位置と違う",
                 bent(|w| w.k.timers.get_mut(w.timer).unwrap().armed.as_mut().unwrap().booking.place += 1),
@@ -3667,10 +3666,11 @@ fn splitting_an_advance_changes_no_outcome() {
     assert!(effects.len() >= 4, "待機が四つとも確定していない: {effects:?}");
     // on_c は時刻 0 から 100 まで 101 回。資源を待つスレッドがいないので、数はそのまま残る。
     assert_eq!(counts[2], 101);
-    for batch in [1, 21, 2, 3, 7, 20, 22, 64].into_iter().take(rounds(8).min(if cfg!(miri) { 2 } else { 8 })) {
+    for batch in [1, 64, 2, 3, 7, 5, 4, 6].into_iter().take(rounds(8).min(if cfg!(miri) { 2 } else { 8 })) {
         let (split_effects, split_counts, split_next, split_total, split_calls) = crowded_run(batch);
         assert_eq!((&split_effects, split_counts, split_next, split_total), (&effects, counts, next, total), "目安 {batch}");
-        assert!(split_calls > 1, "目安 {batch} で一度も区切らなかった");
+        // 誰も待たない資源へのタイマ (on_c) はまとめて進むので、取り出す数は 8 ほどで済む。それより小さい目安なら区切る。
+        assert_eq!(split_calls > 1, batch <= 7, "目安 {batch} で区切った回数が {split_calls}");
     }
 }
 
@@ -3708,6 +3708,11 @@ fn catching_up_a_timer_set_in_the_past_takes_one_step() {
     let sem = semaphore(&mut k, p, 0, u64::MAX);
     let timer = ok!(k, k.create_timer(p, sem));
     assert!(!ok!(k, k.advance(at(1_000_000))).more());
+    // 遠い期限が並んでいても、追いつくタイマが一つなら列を走査しない (取り出す数に走査の分が乗らない)。
+    for _ in 0..16 {
+        let far = ok!(k, k.create_timer(p, sem));
+        ok!(k, k.arm_timer(far, at(2_000_000), None));
+    }
     ok!(k, k.arm_timer(timer, at(0), Some(Period::MIN)));
     let advanced = ok!(k, k.advance(at(1_000_000)));
     assert_eq!((advanced.fired(), advanced.taken(), advanced.reached(), advanced.more()), (1_000_001, 1, at(1_000_000), false));
@@ -3785,7 +3790,7 @@ fn shared_period_run(stepwise: bool) -> SharedRun {
     let timers = [a, a, b, c, d, e].map(|object| ok!(k, k.create_timer(p, object)));
     assert!(!ok!(k, k.advance(at(1_000))).more());
     let seven = Period::new(Duration::from_nanos(7));
-    // 4 つは組になって追いつく。c (同じ周期で位相がずれる) と d (周期が違う) は 2003 から加わる。一周期ずつ進める側は、各時刻で
+    // 4 つは一緒に追いつく。c (同じ周期で位相がずれる) と d (周期が違う) は 2003 から加わる。一周期ずつ進める側は、各時刻で
     // 一周期だけを処理する (追いつきもまとめもしない) ので、まとめる処理と独立した基準になる。
     ok!(k, k.arm_timer(timers[4], at(2_003), Period::new(Duration::from_nanos(5))));
     ok!(k, k.arm_timer(timers[0], at(1_003), seven));
@@ -3808,7 +3813,7 @@ fn shared_period_run(stepwise: bool) -> SharedRun {
     }).collect();
     due.sort_by_key(|(seq, at, _)| (*at, *seq));
     let counts = [a, b, c, d, e].map(|object| k.signal_count(object).unwrap());
-    // 次回の時刻は各タイマ自身の周期で決まる (組にしても、周期の違うタイマを巻き込まない)。
+    // 次回の時刻は各タイマ自身の周期で決まる (まとめて進めても、周期の違うタイマを巻き込まない)。
     let next = |start: u64, period: u64| match to.nanos().checked_sub(start) {
         Some(gone) => at(gone.checked_div(period).and_then(|whole| whole.checked_add(1)).and_then(|count| count.checked_mul(period)).and_then(|span| start.checked_add(span)).unwrap()),
         None => at(start),
@@ -3836,7 +3841,7 @@ fn timers_sharing_an_instant_and_a_period_catch_up_as_one_period_at_a_time() {
 #[test]
 fn timers_sharing_a_period_catch_up_in_one_step() {
     // 再現例 (レビュー 3d324ba §4): 同じ時刻・同じ周期のタイマが二つあると、一つずつ取り出すたびに
-    // 他方が次の境界になり、過ぎた周期の数に比例する回数だけ列から取り出した。組にすれば一度で済む。
+    // 他方が次の境界になり、過ぎた周期の数に比例する回数だけ列から取り出した。まとめて進めれば一度で済む。
     let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
     let (p, _) = process(&mut k);
     let sems = [semaphore(&mut k, p, 0, u64::MAX), semaphore(&mut k, p, 0, u64::MAX), semaphore(&mut k, p, 0, u64::MAX)];
@@ -3847,7 +3852,7 @@ fn timers_sharing_a_period_catch_up_in_one_step() {
     let advanced = ok!(k, k.advance(at(1_000_000)));
     assert_eq!((advanced.fired(), advanced.taken(), advanced.reached(), advanced.more()), (3_000_003, 3, at(1_000_000), false));
     assert_eq!(sems.map(|sem| k.signal_count(sem)), [Ok(1_000_001); 3]);
-    // 次回は組の順 (設定した順) で並ぶ。
+    // 次回は設定した順で並ぶ。
     let mut due: Vec<(u64, TimerId)> = k.due.iter().map(|entry| match entry.what {
         Due::Timer(timer) => (entry.seq, timer),
         Due::Wait(_) => panic!("待機の期限は無い"),
@@ -3856,7 +3861,13 @@ fn timers_sharing_a_period_catch_up_in_one_step() {
     assert_eq!(due.into_iter().map(|(_, timer)| timer).collect::<Vec<TimerId>>(), timers.to_vec());
     assert_eq!(k.next_deadline(), Some(at(1_000_001)));
     k.audit().unwrap();
-    // 同じ周期でも位相がずれていれば組にならない (周期ごとに一つずつ処理する。文書の保証どおり)。
+}
+
+#[test]
+fn out_of_phase_timers_catch_up_in_one_step() {
+    // 再現例 (自前レビュー e1d5472 §P1): 同じ周期で位相のずれたタイマが二つあると、互いの次の期限が境界になり、
+    // 過ぎた周期の数だけ列から取り出した (256 個・周期 100 µs・60 秒の遅れで 1 億 5 千万回)。誰も起こさない
+    // タイマは、位相や周期が違っても、まとめて進める。
     let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
     let (p, _) = process(&mut k);
     let sems = [semaphore(&mut k, p, 0, u64::MAX), semaphore(&mut k, p, 0, u64::MAX)];
@@ -3865,8 +3876,229 @@ fn timers_sharing_a_period_catch_up_in_one_step() {
     ok!(k, k.arm_timer(first, at(0), two));
     ok!(k, k.arm_timer(second, at(1), two));
     let advanced = ok!(k, k.advance(at(99)));
-    assert_eq!((advanced.fired(), advanced.taken()), (100, 100));
+    assert_eq!((advanced.fired(), advanced.taken(), advanced.more()), (100, 2, false));
+    assert_eq!(sems.map(|sem| k.signal_count(sem)), [Ok(50); 2]);
+    assert_eq!(k.next_deadline(), Some(at(100)));
+    // 区切って返るときも、時刻は最後に処理した周期まで進んでいる。先頭だけを進める経路 (次が待機の期限) と、
+    // 列の全体を見る経路 (次も静かなタイマ) の両方で確かめる。遠い期限が並んでいても、先頭だけを進める経路は列を走査しない。
+    for both in [false, true] {
+        let mut k = kernel_with(batch_of(1));
+        let (p, _) = process(&mut k);
+        let (waiter, _) = thread(&mut k, p);
+        let sems = [semaphore(&mut k, p, 0, u64::MAX), semaphore(&mut k, p, 0, u64::MAX)];
+        let [first, second] = sems.map(|sem| ok!(k, k.create_timer(p, sem)));
+        let far: Vec<TimerId> = (0..16).map(|_| ok!(k, k.create_timer(p, sems[0]))).collect();
+        for timer in far {
+            ok!(k, k.arm_timer(timer, at(1_000), None));
+        }
+        assert_eq!(trap(&mut k, W0), waiter);
+        assert_eq!(ok!(k, k.wait(waiter, &[], WaitMode::Any, Deadline::At(at(60)), Interruptible::No)), WaitStart::Blocked);
+        ok!(k, k.arm_timer(first, at(0), two));
+        if both {
+            ok!(k, k.arm_timer(second, at(1), two));
+        }
+        let advanced = ok!(k, k.advance(at(99)));
+        // 待機の期限 60 の手前まで: first は 0, 2, …, 58 の 30 回、second は 1, 3, …, 59 の 30 回。
+        let (fired, taken, reached) = if both { (60, 4, at(59)) } else { (30, 1, at(58)) };
+        assert_eq!((advanced.fired(), advanced.taken(), advanced.reached(), advanced.more()), (fired, taken, reached, true));
+        assert_eq!(k.now(), reached);
+        k.audit().unwrap();
+    }
+    // 位相も周期もばらばらのタイマ 64 個を、周期の十万倍ほど遅らせる。取り出す数はタイマの数で決まる。
+    let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
+    let (p, _) = process(&mut k);
+    let count = u64::try_from(rounds_or(64, 8)).unwrap();
+    let plans: Vec<(ObjectId, u64, u64)> = (0..count).map(|i| (semaphore(&mut k, p, 0, u64::MAX), i.saturating_mul(3), 100u64.saturating_add(i % 5))).collect();
+    for (sem, start, period) in plans.iter().copied() {
+        let timer = ok!(k, k.create_timer(p, sem));
+        ok!(k, k.arm_timer(timer, at(start), Period::new(Duration::from_nanos(period))));
+    }
+    let to = 10_000_000u64;
+    let advanced = ok!(k, k.advance(at(to)));
+    let expected: Vec<u64> = plans.iter().map(|(_, start, period)| (to.saturating_sub(*start) / *period).saturating_add(1)).collect();
+    assert_eq!(u64::from(advanced.fired()), expected.iter().sum::<u64>());
+    assert!(u64::from(advanced.taken()) <= count.saturating_mul(2), "過ぎた周期の数だけ取り出した: {advanced:?}");
+    assert!(!advanced.more());
+    assert_eq!(plans.iter().map(|(sem, _, _)| k.signal_count(*sem).unwrap()).collect::<Vec<u64>>(), expected);
+    let mut next: Vec<Instant> = k.due.iter().map(|entry| entry.at).collect();
+    let mut wanted: Vec<Instant> = plans.iter().zip(&expected).map(|((_, start, period), fired)| at(start.saturating_add(fired.saturating_mul(*period)))).collect();
+    next.sort();
+    wanted.sort();
+    assert_eq!(next, wanted);
     k.audit().unwrap();
+}
+
+/// 期限の列を (時刻, 登録順) の順に並べた、(時刻, 持ち主) の列。
+fn due_order(k: &Kernel) -> Vec<(Instant, Due)> {
+    let mut due: Vec<DueEntry> = k.due.iter().copied().collect();
+    due.sort_by_key(|entry| (entry.at, entry.seq));
+    due.into_iter().map(|entry| (entry.at, entry.what)).collect()
+}
+
+#[test]
+fn coasted_timers_meet_at_an_instant_in_the_order_of_their_last_periods() {
+    // まとめて進めたタイマの次回の登録順は、一周期ずつ処理したときに最後の周期を処理する順になる。
+    // 時刻 12 で四つのタイマの期限が重なる: v は初めからある期限、x と y は周期 6 (y の初めの期限が遅い)、z は周期 4。
+    // 一周期ずつなら: 0 で x, z。4 で z。6 で y (初めからある期限), x。8 で z。12 で v, y, x, z。
+    let run = |stepwise: bool| {
+        let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
+        let (p, _) = process(&mut k);
+        let sems = [0; 4].map(|_| semaphore(&mut k, p, 0, u64::MAX));
+        let [x, y, z, v] = sems.map(|sem| ok!(k, k.create_timer(p, sem)));
+        let six = Period::new(Duration::from_nanos(6));
+        ok!(k, k.arm_timer(x, at(0), six));
+        ok!(k, k.arm_timer(y, at(6), six));
+        ok!(k, k.arm_timer(z, at(0), Period::new(Duration::from_nanos(4))));
+        ok!(k, k.arm_timer(v, at(12), None));
+        if stepwise {
+            for now in 0..12 {
+                assert!(!ok!(k, k.advance(at(now))).more());
+            }
+        }
+        assert!(!ok!(k, k.advance(at(12))).more());
+        assert_eq!(due_order(&k), vec![(at(16), Due::Timer(z)), (at(18), Due::Timer(y)), (at(18), Due::Timer(x))]);
+        assert_eq!(sems.map(|sem| k.signal_count(sem).unwrap()), [3, 2, 4, 1]);
+        // 登録順そのもの (時刻をまたいだ順) も、最後の周期を処理した順である。
+        let mut by_seq: Vec<DueEntry> = k.due.iter().copied().collect();
+        by_seq.sort_by_key(|entry| entry.seq);
+        assert_eq!(by_seq.into_iter().map(|entry| entry.what).collect::<Vec<Due>>(), vec![Due::Timer(y), Due::Timer(x), Due::Timer(z)]);
+    };
+    run(true);
+    run(false);
+}
+
+#[test]
+fn a_timer_coasts_only_while_its_notice_wakes_no_one() {
+    // 待つスレッドのいる、数が 0 の資源への通知は、一つずつ処理する (待機を登録順に一つずつ起こす)。
+    // 待つスレッドがいなくなれば、残りの周期はまとめて足す。
+    let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
+    let (p, _) = process(&mut k);
+    let threads = [thread(&mut k, p).0, thread(&mut k, p).0, thread(&mut k, p).0];
+    let [busy, never, idle] = [semaphore(&mut k, p, 0, u64::MAX), semaphore(&mut k, p, 0, u64::MAX), semaphore(&mut k, p, 0, 5)];
+    let [on_busy, on_idle] = [busy, idle].map(|sem| ok!(k, k.create_timer(p, sem)));
+    // 二つは busy を待ち、一つは busy と、通知の来ない never の両方を待つ (成立しない)。
+    let waits: [&[ObjectId]; 3] = [&[busy], &[busy, never], &[busy]];
+    for (thread, targets) in threads.into_iter().zip(waits) {
+        assert_eq!(trap(&mut k, W0), thread);
+        assert_eq!(ok!(k, k.wait(thread, targets, WaitMode::All, Deadline::Never, Interruptible::No)), WaitStart::Blocked);
+    }
+    ok!(k, k.arm_timer(on_busy, at(0), Some(Period::MIN)));
+    ok!(k, k.arm_timer(on_idle, at(0), Period::new(Duration::from_nanos(3))));
+    let _ = drain(&mut k);
+    let advanced = ok!(k, k.advance(at(1_000_000)));
+    // busy の通知は、一つ目と二つ目が待機を起こし (数は 0 のまま)、三つ目が数を 1 にする。そこから先はまとめて足す。
+    assert_eq!(u64::from(advanced.fired()), 1_000_001u64.saturating_add(333_334));
+    assert!(advanced.taken() <= 8, "誰も起こさない周期を一つずつ取り出した: {advanced:?}");
+    let woke = [threads[0], threads[2]].map(|thread| Effect::WaitDone { thread, outcome: WaitOutcome::AllSignaled });
+    assert_eq!(drain(&mut k), woke.to_vec());
+    assert_eq!([busy, never, idle].map(|sem| k.signal_count(sem)), [Ok(999_999), Ok(0), Ok(5)]);
+    assert_eq!(due_order(&k), vec![(at(1_000_001), Due::Timer(on_busy)), (at(1_000_002), Due::Timer(on_idle))]);
+    k.audit().unwrap();
+}
+
+/// 追いつきの差分試験 ([`coasting_run`]) が世界を作るときの選び方。全数のときは `state` を桁に分けて読み、
+/// 乱数のときは線形合同法で作る。
+#[derive(Clone, Copy)]
+struct Picks {
+    state: u64,
+    random: bool,
+}
+
+impl Picks {
+    /// 全数なら `small` 通り、乱数なら `large` 通りから一つ選ぶ。
+    fn pick(&mut self, small: u64, large: u64) -> u64 {
+        if self.random {
+            self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.state >> 33).checked_rem(large).unwrap()
+        } else {
+            let digit = self.state.checked_rem(small).unwrap();
+            self.state = self.state.checked_div(small).unwrap();
+            digit
+        }
+    }
+}
+
+/// [`coasting_run`] が返すもの: 待機を始めた結果、起きたこと、資源の数、期限の列の (時刻, 持ち主) の並び、最後の時刻。
+type CoastRun = (Vec<WaitStart>, Vec<Effect>, Vec<u64>, Vec<(Instant, Due)>, Instant);
+
+/// `picks` が決める世界 (資源 3 つ、タイマ、待機) を作り、時刻を進めて、起きたことを返す。
+///
+/// `at_once` なら、(選びによっては時刻を先に進めてタイマを過去の時刻に設定し、) 一度に進める。目安で区切る
+/// こともある。そうでなければ基準で、時刻 0 から、期限の時刻ごとに advance を呼んで一つずつ進める。基準では
+/// どの呼び出しでも、先頭の期限は進める先の時刻そのものなので、周期の残りが無く、まとめて進める経路を通らない。
+fn coasting_run(mut picks: Picks, at_once: bool) -> CoastRun {
+    let start = if picks.pick(2, 2) == 1 { 9 } else { 0 };
+    let batch = [u32::MAX, 1, 2, 5][usize::try_from(picks.pick(1, 4)).unwrap()];
+    let limits = Limits::DEFAULT.with_min_period(Period::MIN);
+    let mut k = kernel_with(if at_once { limits.with_advance_batch(core::num::NonZeroU32::new(batch).unwrap()) } else { limits });
+    let (p, _) = process(&mut k);
+    if at_once {
+        assert!(!ok!(k, k.advance(at(start))).more());
+    }
+    let objects: Vec<ObjectId> = (0..3u64).map(|index| {
+        let mode = if picks.pick(1, 2) == 0 && index != 1 { SignalMode::Consume } else { SignalMode::Keep };
+        let max = 1u64.saturating_add(picks.pick(1, 4)).saturating_add(index);
+        let spec = SignalSpec::new(mode, max).starting_at(picks.pick(1, 3).min(max));
+        ok!(k, k.create_object(p, spec))
+    }).collect();
+    let timers = 3u64.saturating_add(picks.pick(1, 3));
+    let waits = picks.pick(2, 5);
+    let threads: Vec<ThreadId> = (0..waits).map(|_| thread(&mut k, p).0).collect();
+    let mut started = Vec::new();
+    for index in 0..timers.max(waits) {
+        if index < timers {
+            let object = objects[usize::try_from(picks.pick(2, 3)).unwrap()];
+            let when = picks.pick(3, 24);
+            let period = picks.pick(3, 8);
+            let timer = ok!(k, k.create_timer(p, object));
+            ok!(k, k.arm_timer(timer, at(when), Period::new(Duration::from_nanos(period))));
+        }
+        if index < waits {
+            let thread = trap(&mut k, W0);
+            assert!(threads.contains(&thread));
+            let shape = picks.pick(1, 8);
+            let targets: Vec<ObjectId> = objects.iter().enumerate().filter(|(bit, _)| (index.saturating_add(shape) >> bit) & 1 == 1).map(|(_, object)| *object).collect();
+            let mode = if picks.pick(2, 2) == 0 { WaitMode::Any } else { WaitMode::All };
+            let deadline = match picks.pick(2, 30) {
+                0 => Deadline::Never,
+                later => Deadline::At(at(start.saturating_add(later).saturating_add(2))),
+            };
+            started.push(ok!(k, k.wait(thread, &targets, mode, deadline, Interruptible::No)));
+        }
+    }
+    let to = at(start.saturating_add(picks.pick(3, 60).saturating_mul(if picks.random { 1 } else { 5 })));
+    if !at_once {
+        while let Some(next) = k.next_deadline().filter(|next| *next <= to) {
+            assert!(!ok!(k, k.advance(next)).more());
+        }
+    }
+    while ok!(k, k.advance(to)).more() {}
+    let counts = objects.iter().map(|object| k.signal_count(*object).unwrap()).collect();
+    (started, drain(&mut k), counts, due_order(&k), k.now())
+}
+
+#[test]
+fn coasting_matches_one_deadline_at_a_time_in_any_small_world() {
+    // まとめて進めた結果 (起床の順序と結果、資源の数、次の期限の並び) は、期限を一つずつ処理した結果と同じである。
+    // 小さな世界は全部、大きな世界は乱数で比べる。基準は、まとめて進める経路を通らない (coasting_run)。
+    // 桁: 過去に設定するか 2、待機の数 2、タイマ二つの (通知先 2、時刻 3、周期 3)、待機の (成立の条件 2、期限 2)、進める先 3。
+    // 三つ目のタイマは、待機が無い世界では残りの桁から決まり、ある世界では時刻 0 の一度きりになる。
+    let small: u64 = 2 * 2 * (2 * 3 * 3) * (2 * 3 * 3) * (2 * 2) * 3;
+    let (mut coasted, mut woke) = (0u64, 0u64);
+    for state in (0..small).step_by(if cfg!(miri) { 2_591 } else { 1 }) {
+        let picks = Picks { state, random: false };
+        let reference = coasting_run(picks, false);
+        assert_eq!(coasting_run(picks, true), reference, "全数 {state}");
+        woke = woke.saturating_add(u64::try_from(reference.1.len()).unwrap());
+        coasted = coasted.saturating_add(1);
+    }
+    for seed in 0..u64::try_from(rounds_or(12_000, 6)).unwrap() {
+        let picks = Picks { state: seed, random: true };
+        let reference = coasting_run(picks, false);
+        assert_eq!(coasting_run(picks, true), reference, "乱数 {seed}");
+        woke = woke.saturating_add(u64::try_from(reference.1.len()).unwrap());
+    }
+    assert!(coasted > 0 && woke > 0, "比べた世界で待機が一つも起きていない");
 }
 
 #[test]

@@ -479,7 +479,6 @@ impl Kernel {
                 Invariant::TimeOrder,
                 "タイマが、存在しないプロセスまたは資源を指している",
             )?;
-            ensure(timer.chain.is_none(), Invariant::TimeOrder, "まとめて通知する組の印が、操作の後に残っている")?;
         }
         Ok(())
     }
