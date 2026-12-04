@@ -721,8 +721,9 @@ fn a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order() {
 /// ことを確かめる。跡の数が待機列と食い違えば内部の障害として拒む。
 #[test]
 fn waking_many_waits_that_share_another_target_compacts_that_queue_once() {
-    const N: usize = 48;
-    let mut k = kernel_with(Limits::DEFAULT.with_threads(u32::try_from(2 * N + 4).unwrap()).with_workers(2));
+    // Miri の下では一本ごとの登録と監査が重いので、本数を減らす (miri-rounds と同じ理由)。
+    let n = rounds_or(48, 6);
+    let mut k = kernel_with(Limits::DEFAULT.with_threads(u32::try_from(2 * n + 4).unwrap()).with_workers(2));
     let (p, _) = process(&mut k);
     let made = [SignalMode::Keep, SignalMode::Keep, SignalMode::Keep, SignalMode::Keep].map(|mode| k.create_object(p, SignalSpec::new(mode, 1)));
     let [x, y, z, lone] = made.map(|object| ok!(k, object));
@@ -732,8 +733,8 @@ fn waking_many_waits_that_share_another_target_compacts_that_queue_once() {
         assert_eq!(ok!(k, k.wait(t, targets, mode, Deadline::Never, Interruptible::No)), WaitStart::Blocked);
         t
     };
-    let heads: Vec<ThreadId> = (0..N).map(|_| park(&mut k, &[z, y], WaitMode::All)).collect();
-    let tails: Vec<ThreadId> = (0..N).map(|_| park(&mut k, &[x, z], WaitMode::Any)).collect();
+    let heads: Vec<ThreadId> = (0..n).map(|_| park(&mut k, &[z, y], WaitMode::All)).collect();
+    let tails: Vec<ThreadId> = (0..n).map(|_| park(&mut k, &[x, z], WaitMode::Any)).collect();
     // `lone` を待つのは後ろの待機だけ。閉じておくと、最後の待機者が去ったところで破棄される。
     let lonely: Vec<ThreadId> = (0..4).map(|_| park(&mut k, &[x, lone], WaitMode::Any)).collect();
     ok!(k, k.release_object(p, lone));

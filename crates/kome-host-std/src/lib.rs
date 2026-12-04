@@ -45,7 +45,7 @@ use kome::{
 
 use stage::Stage;
 pub use store::{FlatStore, fault};
-use sync::{Arc, AssertUnwindSafe, AtomicBool, AtomicU64, Condvar, Mutex, MutexGuard, Ordering, catch_unwind, panicking, yield_now};
+use sync::{Arc, AssertUnwindSafe, AtomicBool, AtomicU64, Condvar, Mutex, MutexGuard, Ordering, catch_unwind, panicking, yield_now, TurnAtomic};
 
 /// ゲスト OS の側。呼ばれるのは常に錠の中で、`Kernel` を変えられるのはその間だけである。
 pub trait Personality<C> {
@@ -491,9 +491,9 @@ struct Inner<C, P> {
 #[derive(Debug, Default)]
 struct Turnstile {
     /// 錠を待っている数。
-    queued: AtomicU64,
+    queued: TurnAtomic,
     /// 錠を取った回数。
-    entries: AtomicU64,
+    entries: TurnAtomic,
 }
 
 impl Turnstile {

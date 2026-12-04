@@ -598,6 +598,8 @@ pub const RULES: &[Rule] = &[
         keeps: &[
             Keep { path: HOST_RS, needle: "                return Ok(Settled { changed, more: true });", why: "settle は区切って返った期限が残れば、錠の中で続けずに返る", broken: "                continue;" },
             Keep { path: HOST_RS, needle: "        while self.queued.load(Ordering::SeqCst) != 0 && self.entries.load(Ordering::SeqCst) == seen {", why: "錠を放したとき待っていた者がいれば、誰かが取るまで取り直さない (標準の錠は順番を守らないので、すぐ取り直すと待っている者が入れない)", broken: "        while false {" },
+            Keep { path: HOST_RS, needle: "    queued: TurnAtomic,\n    /// 錠を取った回数。\n    entries: TurnAtomic,", why: "錠の入口の数えは、Loom の下で分かれ目にならない原子変数で持つ (Loom の原子変数にすると筋書きが試し切れず、Loom のジョブが上限を超える)", broken: "    queued: AtomicU64,\n    /// 錠を取った回数。\n    entries: AtomicU64," },
+            Keep { path: "crates/kome-host-std/src/sync.rs", needle: "#[cfg(loom)]\npub(crate) use std::sync::atomic::AtomicU64 as TurnAtomic;", why: "Loom の下の入口の数えは標準の原子変数", broken: "#[cfg(loom)]\npub(crate) use loom::sync::atomic::AtomicU64 as TurnAtomic;" },
             Keep { path: HOST_TESTS_RS_INNER, needle: "fn one_settle_fires_at_most_one_batch_of_deadlines() {", why: "一度の settle が目安の分だけを処理する", broken: "fn one_settle() {" },
             Keep { path: HOST_TESTS_RS_INNER, needle: "fn settling_in_turns_lets_another_entry_take_the_lock_between_batches() {", why: "区切りの間に、待っている別の入口が錠を取れる", broken: "fn turns() {" },
         ],
