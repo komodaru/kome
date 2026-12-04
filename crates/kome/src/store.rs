@@ -88,13 +88,11 @@ fn rotate_one_left<T>(slice: &mut [T]) {
         return;
     }
     let step = move_window::<T>();
+    // 窓 start..start + step + 1 を回すと、先頭だった要素が窓の末尾 (次の窓の先頭) へ移る。
     let mut start = 0usize;
-    while start.saturating_add(1) < len {
-        let end = start.saturating_add(step).saturating_add(1).min(len);
-        if let Some(part) = slice.get_mut(start..end) {
-            part.rotate_left(1);
-        }
-        start = end.saturating_sub(1);
+    while let Some(part) = slice.get_mut(start..start.saturating_add(step).saturating_add(1).min(len)).filter(|part| part.len() > 1) {
+        part.rotate_left(1);
+        start = start.saturating_add(step);
     }
 }
 
@@ -112,13 +110,11 @@ fn rotate_one_right<T>(slice: &mut [T]) {
         return;
     }
     let step = move_window::<T>();
+    // 窓 end - step - 1..end を回すと、末尾だった要素が窓の先頭 (次の窓の末尾) へ移る。
     let mut end = slice.len();
-    while end > 1 {
-        let start = end.saturating_sub(step).saturating_sub(1);
-        if let Some(part) = slice.get_mut(start..end) {
-            part.rotate_right(1);
-        }
-        end = start.saturating_add(1);
+    while let Some(part) = slice.get_mut(end.saturating_sub(step).saturating_sub(1)..end).filter(|part| part.len() > 1) {
+        part.rotate_right(1);
+        end = end.saturating_sub(step);
     }
 }
 
@@ -201,22 +197,17 @@ fn move_toward_front<T: Copy>(front: &mut [T], back: &mut [T], from: usize, to: 
             run = run.min(cut.checked_sub(target)?);
         }
         let source_end = source.checked_add(run)?;
-        match (target < cut, source < cut) {
-            (true, true) => {
-                front.get(source..source_end)?;
-                front.copy_within(source..source_end, target);
-            }
-            (true, false) => {
-                let from_back = back.get(source.checked_sub(cut)?..source_end.checked_sub(cut)?)?;
-                front.get_mut(target..target.checked_add(run)?)?.copy_from_slice(from_back);
-            }
-            (false, false) => {
-                let (start, end) = (source.checked_sub(cut)?, source_end.checked_sub(cut)?);
-                back.get(start..end)?;
-                back.copy_within(start..end, target.checked_sub(cut)?);
-            }
-            // 写し先が後ろの切れ目で写し元が前の切れ目なのは、写し先が写し元より後ろのときだけ。
-            (false, true) => return None,
+        // 写し先は写し元より前なので、写し先が後ろの切れ目なら写し元も後ろの切れ目にある。
+        if target >= cut {
+            let (start, end) = (source.checked_sub(cut)?, source_end.checked_sub(cut)?);
+            back.get(start..end)?;
+            back.copy_within(start..end, target.checked_sub(cut)?);
+        } else if source < cut {
+            front.get(source..source_end)?;
+            front.copy_within(source..source_end, target);
+        } else {
+            let from_back = back.get(source.checked_sub(cut)?..source_end.checked_sub(cut)?)?;
+            front.get_mut(target..target.checked_add(run)?)?.copy_from_slice(from_back);
         }
         done = done.checked_add(run)?;
     }
@@ -250,22 +241,17 @@ fn move_toward_back<T: Copy>(front: &mut [T], back: &mut [T], from: usize, to: u
         }
         let source = source_end.checked_sub(run)?;
         let target = target_end.checked_sub(run)?;
-        match (target < cut, source < cut) {
-            (true, true) => {
-                front.get(source..source_end)?;
-                front.copy_within(source..source_end, target);
-            }
-            (false, true) => {
-                let from_front = front.get(source..source_end)?;
-                back.get_mut(target.checked_sub(cut)?..target_end.checked_sub(cut)?)?.copy_from_slice(from_front);
-            }
-            (false, false) => {
-                let (start, end) = (source.checked_sub(cut)?, source_end.checked_sub(cut)?);
-                back.get(start..end)?;
-                back.copy_within(start..end, target.checked_sub(cut)?);
-            }
-            // 写し先が前の切れ目で写し元が後ろの切れ目なのは、写し先が写し元より前のときだけ。
-            (true, false) => return None,
+        // 写し先は写し元より後ろなので、写し先が前の切れ目なら写し元も前の切れ目にある。
+        if target < cut {
+            front.get(source..source_end)?;
+            front.copy_within(source..source_end, target);
+        } else if source >= cut {
+            let (start, end) = (source.checked_sub(cut)?, source_end.checked_sub(cut)?);
+            back.get(start..end)?;
+            back.copy_within(start..end, target.checked_sub(cut)?);
+        } else {
+            let from_front = front.get(source..source_end)?;
+            back.get_mut(target.checked_sub(cut)?..target_end.checked_sub(cut)?)?.copy_from_slice(from_front);
         }
         left = left.checked_sub(run)?;
     }
@@ -747,7 +733,9 @@ impl<T> Queue<T> {
         // 近い端の側をずらす (`VecDeque::remove` と同じ手数)。`VecDeque::remove` はずらす側を一度の memmove で
         // 写し、距離の短い大きな写しになる ([`MOVE_BYTES`])。
         let len = self.items.len();
-        if within_window::<T>(at.min(len.saturating_sub(at))) {
+        // 容量の全てが窓に収まる列 (中断の要求の列のような小さな列) は、どこを外しても写しが窓に収まる。この判定は
+        // 位置によらないので、Kani の証明は窓ごとに回す道を展開しない。
+        if within_window::<T>(self.items.capacity()) || within_window::<T>(at.min(len.saturating_sub(at))) {
             return self.items.remove(at);
         }
         if at < len.saturating_sub(at) {
@@ -796,7 +784,7 @@ impl<T: Copy> Queue<T> {
         if gone == 0 {
             return Ok(());
         }
-        if within_window::<T>(after.min(from)) {
+        if within_window::<T>(self.items.capacity()) || within_window::<T>(after.min(from)) {
             self.items.drain(from..to);
             return Ok(());
         }
@@ -1099,6 +1087,17 @@ mod tests {
         check(|at| [byte(at); 400], &[0, 1, 2, 3, 4, 5, 7]);
         check(|at| [byte(at); 1500], &[0, 1, 2, 3, 5]);
         check(|_| (), &[0, 1, 2, 5]);
+    }
+
+    /// 写す向きと合わない位置の組は、何も写さずに拒む (写し先が写し元と同じか逆の側)。
+    #[test]
+    fn moving_the_wrong_way_is_refused() {
+        let (mut front, mut back) = ([1u8, 2, 3], [4u8, 5]);
+        assert_eq!(move_toward_front(&mut front, &mut back, 1, 1, 1), None);
+        assert_eq!(move_toward_front(&mut front, &mut back, 1, 2, 1), None);
+        assert_eq!(move_toward_back(&mut front, &mut back, 2, 2, 1), None);
+        assert_eq!(move_toward_back(&mut front, &mut back, 2, 1, 1), None);
+        assert_eq!((front, back), ([1, 2, 3], [4, 5]), "拒んだのに写した");
     }
 
     /// 窓より長い列の途中へ入れ、途中から外しても、`Vec` のモデルと同じ並びになる (窓が 2 個の要素で、

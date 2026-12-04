@@ -247,7 +247,7 @@ pub const RULES: &[Rule] = &[
         ],
         breaks: &[
             |repo| repo.edit(STORE_RS, |text| text.replacen("        let value = self.items.swap_remove(at);\n        rotate_one_left(tail_from(&mut self.items, at));\n        Some(value)", "        Some(self.items.remove(at))", 1)),
-            |repo| repo.edit(STORE_RS, |text| text.replacen("        if within_window::<T>(after.min(from)) {", "        if after.min(from) < 4096 {", 1)),
+            |repo| repo.edit(STORE_RS, |text| text.replacen("        if within_window::<T>(self.items.capacity()) || within_window::<T>(after.min(from)) {", "        if after.min(from) < 4096 {", 1)),
             |repo| repo.edit(STORE_RS, |text| text.replacen("            self.items.drain(..gone);", "            self.items.drain(0..gone);", 1)),
             |repo| repo.append(STORE_RS, "fn turn<T>(slice: &mut [T]) {\n    slice.rotate_left(1);\n}"),
         ],
