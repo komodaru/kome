@@ -369,6 +369,11 @@ impl Effects {
     /// - 後: `run` への中断の要求がキューに無い。あれば外して、キューの中の中断の要求の数を一つ減らす。予約は変えない。他の `Effect` とその順序は変えない @test(an_interrupt_left_in_the_queue_is_dropped_when_its_run_ends) @kani(cancelling_an_interrupt_drops_only_that_request) @kani(a_queue_removes_only_the_first_match)
     /// - 変える: self.queue, self.interrupts
     pub(crate) fn cancel_interrupt(&mut self, run: RunGen) {
+        // キューに中断の要求が一つも無ければ (ホストが取り出し済み)、探さない。探すと、積まれた `Effect` の数に
+        // 比例する手数を、中断された実行が戻るたびに掛ける (自前レビュー e1d5472 §P3)。
+        if self.interrupts == 0 {
+            return;
+        }
         let removed = self.queue.remove_first(|effect| matches!(effect, Effect::Interrupt { run: asked, .. } if *asked == run));
         if removed.is_some() {
             self.interrupts = self.interrupts.saturating_sub(1);

@@ -230,9 +230,9 @@ fn timers(bench: &Bench) {
     bench.measure("タイマを仕掛けて期限まで進める", || fire_next(&mut k, p, timer, object, &mut now));
 }
 
-/// 同じ時刻・同じ周期の周期タイマ 2 つを、百万周期先まで一度に進める。組にして追いつくので、列から
-/// 取り出すのは 2 つだけで、手数は過ぎた周期の数によらない (レビュー 3d324ba §4。組にしないと、互いが
-/// 次の境界になって百万回ずつ取り出した)。
+/// 同じ時刻・同じ周期の周期タイマ 2 つを、百万周期先まで一度に進める。誰も起こさないタイマはまとめて
+/// 進むので、列から取り出すのは 2 つだけで、手数は過ぎた周期の数によらない (レビュー 3d324ba §4。まとめないと、
+/// 互いが次の境界になって百万回ずつ取り出した)。
 fn shared_period_timers(bench: &Bench) {
     let limits = Limits::DEFAULT.with_min_period(kome::Period::MIN);
     let mut k = must(Kernel::new(InstanceId::new(1), limits));
@@ -248,7 +248,19 @@ fn shared_period_timers(bench: &Bench) {
         }
         now = start.saturating_add(PERIODS);
         let advanced = must(k.advance(Instant::from_nanos(now)));
-        assert!(!advanced.more() && advanced.taken() == 2, "組にせずに取り出した: {advanced:?}");
+        assert!(!advanced.more() && advanced.taken() == 2, "過ぎた周期の数だけ取り出した: {advanced:?}");
+    });
+    // 位相が半周期ずれていても、取り出すのは 2 つだけである (自前レビュー e1d5472 §P1。互いの次の期限が境界に
+    // なって、百万回ずつ取り出していた)。
+    let two = kome::Period::new(kome::Duration::from_nanos(2));
+    bench.measure("位相のずれた周期タイマ 2 つを百万周期先まで一度に進める", || {
+        let start = now.saturating_add(2);
+        for (timer, shift) in timers.into_iter().zip([0u64, 1]) {
+            must(k.arm_timer(timer, Instant::from_nanos(start.saturating_add(shift)), two));
+        }
+        now = start.saturating_add(PERIODS.saturating_mul(2));
+        let advanced = must(k.advance(Instant::from_nanos(now)));
+        assert!(!advanced.more() && advanced.taken() == 2, "過ぎた周期の数だけ取り出した: {advanced:?}");
     });
 }
 
@@ -278,6 +290,23 @@ fn crowded_timers(bench: &Bench) {
     let timer = must(k.create_timer(p, object));
     let mut now = 0u64;
     bench.measure("タイマを仕掛けて期限まで進める (遠い期限 4096 個)", || fire_next(&mut k, p, timer, object, &mut now));
+    // 遅れた周期タイマが 2 つあると、まとめて進めるために列の全体を一度見る。その手数は列の長さに比例し、
+    // 過ぎた周期の数によらない (自前レビュー e1d5472 §P1)。
+    let lagging = [0, 1].map(|_| must(k.create_timer(p, object)));
+    let period = Limits::DEFAULT.min_period();
+    let step = period.get().nanos();
+    bench.measure("遅れた周期タイマ 2 つを千周期ぶん追いつかせる (遠い期限 4096 個)", || {
+        let start = now.saturating_add(1);
+        for (timer, shift) in lagging.into_iter().zip([0u64, step / 2]) {
+            must(k.arm_timer(timer, Instant::from_nanos(start.saturating_add(shift)), Some(period)));
+        }
+        now = start.saturating_add(step.saturating_mul(1_000));
+        let advanced = must(k.advance(Instant::from_nanos(now)));
+        assert!(!advanced.more(), "一度で追いつかなかった: {advanced:?}");
+        for timer in lagging {
+            must(k.disarm_timer(timer));
+        }
+    });
     let middle = parked[parked.len() / 2];
     let mut flip = 0u64;
     bench.measure("列の中ほどのタイマを仕掛け直す (遠い期限 4096 個)", || {

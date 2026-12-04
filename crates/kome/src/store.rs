@@ -284,6 +284,25 @@ impl<T> List<T> {
 
     /// # 契約
     /// - 前: なし
+    /// - 後: `from` から後ろの要素の並び (並べ替えられる)。`from` が長さを超えていれば空の並び
+    /// - 変える: self.items
+    pub(crate) fn tail_mut(&mut self, from: usize) -> &mut [T] {
+        let len = self.items.len();
+        self.items.get_mut(from..len).unwrap_or_default()
+    }
+
+    /// 長さを `len` まで縮める。`len` が今の長さ以上なら何もしない。容量は変えない。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 長さは `len` 以下で、残った要素とその順序、容量は変わらない
+    /// - 変える: self.items
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+    }
+
+    /// # 契約
+    /// - 前: なし
     /// - 後: 全ての要素の並び
     pub(crate) fn as_slice(&self) -> &[T] {
         &self.items

@@ -517,24 +517,49 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "due-heap",
-        about: "期限の列はヒープで、持ち主が位置を覚える。周期タイマの過ぎた周期は、同じ時刻・同じ周期のタイマを組にして一度の取り出しでまとめて処理する (自前レビュー 538391c §P1 §S4、レビュー 3d324ba §4)",
+        about: "期限の列はヒープで、持ち主が位置を覚える。どの待機も起こさないタイマの過ぎた周期は、位相や周期が違っても、起きる待機のありうる最初の期限の手前までまとめて進める。列の項目をその場で書き換えるのは coast_all だけで、最後に列の全体を並べ直す (自前レビュー 538391c §P1 §S4、レビュー 3d324ba §4、自前レビュー e1d5472 §P1)",
         check: due_heap,
         keeps: &[
             Keep { path: AUDIT_RS, needle: "ensure(booking.is_some_and(|booking| booking.place == place), Invariant::TimeOrder,", why: "監査が、持ち主の覚えている位置と列の実際の位置を突き合わせる", broken: "ensure(true, Invariant::TimeOrder," },
-            Keep { path: TIMER_RS, needle: "            if !woke {", why: "組のどの通知でも待機の起きない周期の後は、残りの周期を一度に足す (過ぎた周期の数に比例する手数を掛けない)", broken: "            if false {" },
-            Keep { path: TIMER_RS, needle: "                woke = woke || still != waiting;", why: "組の通知のどれか一つでも待機を起こした周期の後は、まとめて足さない (最後の通知だけを見ると、起きるはずの待機を飛ばす)", broken: "                woke = still != waiting;" },
-            Keep { path: TIMER_RS, needle: "                    let joins = self.booked(next, found)?.period == armed.period;\n                    joins.then_some(next)", why: "先頭に続く同じ時刻・同じ周期のタイマを組にする (二つ並ぶと互いが境界になり、過ぎた周期の数に比例して取り出す。レビュー 3d324ba §4)", broken: "                    let joins = self.booked(next, found).is_err();\n                    joins.then_some(next)" },
-            Keep { path: TIMER_RS, needle: "            member = record.chain.take();", why: "組の印は登録し直すときに外す (操作の後に残すと、次の通知で組が繋がったままになる)", broken: "            member = record.chain;" },
-            Keep { path: AUDIT_RS, needle: "ensure(timer.chain.is_none(), Invariant::TimeOrder,", why: "監査が、操作の後に残った組の印を見つける", broken: "ensure(true, Invariant::TimeOrder," },
-            Keep { path: TESTS_RS, needle: "fn timers_sharing_an_instant_and_a_period_catch_up_as_one_period_at_a_time() {", why: "組にした処理が、まとめも追いつきもしない一周期ずつの処理と同じ結果になる", broken: "fn timers_shared() {" },
+            Keep { path: TIMER_RS, needle: "            if let Some(Coasted { work, periods, at }) = self.coast(entry, to)? {", why: "advance が、期限を一つ取り出す前に、どの待機も起こさないタイマをまとめて進める (過ぎた周期の数に比例する手数を掛けない)", broken: "            if let Some(Coasted { work, periods, at }) = None::<Coasted> {" },
+            Keep { path: TIMER_RS, needle: "        Ok(object.count != 0 || object.waiters.is_empty())", why: "まとめて進めてよいのは、通知がどの待機も起こさないタイマだけ (数が 0 で待つスレッドのいる資源への通知は、一つずつ処理して待機を起こす)", broken: "        Ok(object.count != 0 || !object.waiters.is_empty())" },
+            Keep { path: TIMER_RS, needle: "            Some(stop) => Bound::Before(stop.at),", why: "まとめて足す周期は、起きる待機のありうる最初の期限の時刻より前まで (その時刻の周期は、その期限の後に登録し直した期限として来る)", broken: "            Some(stop) => Bound::UpTo(stop.at)," },
+            Keep { path: TIMER_RS, needle: "            return self.coast_head(first, head, Bound::Before(second.at)).map(Some);", why: "先頭だけを進めるときも、次の期限の時刻より前まで", broken: "            return self.coast_head(first, head, Bound::UpTo(second.at)).map(Some);" },
+            Keep { path: TIMER_RS, needle: "        due.tail_mut(split).sort_unstable_by_key(|entry| coast_key(timers, limit, *entry));", why: "次回の登録順を、一周期ずつ処理したときに最後の周期を処理する順にする (同じ時刻に重なる期限の順序が変わると、後の起床の順序が変わる)", broken: "        due.tail_mut(split).sort_unstable_by_key(|entry| entry.seq);" },
+            Keep { path: TIMER_RS, needle: "        (Some(period), Some((extra, last))) if extra != 0 => (last, true, Reverse(period.get().nanos()), Reverse(entry.at), entry.seq),", why: "並べ替えの鍵: 最後の周期の時刻、登録し直した期限か、周期の長い順、初めの期限の遅い順、元の登録順", broken: "        (Some(period), Some((extra, last))) if extra != 0 => (last, true, Reverse(0), Reverse(entry.at), entry.seq)," },
+            Keep { path: TIMER_RS, needle: "        let work = len.saturating_sub(split).saturating_add(len / COAST_SCAN);", why: "列の全体を見た仕事を advance の目安に数える (数えないと、一度の呼び出しの仕事が区切られない)", broken: "        let work = len.saturating_sub(split);" },
+            Keep { path: TESTS_RS, needle: "fn coasting_matches_one_deadline_at_a_time_in_any_small_world() {", why: "まとめて進めた結果が、まとめない経路だけを通る一つずつの処理と同じになる (全数と乱数)", broken: "fn coasting_matches() {" },
+            Keep { path: TESTS_RS, needle: "    if !at_once {\n        while let Some(next) = k.next_deadline().filter(|next| *next <= to) {\n            assert!(!ok!(k, k.advance(next)).more());\n        }\n    }", why: "差分試験の基準は、期限の時刻そのものへ一つずつ進める (進める先に周期の残りが無いので、まとめて進める経路を通らず、独立した基準になる)", broken: "    if !at_once {\n        assert!(!ok!(k, k.advance(to)).more());\n    }" },
+            Keep { path: TESTS_RS, needle: "fn coasted_timers_meet_at_an_instant_in_the_order_of_their_last_periods() {", why: "同じ時刻に重なる次回の期限の順序を、手で数えた順と比べる", broken: "fn coasted_order() {" },
+            Keep { path: TESTS_RS, needle: "fn a_timer_coasts_only_while_its_notice_wakes_no_one() {", why: "待つスレッドのいる数 0 の資源への通知は一つずつ処理し、いなくなればまとめて足す", broken: "fn a_timer_coasts() {" },
+            Keep { path: TESTS_RS, needle: "fn out_of_phase_timers_catch_up_in_one_step() {", why: "位相のずれたタイマが並んでも、取り出す数が過ぎた周期の数によらない", broken: "fn out_of_phase() {" },
+            Keep { path: TESTS_RS, needle: "fn timers_sharing_an_instant_and_a_period_catch_up_as_one_period_at_a_time() {", why: "同じ時刻・同じ周期のタイマの追いつきが、一周期ずつの処理と同じ結果になる", broken: "fn timers_shared() {" },
             Keep { path: TESTS_RS, needle: "fn timers_sharing_a_period_catch_up_in_one_step() {", why: "同じ周期のタイマが並んでも、遠い時刻へ一度の取り出しで追いつく", broken: "fn timers_one_step() {" },
             Keep { path: TESTS_RS, needle: "fn catching_up_many_periods_matches_one_period_at_a_time() {", why: "まとめた処理が一周期ずつの処理と同じ結果になる", broken: "fn catching_up() {" },
             Keep { path: TESTS_RS, needle: "fn the_deadline_heap_keeps_every_booking_at_its_place() {", why: "出し入れを混ぜても、ヒープの順序と位置の記録が保たれる", broken: "fn heap() {" },
+            Keep { path: BENCH_RS, needle: "\"位相のずれた周期タイマ 2 つを百万周期先まで一度に進める\"", why: "位相のずれた周期タイマの追いつきの手数を測り、過ぎた周期の数に比例する退行を判定で捕まえる", broken: "\"位相のずれた周期タイマを進める\"" },
         ],
         breaks: &[
             |repo| repo.edit(TIMER_RS, |text| text.replace("if self.due_pop()? != Some(entry) {", "if self.due.remove(0) != Some(entry) {")),
             |repo| repo.append(TIMER_RS, "fn late(kernel: &mut Kernel, at: usize, entry: DueEntry) { let _ = kernel.due.insert(at, entry, Invariant::TimeOrder); }"),
             |repo| repo.append(WAIT_RS, "fn gone(kernel: &mut Kernel, thread: ThreadId) { let _ = kernel.due.remove_first(|entry| entry.what == Due::Wait(thread)); }"),
+            |repo| repo.append(WAIT_RS, "fn flip(kernel: &mut Kernel) { let _ = kernel.due.swap(0, 1); }"),
+            |repo| repo.append(TIMER_RS, "fn cut(kernel: &mut Kernel) { kernel.due.truncate(0); }"),
+            |repo| repo.edit(TIMER_RS, |text| text.replace(DUE_REBUILD, "")),
+            |repo| repo.edit(TIMER_RS, |text| text.replace("        self.due.truncate(kept);\n        self.due_rebuild()?;\n", "        self.due_rebuild()?;\n        self.due.truncate(kept);\n")),
+        ],
+    },
+    Rule {
+        id: "weekly-mutants",
+        about: "週次の変異試験は、変異を分けて並べて動かす。一つのジョブでは上限の時間に収まらず、打ち切られて、最後まで動いたことが無かった (自前レビュー e1d5472 §T1)",
+        check: weekly_mutants,
+        keeps: &[],
+        breaks: &[
+            |repo| repo.edit(WEEKLY, |text| text.replace(" --shard ${{ matrix.shard }}/6", "")),
+            |repo| repo.edit(WEEKLY, |text| text.replace("shard: [0, 1, 2, 3, 4, 5]", "shard: [0, 1, 2, 3, 4]")),
+            |repo| repo.edit(WEEKLY, |text| text.replace("--shard ${{ matrix.shard }}/6", "--shard 0/6")),
+            |repo| repo.edit(WEEKLY, |text| text.replace("      fail-fast: false\n", "")),
+            |repo| repo.edit(WEEKLY, |text| text.replace("name: mutants-${{ matrix.shard }}", "name: mutants")),
         ],
     },
     Rule {
@@ -755,6 +780,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: "crates/kome/src/tests.rs", needle: "fn waking_many_waits_that_share_another_target_compacts_that_queue_once() {", why: "他の資源も待つ待機をまとめて起こす試験が無い", broken: "fn shared_wake() {" },
             Keep { path: "crates/kome/src/wait.rs", needle: "entry.waiters.close_gap(kept, read, Invariant::WaitOnce)?;", why: "確定した待機の跡を、走査の後でまとめて閉じていない", broken: "" },
             Keep { path: "crates/kome/src/wait.rs", needle: "self.objects.get_mut(object).ok_or(Error::Broken(Invariant::WaitOnce))?.waiters.put(kept, thread, Invariant::WaitOnce)?;", why: "成立しない待機を、登録順のまま前へ寄せていない", broken: "" },
+            Keep { path: EFFECT_RS, needle: "        if self.interrupts == 0 {\n            return;\n        }\n        let removed = self.queue.remove_first(", why: "キューに中断の要求が無いのに、中断された実行が戻るたびに Effect のキューを全部探している (自前レビュー e1d5472 §P3)", broken: "        let removed = self.queue.remove_first(" },
             Keep { path: "crates/kome/src/store.rs", needle: "        self.items.extend(values);\n", why: "通信路へ足す中身を、要素ごとの反復で写している", broken: "        self.items.extend(values.iter().copied());\n" },
             Keep { path: "crates/kome/src/store.rs", needle: "    fn draining_copies_the_front_in_order_even_across_the_wrap() {", why: "環状の端をまたぐ取り出しの試験が無い", broken: "    fn drain_wrap() {" },
             Keep { path: BENCH_RS, needle: "\"待機者 1024 本を通知一回で起こす\"", why: "多くの待機者を一度に起こす手数を測り、二乗に戻る退行を判定で捕まえる", broken: "\"待機者を起こす\"" },
@@ -1619,6 +1645,9 @@ fn carried_holdings(repo: &Repo, report: &mut Report) {
 fn due_heap(repo: &Repo, report: &mut Report) {
     // 期限の列を順に並べた列として扱う呼び出し (詰め直しと線形の探索)。ヒープの出し入れは due.rs だけが行う。
     const LINEAR: [&str; 5] = ["due.insert(", "due.remove(", "due.remove_first(", "due.as_slice().partition_point(", "due.push_within("];
+    // 列の項目をその場で書き換える呼び出し。ヒープの順序と位置の記録を崩すので、due.rs の外では、タイマをまとめて
+    // 進める coast_all だけが使い、最後に必ず列の全体を並べ直す (due_rebuild)。
+    const RAW: [&str; 4] = ["due.swap(", "due.get_mut(", "due.truncate(", "due.tail_mut("];
     for (path, text) in repo.under(KOME_SRC, ".rs") {
         if path.ends_with("/due.rs") || path.ends_with("/tests.rs") {
             continue;
@@ -1628,6 +1657,56 @@ fn due_heap(repo: &Repo, report: &mut Report) {
                 report.add_at(repo, path, wrong, "期限の列はヒープ。出し入れは due_insert / due_remove / due_pop を通す (位置の記録を保つ)");
             }
         }
+        // coast_all の本体 (次のメソッドの文書の手前まで) を除いた残りに、その場の書き換えが無いこと。
+        let (outside, inside) = match text.split_once(COAST_ALL_FN) {
+            Some((head, rest)) if path == TIMER_RS => match rest.split_once("\n    }\n") {
+                Some((body, tail)) => (format!("{head}{tail}"), body.to_owned()),
+                None => (text.to_owned(), String::new()),
+            },
+            Some(_) | None => (text.to_owned(), String::new()),
+        };
+        for wrong in RAW {
+            if outside.contains(wrong) {
+                report.add_at(repo, path, wrong, "期限の列の項目をその場で書き換えない。ヒープの順序と位置の記録が崩れる (due.rs の口を通す)");
+            }
+        }
+        if path == TIMER_RS {
+            let last_write = RAW.iter().filter_map(|raw| inside.rfind(raw)).max();
+            let rebuilt = inside.rfind(DUE_REBUILD);
+            if last_write.is_none() || rebuilt.is_none() || rebuilt < last_write {
+                report.add_at(repo, path, COAST_ALL_FN, "coast_all は、列の項目を書き換えた後で、必ず列の全体をヒープの順序へ並べ直す (due_rebuild)");
+            }
+        }
+    }
+}
+
+const COAST_ALL_FN: &str = "    fn coast_all(&mut self, head: DueEntry, to: Instant) -> Result<Coasted, Error> {";
+const DUE_REBUILD: &str = "        self.due_rebuild()?;";
+
+const WEEKLY: &str = ".github/workflows/weekly.yml";
+
+fn weekly_mutants(repo: &Repo, report: &mut Report) {
+    const SHARD: &str = "--shard ${{ matrix.shard }}/";
+    let text = repo.text(WEEKLY);
+    let run = text.lines().find(|line| line.trim_start().starts_with("run: cargo mutants ")).unwrap_or_default();
+    // 分けた数 (`--shard k/n` の n)。
+    let parts = run.split_once(SHARD).and_then(|(_, rest)| rest.split_whitespace().next()).and_then(|count| count.parse::<usize>().ok());
+    let Some(parts) = parts.filter(|parts| *parts > 1) else {
+        report.add_at(repo, WEEKLY, "cargo mutants", format!("変異試験を分けて動かしていない (`{SHARD}n`)。一つのジョブでは上限の時間に収まらない"));
+        return;
+    };
+    // matrix が 0 から n-1 までの全ての分け前を挙げていること (一つでも欠けると、その分の変異を確かめない)。
+    let listed = text.lines().find_map(|line| line.trim().strip_prefix("shard: [")).and_then(|rest| rest.strip_suffix(']'));
+    let listed: Vec<Option<usize>> = listed.map(|list| list.split(',').map(|shard| shard.trim().parse::<usize>().ok()).collect()).unwrap_or_default();
+    if listed != (0..parts).map(Some).collect::<Vec<Option<usize>>>() {
+        report.add_at(repo, WEEKLY, "cargo mutants", format!("matrix の shard が 0 から {} までを一つずつ挙げていない", parts.saturating_sub(1)));
+    }
+    // 一つの分け前に生き残りがあっても、他の分け前を最後まで動かす。生き残りの一覧は分け前ごとに残す。
+    if !text.contains("      fail-fast: false\n") {
+        report.add_at(repo, WEEKLY, "cargo mutants", "mutants の matrix に fail-fast: false が無い (一つの分け前の失敗で、他の分け前が打ち切られる)");
+    }
+    if !text.contains("name: mutants-${{ matrix.shard }}\n") {
+        report.add_at(repo, WEEKLY, "cargo mutants", "生き残った変異の一覧を、分け前ごとの名前で残していない (同じ名前では上書きの衝突で失敗する)");
     }
 }
 
@@ -1731,6 +1810,7 @@ fn clock_follows_kernel(repo: &Repo, report: &mut Report) {
 const AT_SCALE: &[(&str, &str)] = &[
     ("crowded_timers(&bench);", "期限まで進める (遠い期限 4096 個)"),
     ("crowded_timers(&bench);", "仕掛け直す (遠い期限 4096 個)"),
+    ("crowded_timers(&bench);", "追いつかせる (遠い期限 4096 個)"),
     ("crowded_memory(&bench);", "外す (先頭へ、マッピング 4096 個)"),
     ("crowded_memory(&bench);", "(実行できる見え方なし、マッピング 4096 個)"),
     ("crowded_memory(&bench);", "(実行できる別名 1 個、マッピング 4097 個)"),
