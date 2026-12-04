@@ -977,13 +977,21 @@ impl<W: TlbWord> SoftTlb<W> {
     /// `code` に加え、この表の書き込みの側を空ける。返した頁を見せている他のプロセスの表には、
     /// [`SoftTlb::bar_writes`] を呼ぶ。
     ///
+    /// 他の worker が実行権を持っている間は拒む。その worker は、自分の表の書き込みの項目を通して、守る前の
+    /// 頁へ錠の外で書ける。次に表を合わせる ([`SoftTlb::sync`]) までの書き込みは、変換済みのコードに反映されない
+    /// (自前レビュー e1d5472 §S1)。worker が複数のホストは、他の実行を止めて (中断を求め、実行権が返るのを待って)
+    /// から呼ぶ。実行権を持つのが一つだけなら、それは呼んでいる側の実行である。
+    ///
     /// # 契約
-    /// - 前: なし
-    /// - 拒む: 基準の経路が実行を拒むなら同じ `Kernel` か `Fault`。集まりを伸ばせなければ `Kernel(Exhausted(HostMemory))` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_page_holding_translated_code_is_never_written_through_the_table)
+    /// - 前: 実行権が一つ貸してあるなら、その実行の中から呼ぶ @caller
+    /// - 拒む: 実行権を二つ以上貸していれば `Kernel(Refused(CodeWritersRunning))` @test(code_is_not_protected_while_another_worker_runs)。基準の経路が実行を拒むなら同じ `Kernel` か `Fault`。集まりを伸ばせなければ `Kernel(Exhausted(HostMemory))` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 後: `addr` を含む実体の頁が `code` に入り、この表のその頁の書き込みの側は当たらない。その頁を返す @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 変える: self.entries, self.code_seen, code.pages, code.changes
     /// - 失敗: 何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does)
     pub fn protect_code(&mut self, kernel: &Kernel, code: &mut CodePages, addr: GuestAddr) -> Result<BackingPage, NotFast> {
+        if kernel.running_count() > 1 {
+            return Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning)));
+        }
         let one = GuestRange::new(addr, 1).ok_or(NotFast::Slow)?;
         let span = kernel.translate(self.process, one, Access::Execute).map_err(NotFast::Kernel)?.map_err(NotFast::Fault)?;
         let page = code.page_of(span.backing(), span.offset());
@@ -1577,6 +1585,55 @@ mod tests {
         assert_eq!(code.len(), 2);
         code.forget(backing);
         assert_eq!((code.len(), code.holds(kept), code.holds(page)), (1, true, false));
+    }
+
+    /// 自前レビュー e1d5472 §S1: 他の worker が実行権を持っている間にコードの頁を守ると、その worker は自分の表の
+    /// 書き込みの項目から、変換済みのコードの頁へ錠の外で書けた。実行権を二つ以上貸している間は拒み、何も変えない。
+    /// 貸しているのが一つ (呼んでいる側の実行) か、一つも無ければ通る。
+    #[test]
+    fn code_is_not_protected_while_another_worker_runs() {
+        use crate::WorkerId;
+        use crate::thread::Start;
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(3)).unwrap();
+        let (process, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
+        let backing = kernel.create_backing(process, 2 * PAGE).unwrap();
+        let mut layout = LinearLayout::new(8 * PAGE, page());
+        layout.place(backing, 2 * PAGE).unwrap();
+        for _ in 0..3 {
+            kernel.create_thread(process, Start::Ready).unwrap();
+        }
+        let mut code = kernel.code_pages(page()).unwrap();
+        let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
+        map_observed(&mut kernel, &mut tlb, process, range(0x1000, PAGE), backed(backing, 0), Prot::READ_EXECUTE).unwrap();
+        map_observed(&mut kernel, &mut tlb, process, range(0x5000, PAGE), backed(backing, 0), Prot::READ_WRITE).unwrap();
+        let (text, alias) = (GuestAddr::new(0x1000), GuestAddr::new(0x5008));
+        tlb.fill(&kernel, &layout, &code, alias, Access::Write).unwrap();
+        // 一つめの実行 (呼ぶ側) だけなら守れる。捨てて、書ける項目を戻す。
+        let first = kernel.grant(WorkerId::new(0)).unwrap().unwrap();
+        let page = tlb.protect_code(&kernel, &mut code, text).unwrap();
+        assert!(code.release(page));
+        tlb.fill(&kernel, &layout, &code, alias, Access::Write).unwrap();
+        // 二つめ、三つめの実行がある間は拒む。集まりも、番号も、表の書き込みの項目も変わらない。
+        let second = kernel.grant(WorkerId::new(1)).unwrap().unwrap();
+        let third = kernel.grant(WorkerId::new(2)).unwrap().unwrap();
+        for running in [3, 2] {
+            assert_eq!(kernel.running_count(), running);
+            let before = (code.len(), code.changes());
+            assert_eq!(tlb.protect_code(&kernel, &mut code, text), Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))));
+            // 実行できない場所でも、先に実行の数で拒む (場所によって答えが変わらない)。
+            assert_eq!(tlb.protect_code(&kernel, &mut code, alias), Err(NotFast::Kernel(Error::Refused(Refusal::CodeWritersRunning))));
+            assert_eq!(((code.len(), code.changes()), tlb.probe(alias, Access::Write).is_some()), (before, true));
+            if running == 3 {
+                kernel.abandon_run(third.worker(), third.run()).unwrap();
+            }
+        }
+        // 他の実行が返れば、また守れる。
+        kernel.abandon_run(second.worker(), second.run()).unwrap();
+        assert_eq!(kernel.running_count(), 1);
+        let page = tlb.protect_code(&kernel, &mut code, text).unwrap();
+        assert_eq!((code.holds(page), tlb.probe(alias, Access::Write)), (true, None));
+        kernel.abandon_run(first.worker(), first.run()).unwrap();
+        assert_eq!((kernel.running_count(), tlb.protect_code(&kernel, &mut code, text)), (0, Ok(page)));
     }
 
     /// 自前レビュー 538391c S5 の再現例: 別のプロセスの表を通してコードの頁を加え、書いている側の表に

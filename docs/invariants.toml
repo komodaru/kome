@@ -406,8 +406,17 @@ proofs = [
     "instant_add_never_wraps",
     "a_period_moves_the_deadline_forward",
 ]
-models = []
-proved = "時刻の加算と周期の加算について、u64 の全ての値。前提は無い。期限の列の順序と advance の処理は示していない (audit の数え直し、試験、決定的シミュレーションが見る)。"
+models = [
+    "Timers:OneToOne",
+    "Timers:NoneOverdue",
+    "Timers:PhaseKept",
+    "Timers:CountExact",
+    "Timers:NoOvertake",
+]
+modelled = "Timers は、タイマ二つ (周期の違う資源二つへの通知)・期限つきか期限なしの待機一つについて、設定・停止・待機・時刻の前進の全ての順序を、時刻 3 まで調べる。モデルは期限を一つずつ処理する。調べるのは設計であり、Rust のコードではない。"
+tied = "生成した表は使わない。状態と遷移の全体を、scripts/ci/tla.sh が TLC の状態グラフと実際の Kernel の動きを突き合わせて、過不足なく一致することを確かめる (crates/kome/src/conform.rs、docs/tla-conformance.md)。実装はまとめて進める経路 (Kernel::coast) を通り、仕事の目安が 1 の Kernel と既定の Kernel の両方で同じ結果になることも確かめる。"
+tested = "同じ資源へ通知する複数のタイマ、多数のタイマ、時刻の範囲の端、仕事の量の上限は、tests の差分試験 (一つずつ進めた世界との比較)、audit の数え直し、決定的シミュレーションが見る。"
+proved = "時刻の加算と周期の加算について、u64 の全ての値。前提は無い。期限の列の順序と advance の処理は Kani では示していない (TLA+ の Timers と突き合わせ、audit の数え直し、試験、決定的シミュレーションが見る)。"
 scope = "時刻は外から与える仮想時刻で、戻らない。実時間との対応は Host が持つ。周期と周期の下限は 0 を表せない型 (Period) で、周期タイマの次の期限は必ず後になる。一度の advance が処理する期限の数には目安 (Limits::advance_batch) があり、残りがあれば区切って返る。区切っても、起床の順序・結果・通知の数は変わらない。"
 
 [[invariant]]
@@ -454,3 +463,31 @@ tests = [
 proofs = []
 models = []
 scope = "失敗は型で五つに分かれる (古い ID、拒否、不足、別インスタンス、内部の障害)。拒否・不足は状態を変えない。ゲスト OS の状態コードへの対応は Personality が持つ。"
+
+[[invariant]]
+id = "QUOTA-1"
+variant = "QuotaKept"
+statement = "どの操作も、プロセスの割り当てを超えて量を増やさない。割り当てを下げても既にあるものは取り上げず、減らす操作は拒まない。"
+owner = "crates/kome/src/process.rs"
+caught = "crates/kome/src/tests.rs::a_lowered_quota_refuses_only_operations_that_grow_the_count"
+tests = [
+    "crates/kome/src/tests.rs::a_lowered_mapping_quota_refuses_only_growth",
+    "crates/kome/src/tests.rs::a_quota_bounds_the_timers_and_bytes_a_process_creates",
+    "crates/kome/src/tests.rs::a_quota_bounds_one_process_and_leaves_the_others_alone",
+    "crates/kome-testkit/tests/sim.rs::every_property_holds_for_any_operation_sequence",
+]
+proofs = [
+    "a_ceiling_refuses_only_growth_past_it",
+]
+models = [
+    "Quota:NoGrowthPastQuota",
+    "Quota:KeptWhenLowered",
+    "Quota:ShrinkAllowed",
+    "Quota:OthersUntouched",
+]
+proved = "Ceiling::refuses が、増やす操作で後の数が上限を超えるときだけ真になることを、u64 の全ての値で示す。前提は無い。各操作が正しい前後の数で呼ぶことは示していない (試験、決定的シミュレーションの受理条件のモデル、TLA+ の Quota との突き合わせが見る)。"
+modelled = "Quota は、プロセス二つのタイマの数 (3 まで) と割り当て (0 から 3、3 は割り当てなしも表す) について、作成・破棄・割り当ての設定の全ての順序を調べる。調べるのは設計であり、Rust のコードではない。"
+tied = "生成した表は使わない。状態と遷移の全体を、scripts/ci/tla.sh が TLC の状態グラフと実際の Kernel の動きを突き合わせて、過不足なく一致することを確かめる (crates/kome/src/conform.rs、docs/tla-conformance.md)。突き合わせるのはタイマの割り当て (Quota::timers と Charged::timers) で、他の量の割り当ては同じ Ceiling::admit を通る。"
+tested = "タイマ以外の量 (スレッド、I/O、保持、マッピング、バイト数) と、状態全体の上限との組み合わせは、tests の試験と、決定的シミュレーションの受理条件のモデル (割り当てに収まる操作を拒まず、超える操作を受け付けない) が見る。"
+scope = "割り当てはプロセスごとで、Limits の状態全体の上限との小さい方が効く。種類ごとに別に掛かり、合計には掛からない。固定 (待機・タイマ・I/O・終了の通知) は保持の割り当てに数えない。"
+

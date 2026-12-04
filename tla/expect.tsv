@@ -53,3 +53,17 @@ ChannelWaitReach.cfg	ChannelWait	ReachAllWoken
 ChannelWaitReachFlip.cfg	ChannelWait	ReachBothFlip
 ChannelWaitReachClosed.cfg	ChannelWait	ReachLastClose
 ChannelWaitSkipLastSync.cfg	ChannelWait	NoLostWake
+Timers.cfg	Timers	ok
+TimersDisarmKeepsEntry.cfg	Timers	OneToOne
+TimersWakeKeepsDeadline.cfg	Timers	OneToOne
+TimersStopBefore.cfg	Timers	NoneOverdue
+TimersRebookFromNow.cfg	Timers	PhaseKept
+TimersSkipPeriods.cfg	Timers	CountExact
+TimersNewestFirst.cfg	Timers	NoOvertake
+TimersReach.cfg	Timers	ReachCaughtUp
+Quota.cfg	Quota	ok
+QuotaCheckBefore.cfg	Quota	NoGrowthPastQuota
+QuotaRefuseShrink.cfg	Quota	ShrinkAllowed
+QuotaTakeAway.cfg	Quota	KeptWhenLowered
+QuotaSharedQuota.cfg	Quota	OthersUntouched
+QuotaReach.cfg	Quota	ReachLowered

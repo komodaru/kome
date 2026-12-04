@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use core::fmt::Debug;
 use std::{eprintln, format, println};
 
+use crate::kernel::{Due, DueEntry};
 use crate::thread::Run;
 use crate::*;
 
@@ -1344,6 +1345,302 @@ impl Driven for ChannelWait {
 #[test]
 fn the_channel_model_and_the_kernel_take_the_same_steps() {
     conform::<ChannelWait>();
+}
+
+// ---- Timers ----
+
+/// tla/Timers.cfg の MaxTime と MaxCount。
+const MAX_TIME: u64 = 3;
+const MAX_COUNT: u64 = 2;
+/// タイマごとの、モデルが選ぶ周期 (0 は一度だけ)。tla/Timers.tla の `Periods`。
+const PERIODS: [&[u64]; 2] = [&[0, 1], &[1, 2]];
+
+/// モデルの時刻。モデルの 1 は、周期の下限と同じ長さである。
+fn tick(time: u64) -> Instant {
+    Instant::from_nanos(time.checked_mul(Limits::DEFAULT.min_period().get().nanos()).unwrap())
+}
+
+/// 実装の時刻を、モデルの時刻へ直す。
+fn ticks(at: Instant) -> u64 {
+    let unit = Limits::DEFAULT.min_period().get().nanos();
+    assert_eq!(at.nanos().checked_rem(unit), Some(0), "モデルの時刻の刻みに乗っていない: {at:?}");
+    at.nanos().checked_div(unit).unwrap()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TimerOp {
+    /// タイマ (0 は T1、1 は T2) を、時刻と周期 (0 は一度だけ) で設定する。
+    Arm(usize, u64, u64),
+    Disarm(usize),
+    /// 資源 a を待つ。0 は期限なし、他は期限の時刻。
+    Wait(u64),
+    Advance(u64),
+}
+
+struct Timers;
+
+impl Timers {
+    /// 仕事の目安が `batch` の `Kernel` で `path` を行う。`advance` は、残りがある間、同じ時刻で呼び直す。
+    fn run_with(path: &[TimerOp], batch: core::num::NonZeroU32) -> Option<String> {
+        let mut k = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_advance_batch(batch)).unwrap();
+        let p = process(&mut k);
+        let [waiter]: [ThreadId; 1] = threads(&mut k, p);
+        assert_eq!(trap(&mut k), waiter);
+        let objects = [(); 2].map(|()| k.create_object(p, SignalSpec::new(SignalMode::Consume, MAX_COUNT)).unwrap());
+        let timers = objects.map(|object| k.create_timer(p, object).unwrap());
+        drain(&mut k);
+        // 実装に無い、モデルの中だけの履歴: 設定した時刻、現在以前への設定か、そのときの登録順。
+        let mut origin = [0u64; 2];
+        let mut past = [false; 2];
+        let mut booked: [Option<u64>; 2] = [None; 2];
+        let mut outcome = "None";
+        let mut fired = 0u32;
+        let name = |outcome: WaitOutcome| match outcome {
+            WaitOutcome::Signaled { index: 0 } => "Signaled",
+            WaitOutcome::TimedOut => "TimedOut",
+            WaitOutcome::Signaled { .. } | WaitOutcome::AllSignaled | WaitOutcome::Interrupted => panic!("筋書きに無い待機の結果 {outcome:?}"),
+        };
+        for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
+            fired = 0;
+            let accepted = match *op {
+                TimerOp::Arm(at, time, period) => {
+                    let every = (period != 0).then(|| Period::new(Duration::from_nanos(tick(period).nanos())).unwrap());
+                    let now = ticks(k.now);
+                    k.arm_timer(timers[at], tick(time), every).unwrap();
+                    origin[at] = time;
+                    past[at] = time <= now;
+                    booked[at] = k.timers.get(timers[at]).unwrap().armed.map(|armed| armed.booking.seq);
+                    true
+                }
+                TimerOp::Disarm(at) => k.disarm_timer(timers[at]).unwrap(),
+                TimerOp::Wait(limit) => {
+                    let idle = matches!(k.threads.get(waiter).unwrap().run, Run::Servicing);
+                    idle && {
+                        let until = if limit == 0 { Deadline::Never } else { Deadline::At(tick(limit)) };
+                        outcome = match k.wait(waiter, &objects[..1], WaitMode::Any, until, Interruptible::No).unwrap() {
+                            WaitStart::Done(done) => name(done),
+                            WaitStart::Blocked => "None",
+                        };
+                        true
+                    }
+                }
+                TimerOp::Advance(to) => match k.advance(tick(to)) {
+                    Err(Error::Refused(Refusal::TimeReversed)) => false,
+                    first => {
+                        let mut step = first.unwrap();
+                        loop {
+                            fired = fired.checked_add(step.fired()).unwrap();
+                            assert!(step.reached() <= tick(to));
+                            if !step.more() {
+                                break;
+                            }
+                            k.audit().unwrap();
+                            step = k.advance(tick(to)).unwrap();
+                        }
+                        true
+                    }
+                },
+            };
+            if !accepted {
+                assert!(last, "受け付けたはずの操作を、やり直したら受け付けなかった: {path:?}");
+                return None;
+            }
+            for effect in drain(&mut k) {
+                match effect {
+                    Effect::WaitDone { thread, outcome: done } if thread == waiter => outcome = name(done),
+                    other @ (Effect::WaitDone { .. }
+                    | Effect::Interrupt { .. }
+                    | Effect::ThreadExited { .. }
+                    | Effect::ProcessExited { .. }
+                    | Effect::ProcessReclaimed { .. }
+                    | Effect::ObjectReclaimed { .. }
+                    | Effect::BackingReclaimed { .. }
+                    | Effect::IoSubmit { .. }
+                    | Effect::IoCancel { .. }) => panic!("筋書きに無い Effect {other:?}"),
+                }
+            }
+            // 起きたスレッドは、もう一度待てるように、サービス中へ戻す。
+            if matches!(k.threads.get(waiter).unwrap().run, Run::Ready) {
+                assert_eq!(trap(&mut k), waiter);
+            }
+            for at in 0..2 {
+                let now = k.timers.get(timers[at]).unwrap().armed.map(|armed| armed.booking.seq);
+                if now.is_none() {
+                    origin[at] = 0;
+                }
+                // 登録順が変わっていれば、通知して次回を登録し直している。
+                if now != booked[at] {
+                    past[at] = false;
+                    booked[at] = now;
+                }
+            }
+        }
+        k.audit().unwrap();
+        let armed = timers.map(|timer| k.timers.get(timer).unwrap().armed);
+        let period = armed.map(|armed| armed.and_then(|armed| armed.period).map_or(0, |period| ticks(Instant::from_nanos(period.get().nanos()))));
+        let fires: Vec<u64> = (0..2)
+            .map(|at| match (armed[at], period[at]) {
+                (None, _) | (Some(_), 0) => 0,
+                (Some(armed), period) => ticks(armed.booking.at).checked_sub(origin[at]).unwrap().checked_div(period).unwrap(),
+            })
+            .collect();
+        // 期限の列を登録順に読む。
+        let mut due: Vec<DueEntry> = k.due.iter().copied().collect();
+        due.sort_unstable_by_key(|entry| entry.seq);
+        let book: Vec<String> = due
+            .iter()
+            .map(|entry| {
+                let who = match entry.what {
+                    Due::Wait(thread) if thread == waiter => "W",
+                    Due::Timer(timer) if timer == timers[0] => "T1",
+                    Due::Timer(timer) if timer == timers[1] => "T2",
+                    Due::Wait(_) | Due::Timer(_) => panic!("筋書きに無い期限 {entry:?}"),
+                };
+                format!("<<{who}, {}>>", ticks(entry.at))
+            })
+            .collect();
+        let (waiting, limited) = match &k.threads.get(waiter).unwrap().run {
+            Run::Blocked(wait) => (true, wait.due.is_some()),
+            Run::Servicing => (false, false),
+            Run::Ready | Run::Running { .. } => panic!("タイマの筋書きに無い状態"),
+        };
+        let per_timer = |cells: [String; 2]| format!("(T1 :> {} @@ T2 :> {})", cells[0], cells[1]);
+        let counts = objects.map(|object| k.signal_count(object).unwrap());
+        Some(state_text(vec![
+            format!("now = {}", ticks(k.now)),
+            format!("book = <<{}>>", book.join(", ")),
+            format!("on = {}", per_timer(armed.map(|armed| truth(armed.is_some()).to_owned()))),
+            format!("per = {}", per_timer(period.map(|period| period.to_string()))),
+            format!("origin = {}", per_timer(origin.map(|at| at.to_string()))),
+            format!("fires = {}", per_timer([fires[0].to_string(), fires[1].to_string()])),
+            format!("past = {}", per_timer(past.map(|past| truth(past).to_owned()))),
+            format!("count = [a |-> {}, b |-> {}]", counts[0], counts[1]),
+            format!("waiting = {}", truth(waiting)),
+            format!("limited = {}", truth(limited)),
+            format!("outcome = {}", quoted(outcome)),
+            format!("fired = {fired}"),
+            // 実装は登録順を飛ばさない。飛ばせば、期限の列か待機の結果がモデルと食い違い、突き合わせで落ちる。
+            format!("overtook = {}", truth(false)),
+        ]))
+    }
+}
+
+impl Driven for Timers {
+    type Op = TimerOp;
+    const NAME: &'static str = "Timers";
+
+    fn ops() -> Vec<TimerOp> {
+        let mut ops = Vec::new();
+        for (at, periods) in PERIODS.iter().enumerate() {
+            for time in 0..=MAX_TIME {
+                ops.extend(periods.iter().map(|period| TimerOp::Arm(at, time, *period)));
+            }
+            ops.push(TimerOp::Disarm(at));
+        }
+        ops.extend((0..=MAX_TIME).flat_map(|time| [TimerOp::Wait(time), TimerOp::Advance(time)]));
+        ops
+    }
+
+    /// 仕事の目安が 1 の `Kernel` (期限の時刻が変わるたびに区切る) と、既定の `Kernel` (区切らない) の両方で行う。
+    /// 区切り方で結果が変わってはならない。
+    fn run(path: &[TimerOp]) -> Option<String> {
+        let split = Timers::run_with(path, core::num::NonZeroU32::MIN);
+        let whole = Timers::run_with(path, Limits::DEFAULT.advance_batch());
+        assert_eq!(split, whole, "advance を区切ると結果が変わった: {path:?}");
+        whole
+    }
+}
+
+/// tla/Timers.tla の状態と遷移は、`Kernel` の期限の列とタイマの動きそのものである。モデルは期限を一つずつ
+/// 処理し、実装はまとめて進める (`Kernel::coast`)。
+#[test]
+fn the_timer_model_and_the_kernel_take_the_same_steps() {
+    conform::<Timers>();
+}
+
+// ---- Quota ----
+
+/// tla/Quota.cfg の MaxCount と MaxQuota。モデルの MaxQuota は「割り当てなし」も表す (数が MaxCount を超えないので、
+/// それ以上の割り当てと区別が付かない)。
+const MAX_TIMERS: u32 = 3;
+const MAX_QUOTA: u32 = 3;
+
+#[derive(Clone, Copy, Debug)]
+enum QuotaOp {
+    /// プロセス (0 は P、1 は Q) がタイマを一つ作る。
+    Create(usize),
+    /// プロセスが最後に作ったタイマを破棄する。
+    Drop(usize),
+    /// プロセスのタイマの割り当てを設定する。
+    Set(usize, u32),
+}
+
+struct Quotas;
+
+impl Driven for Quotas {
+    type Op = QuotaOp;
+    const NAME: &'static str = "Quota";
+
+    fn ops() -> Vec<QuotaOp> {
+        (0..2).flat_map(|at| [QuotaOp::Create(at), QuotaOp::Drop(at)].into_iter().chain((0..=MAX_QUOTA).map(move |quota| QuotaOp::Set(at, quota)))).collect()
+    }
+
+    fn run(path: &[QuotaOp]) -> Option<String> {
+        let mut k = kernel(1);
+        let owners = [process(&mut k), process(&mut k)];
+        let targets = owners.map(|owner| k.create_object(owner, SignalSpec::new(SignalMode::Consume, 1)).unwrap());
+        drain(&mut k);
+        let mut made: [Vec<TimerId>; 2] = [Vec::new(), Vec::new()];
+        // 実装に無い、モデルの中だけの履歴: 割り当てを最後に設定したときの数。
+        let mut floor = [0u32; 2];
+        let charged = |k: &Kernel, at: usize| k.processes.get(owners[at]).unwrap().charged.timers;
+        for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
+            let accepted = match *op {
+                QuotaOp::Create(at) => {
+                    charged(&k, at) < MAX_TIMERS
+                        && match k.create_timer(owners[at], targets[at]) {
+                            Ok(timer) => {
+                                made[at].push(timer);
+                                true
+                            }
+                            Err(Error::Exhausted(Resource::Timers)) => false,
+                            Err(other) => panic!("タイマを作る操作が {other:?} で失敗した"),
+                        }
+                }
+                QuotaOp::Drop(at) => made[at].last().is_some_and(|timer| taken(k.drop_timer(*timer))) && made[at].pop().is_some(),
+                QuotaOp::Set(at, quota) => {
+                    let now = k.quota(owners[at]).unwrap().with_timers(quota);
+                    k.set_quota(owners[at], now).unwrap();
+                    floor[at] = charged(&k, at);
+                    true
+                }
+            };
+            if !accepted {
+                assert!(last, "受け付けたはずの操作を、やり直したら受け付けなかった: {path:?}");
+                return None;
+            }
+            assert_eq!(drain(&mut k), [], "タイマを作り、破棄し、割り当てを変える操作は Effect を出さない");
+        }
+        k.audit().unwrap();
+        let per_process = |cells: [String; 2]| format!("(P :> {} @@ Q :> {})", cells[0], cells[1]);
+        let counts = [charged(&k, 0), charged(&k, 1)];
+        assert_eq!(counts.map(|count| usize::try_from(count).unwrap()), [made[0].len(), made[1].len()]);
+        let quotas = owners.map(|owner| k.quota(owner).unwrap().timers().min(MAX_QUOTA));
+        Some(state_text(vec![
+            format!("count = {}", per_process(counts.map(|count| count.to_string()))),
+            format!("quota = {}", per_process(quotas.map(|quota| quota.to_string()))),
+            format!("floor = {}", per_process(floor.map(|floor| floor.to_string()))),
+            // 実装は割り当てを超えて増やさず、既にあるものを取り上げない。そうすれば、モデルに無い状態か遷移として落ちる。
+            format!("overrun = {}", truth(false)),
+            format!("taken = {}", truth(false)),
+        ]))
+    }
+}
+
+/// tla/Quota.tla の状態と遷移は、`Kernel` のタイマの割り当ての動きそのものである。
+#[test]
+fn the_quota_model_and_the_kernel_take_the_same_steps() {
+    conform::<Quotas>();
 }
 
 #[test]
