@@ -129,7 +129,7 @@ const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
 /// 書き換えるメソッド (`&mut self`) の全てを Kani の集合に入れる型。席の勘定と Effect のキュー (台帳 FX-1)。
 const KANI_OWNERS: [&str; 2] = ["Seats", "Effects"];
 /// Kani の集合の大きさの下限。集合から関数を外すには、この値を下げる変更が要る (黙って外せない)。
-const KANI_SET_FLOOR: usize = 34;
+const KANI_SET_FLOOR: usize = 35;
 const WORDS: &str = "crates/kome-lint/src/escape-words.txt";
 
 /// すべての規則。
@@ -963,6 +963,7 @@ pub const RULES: &[Rule] = &[
         keeps: &[
             Keep { path: TRACE_RS, needle: "        if sum != format!(\"{expected:016x}\") {", why: "行ごとに照合値を、書いたときの綴りのまま比べる (数として読むと大文字や符号の書き換えが通る)", broken: "        if sum.len() != 16 || u64::from_str_radix(sum, 16).ok() != Some(expected) {" },
             Keep { path: TRACE_RS, needle: "        \"< effects={} ready={} running={} now={} alive={}/{}/{}/{}/{}/{}/{} {result:?}\",", why: "返答の行に、状態のあらましと返答を入れる", broken: "        \"< effects={} ready={} running={} now={} alive={}/{}/{}/{}/{}/{}/{}\"," },
+            Keep { path: TRACE_TESTS_RS, needle: "    fn arbitrary_sealed_input_lines_never_panic(", why: "照合値の通った任意の入力の行を読んでも再生が落ちない (自前レビュー 282563c §R7)", broken: "    fn sealed_lines(" },
             Keep { path: TRACE_RS, needle: "            None => self.out.line(&format!(\"? {input:?}\")),", why: "再生できない入力も、記録には残す", broken: "            None => {}" },
             Keep { path: TRACE_DIFF_RS, needle: "    let old = kome_trace::contents(left).ok_or(Unreadable::Left)?;\n    let new = kome_trace::contents(right).ok_or(Unreadable::Right)?;", why: "二つの記録は照合値を外した内容で揃える (照合値は一度分かれると後の全ての行で違う)", broken: "    let old: Vec<&str> = left.lines().collect();\n    let new = kome_trace::contents(right).ok_or(Unreadable::Right)?;" },
         ],
@@ -1060,6 +1061,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: CONFORM_RS, needle: "            if !model.edges.contains(&(from, to)) {", why: "実装の遷移がモデルにあることを確かめる", broken: "            if false {" },
             Keep { path: CONFORM_RS, needle: "    never_taken(&model, &taken).unwrap_or_else(|why| panic!(\"{}: {why}\", D::NAME));\n", why: "モデルの遷移を実装が全て行うことを確かめる", broken: "" },
             Keep { path: TLA_SH, needle: "        dump=(-dump dot \"$graphs/$module.dot\")\n", why: "正しい設定の状態グラフを書き出す", broken: "" },
+            Keep { path: "tla/Mappings.tla", needle: "    /\\ done' = <<3, s, l, p, 0>>\n    /\\ UNCHANGED quota", why: "Mappings は最後の操作を状態に持ち、同じ行き先へ進む別の protect が、拒んだ正しい protect の遷移を埋めないようにする (自前レビュー 282563c §R8)", broken: "    /\\ done' = <<3, 0, 0, 0, 0>>\n    /\\ UNCHANGED quota" },
         ],
         breaks: &[
             |repo| repo.edit(CONFORM_RS, |text| text.replace("const NAME: &'static str = \"WaitRace\";", "const NAME: &'static str = \"WaitRaces\";")),
@@ -1559,6 +1561,29 @@ pub const RULES: &[Rule] = &[
         check: contracts,
         keeps: &[],
         breaks: &[
+            // 本体の無い trait の宣言の「変える」に、引数でない場所を挙げる。場所の確かめ (check_places) と、実装の
+            // 書き込みが宣言の「変える」に収まるかの照合の両方が見つける (自前レビュー 282563c §R5)。
+            |repo| repo.edit(BACKEND_RS, |text| text.replacen("    /// - 変える: out\n", "    /// - 変える: elsewhere\n", 1)),
+            // 篩型の仕様が無い関数に @flux を付ける (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@flux"),
+            // @caller を「前」以外に付ける (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@caller"),
+            // @type を「前」以外に付ける (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@type"),
+            // 無い Kani の証明を指す (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@kani(no_such_proof)"),
+            // 無い Verus の関数を指す (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@verus(no_such_lemma)"),
+            // 無い Lean の定理を指す (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@lean(no_such_theorem)"),
+            // 無い TLA+ の定義を指す (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@tla(Nowhere:Nothing)"),
+            // 無い不変条件を指す (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@inv(NONE-1)"),
+            // 知らない証拠の種類 (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@guess"),
+            // @frame を操作ごとの変える範囲の検査に無い関数に付ける (自前レビュー 282563c §R5: 検査器の変異試験で、この確かめを外しても壊し方が無かった)。
+            |repo| mark_the_snapshot_clause(repo, "@frame"),
             // 二つある名前の試験を、名前だけで指す (どちらが確かめるか決まらない)。
             |repo| repo.edit(HOST_RS, |text| text.replacen("@test(kome-host-std::host a_host_finished_from_the_start_lets_its_workers_go) @test(kome-host-std::loom a_host_finished_from_the_start_lets_its_workers_go)", "@test(a_host_finished_from_the_start_lets_its_workers_go)", 1)),
             // 無い試験の識別で指す (binary が違う)。
@@ -1857,6 +1882,12 @@ fn mutants_excluded(text: &str) -> Vec<&str> {
 
 /// .cargo/mutants.toml の exclude_re が、検証器だけがコンパイルする関数と、docs/mutants-equivalent.tsv に理由と
 /// 試験を書いた結果を変えない変異とをちょうど外し、それ以外を外さない。
+/// 契約の壊し方: `Kernel::instance` の「後」の条項の末尾に、証拠の印 `mark` を足す。
+fn mark_the_snapshot_clause(repo: &mut Repo, mark: &str) {
+    const CLAUSE: &str = "(復元した状態なら復元先) @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)\n";
+    repo.edit(KERNEL_RS, |text| text.replacen(CLAUSE, &CLAUSE.replace('\n', &format!(" {mark}\n")), 1));
+}
+
 fn mutants_test_modules(repo: &Repo, report: &mut Report) {
     for (path, text) in repo.all() {
         if !(path.starts_with("crates/") && path.contains("/src/") && path.ends_with(".rs")) || path.starts_with("crates/kome-lint/") {

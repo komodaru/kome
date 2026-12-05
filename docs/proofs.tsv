@@ -27,3 +27,4 @@ the_lending_order_is_a_strict_total_order	-	三つの席の優先度 (u8) と実
 a_code_page_is_the_one_granule_that_holds_the_byte	-	粒度は 2 から 2^63 の全ての 2 の冪、位置は u64 の全ての値
 a_tlb_entry_of_u32_hits_exactly_its_page	-	頁の大きさは 2 から 2^63 の全ての 2 の冪、アドレスと位置は u64 の全ての値 (頁の先頭の番地と頁の全体の位置が u32 に収まる項目)、許可は 4 通り
 a_tlb_entry_of_u64_hits_exactly_its_page	-	頁の大きさは 2 から 2^63 の全ての 2 の冪、アドレスと位置は u64 の全ての値 (頁の全体の位置が u64 に収まる項目)、許可は 4 通り
+a_wait_is_decided_by_the_counts_alone	5	小さな上限での証明。前提: 対象は 3 つまで。その全ての長さと、数は u64 の全ての値、成立の条件は両方

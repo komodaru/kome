@@ -67,3 +67,7 @@ QuotaRefuseShrink.cfg	Quota	ShrinkAllowed
 QuotaTakeAway.cfg	Quota	KeptWhenLowered
 QuotaSharedQuota.cfg	Quota	OthersUntouched
 QuotaReach.cfg	Quota	ReachLowered
+Mappings.cfg	Mappings	ok
+MappingsCountSplits.cfg	Mappings	AdmittedByResult
+MappingsMergeBeyond.cfg	Mappings	KeptBeyond
+MappingsUnmapNoSplit.cfg	Mappings	NoGrowthPastQuota

@@ -1643,6 +1643,137 @@ fn the_quota_model_and_the_kernel_take_the_same_steps() {
     conform::<Quotas>();
 }
 
+// ---- Mappings ----
+
+/// tla/Mappings.cfg の Pages と MaxQuota。モデルの MaxQuota は「割り当てなし」も表す (数が Pages を超えないので、
+/// それ以上の割り当てと区別が付かない)。
+const MAP_PAGES: u64 = 3;
+const MAP_QUOTA: u32 = 3;
+
+#[derive(Clone, Copy, Debug)]
+enum MapOp {
+    /// 頁 `.0` から `.1` までへ置く。見せ方 `.2` (0 は予約だけ、1 と 2 は実体の頁 = アドレスの頁 + 見せ方 - 1)、権限 `.3`。
+    Map(u64, u64, u64, u8),
+    /// 頁 `.0` から `.1` までを外す。
+    Unmap(u64, u64),
+    /// 頁 `.0` から `.1` までの権限を `.2` にする。
+    Protect(u64, u64, u8),
+    /// マッピングの数の割り当てを設定する。
+    Set(u32),
+}
+
+/// モデルの権限の番号 (0 なし、1 読む、2 読み書き)。
+fn map_prot(number: u8) -> Prot {
+    match number {
+        0 => Prot::NONE,
+        1 => Prot::READ,
+        2 => Prot::READ_WRITE,
+        other => panic!("モデルに無い権限 {other}"),
+    }
+}
+
+fn map_prot_number(prot: Prot) -> u8 {
+    [Prot::NONE, Prot::READ, Prot::READ_WRITE].iter().position(|known| *known == prot).and_then(|at| u8::try_from(at).ok()).unwrap_or_else(|| panic!("モデルに無い権限 {prot:?}"))
+}
+
+fn page_range(first: u64, last: u64) -> GuestRange {
+    let pages = last.checked_sub(first).and_then(|span| span.checked_add(1)).unwrap();
+    GuestRange::new(GuestAddr::new(first.checked_mul(PAGE).unwrap()), pages.checked_mul(PAGE).unwrap()).unwrap()
+}
+
+struct Mappings;
+
+impl Driven for Mappings {
+    type Op = MapOp;
+    const NAME: &'static str = "Mappings";
+
+    fn ops() -> Vec<MapOp> {
+        let ranges: Vec<(u64, u64)> = (0..MAP_PAGES).flat_map(|first| (first..MAP_PAGES).map(move |last| (first, last))).collect();
+        let mut ops = Vec::new();
+        for &(first, last) in &ranges {
+            for source in 0..3 {
+                ops.extend([1, 2].map(|prot| MapOp::Map(first, last, source, prot)));
+            }
+            ops.push(MapOp::Unmap(first, last));
+            ops.extend([1, 2].map(|prot| MapOp::Protect(first, last, prot)));
+        }
+        ops.extend((0..=MAP_QUOTA).map(MapOp::Set));
+        ops
+    }
+
+    fn run(path: &[MapOp]) -> Option<String> {
+        let mut k = kernel(1);
+        let p = process(&mut k);
+        // 実体は、見せ方 2 で最後の頁まで見せられる長さ。
+        let backing = k.create_backing(p, (MAP_PAGES + 1) * PAGE).unwrap();
+        drain(&mut k);
+        // 最後に行った操作 (モデルの done)。
+        let done = match path.last() {
+            None => [0; 5],
+            Some(MapOp::Map(first, end, source, prot)) => [1, *first, *end, *source, u64::from(*prot)],
+            Some(MapOp::Unmap(first, end)) => [2, *first, *end, 0, 0],
+            Some(MapOp::Protect(first, end, prot)) => [3, *first, *end, u64::from(*prot), 0],
+            Some(MapOp::Set(quota)) => [4, u64::from(*quota), 0, 0, 0],
+        };
+        for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
+            let result = match *op {
+                MapOp::Map(first, end, source, prot) => {
+                    let source = match source {
+                        0 => MapSource::Reserved,
+                        shift => MapSource::Backing { backing, offset: BackingOffset::new(first.checked_add(shift).and_then(|page| page.checked_sub(1)).and_then(|page| page.checked_mul(PAGE)).unwrap()) },
+                    };
+                    k.map(p, page_range(first, end), source, map_prot(prot)).map(|_| ())
+                }
+                MapOp::Unmap(first, end) => k.unmap(p, page_range(first, end)).map(|_| ()),
+                MapOp::Protect(first, end, prot) => k.protect(p, page_range(first, end), map_prot(prot)).map(|_| ()),
+                MapOp::Set(quota) => {
+                    let now = k.quota(p).unwrap().with_mappings(quota);
+                    k.set_quota(p, now).map(|_| ())
+                }
+            };
+            let accepted = match result {
+                Ok(()) => true,
+                Err(Error::Exhausted(Resource::Mappings) | Error::Refused(Refusal::Overlap | Refusal::NotMapped | Refusal::NotBacked)) => false,
+                Err(other) => panic!("{op:?} が {other:?} で失敗した"),
+            };
+            if !accepted {
+                assert!(last, "受け付けたはずの操作を、やり直したら受け付けなかった: {path:?}");
+                return None;
+            }
+            assert_eq!(drain(&mut k), [], "スレッドの無いプロセスのマッピングの操作は Effect を出さない");
+        }
+        k.audit().unwrap();
+        let space = &k.processes.get(p).unwrap().space;
+        let maps: Vec<String> = space
+            .maps
+            .iter()
+            .map(|mapping| {
+                let (first, end) = (mapping.start / PAGE, mapping.last / PAGE);
+                let source = match mapping.source {
+                    MapSource::Reserved => 0,
+                    MapSource::Backing { offset, .. } => (offset.get() / PAGE).checked_add(1).and_then(|page| page.checked_sub(first)).unwrap(),
+                };
+                format!("<<{first}, {end}, {}, {source}>>", map_prot_number(mapping.prot))
+            })
+            .collect();
+        let quota = k.quota(p).unwrap().mappings().min(MAP_QUOTA);
+        Some(state_text(vec![
+            format!("maps = <<{}>>", maps.join(", ")),
+            format!("quota = {quota}"),
+            // 実装は割り当てを超えて増やさず、範囲とその両隣の外をまとめない。そうすれば、モデルに無い状態か遷移として落ちる。
+            format!("overrun = {}", truth(false)),
+            format!("stray = {}", truth(false)),
+            format!("done = <<{}>>", done.map(|value| value.to_string()).join(", ")),
+        ]))
+    }
+}
+
+/// tla/Mappings.tla の状態と遷移は、`Kernel` のマッピングの数と割り当ての動きそのものである (自前レビュー 282563c §R8)。
+#[test]
+fn the_mapping_model_and_the_kernel_take_the_same_steps() {
+    conform::<Mappings>();
+}
+
 #[test]
 fn a_dumped_graph_is_read_with_its_variables_in_name_order() {
     let text = "strict digraph DiskGraph {\n\

@@ -49,6 +49,9 @@ mod flow;
 mod read;
 mod walk;
 
+#[cfg(test)]
+mod tests;
+
 pub use cfg::{Holds, holds_outside_tests};
 pub use check::{check_all, facts};
 

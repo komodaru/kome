@@ -19,7 +19,13 @@ fn the_repository_is_clean() {
 #[test]
 fn every_rule_detects_each_of_its_breakages() {
     let clean = repo();
+    // KOME_LINT_RULES (コンマ区切りの規則の名前) があれば、その規則だけを確かめる。検査器 (kome-contract) の変異試験が、
+    // 契約の規則の壊し方だけを数分の一の時間で流すため (自前レビュー 282563c §R5)。CI は設定しない (全ての規則)。
+    let only = std::env::var("KOME_LINT_RULES").ok();
     for rule in RULES {
+        if only.as_deref().is_some_and(|only| !only.split(',').any(|id| id == rule.id)) {
+            continue;
+        }
         assert!(!rule.breaks.is_empty() || !rule.keeps.is_empty(), "{}: 壊し方が一つも無い規則は、検出できるか分からない", rule.id);
         let detects = |at: usize, breakage: &dyn Fn(&mut Repo)| {
             let mut broken = clean.clone();

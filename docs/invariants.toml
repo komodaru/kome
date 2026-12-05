@@ -183,12 +183,15 @@ tests = [
     "crates/kome-testkit/tests/sim.rs::every_property_holds_for_any_operation_sequence",
     "crates/kome-testkit/tests/sim.rs::the_generator_reaches_a_wait_for_all_on_a_channel",
 ]
-proofs = []
+proofs = [
+    "a_wait_is_decided_by_the_counts_alone",
+]
 models = [
     "WaitRace:OneOutcome",
     "WaitRace:AllOrNothing",
     "ChannelWait:Truthful",
 ]
+proved = "成立の判定 (wait::decide) について、対象 3 つまでの全ての数と両方の成立の条件 (小さな上限での証明。前提: 対象は 3 つまで)。判定に渡す数を Kernel が対象から正しく読むこと、消費と待機の列の扱いは示していない (試験と TLA+ の突き合わせが見る)。"
 modelled = "WaitRace は 3 スレッド・2 資源・資源ごとの通知 2 回までの全ての順序で、待機の開始・通知・登録順の評価・期限の競合を調べる。ChannelWait は、一つの操作で二つの通知が同時に変わる通信路について、確定した結果がその操作の後の通知で成り立っていることを調べる (二つの通知を書き終える前に判定する変種では反例が出る)。調べるのは設計であり、Rust のコードではない。"
 tied = "成立の判定と消費の表 WaitTable は Kernel::wait を実際に動かして生成し、試験 the_tla_wait_table_is_the_kernel が一致を確かめる。待機の列の扱い (登録順の評価、期限) を含む状態と遷移の全体は、scripts/ci/tla.sh が TLC の状態グラフと実際の Kernel の動きを突き合わせて、過不足なく一致することを確かめる (crates/kome/src/conform.rs、docs/tla-conformance.md)。中断はモデルに無い。"
 tested = "結果が一度だけ確定すること、「すべて」が一括で消費することが実装で成り立つことは、audit の数え直し、tests の試験、決定的シミュレーションが見る。決定的シミュレーションは、確定した結果ごとに、待機の条件・期限と、カーネルの数を読まずに分かる対象の状態 (数えている資源と通信路のモデル) から、その結果が成り立ち得たかを確かめる (最後の状態の比較では、途中で出した誤った結果が見えない)。中断とスレッドの終了による確定はモデルに無く、試験だけが見る。"
@@ -488,10 +491,13 @@ models = [
     "Quota:KeptWhenLowered",
     "Quota:ShrinkAllowed",
     "Quota:OthersUntouched",
+    "Mappings:NoGrowthPastQuota",
+    "Mappings:AdmittedByResult",
+    "Mappings:KeptBeyond",
 ]
 proved = "Ceiling::refuses が、増やす操作で後の数が上限を超えるときだけ真になることを、u64 の全ての値で示す。前提は無い。各操作が正しい前後の数で呼ぶことは示していない (試験、決定的シミュレーションの受理条件のモデル、TLA+ の Quota との突き合わせが見る)。"
-modelled = "Quota は、プロセス二つのタイマの数 (3 まで) と割り当て (0 から 3、3 は割り当てなしも表す) について、作成・破棄・割り当ての設定の全ての順序を調べる。調べるのは設計であり、Rust のコードではない。"
-tied = "生成した表は使わない。状態と遷移の全体を、scripts/ci/tla.sh が TLC の状態グラフと実際の Kernel の動きを突き合わせて、過不足なく一致することを確かめる (crates/kome/src/conform.rs、docs/tla-conformance.md)。突き合わせるのはタイマの割り当て (Quota::timers と Charged::timers) で、他の量の割り当ては同じ Ceiling::admit を通る。"
-tested = "タイマ以外の量 (スレッド、I/O、保持、マッピング、バイト数) と、状態全体の上限との組み合わせは、tests の試験と、決定的シミュレーションの受理条件のモデル (割り当てに収まる操作を拒まず、超える操作を受け付けない) が見る。"
+modelled = "Quota は、プロセス二つのタイマの数 (3 まで) と割り当て (0 から 3、3 は割り当てなしも表す) について、作成・破棄・割り当ての設定の全ての順序を調べる。Mappings は、3 頁の空間のマッピングの列と数の割り当てについて、map・unmap・protect (分割とまとめを含む) と割り当ての設定の全ての順序を調べ、判定が変更の後に残る数でされることと、protect が範囲とその両隣の外をまとめないことを確かめる (自前レビュー 282563c §R8)。調べるのは設計であり、Rust のコードではない。"
+tied = "生成した表は使わない。状態と遷移の全体を、scripts/ci/tla.sh が TLC の状態グラフと実際の Kernel の動きを突き合わせて、過不足なく一致することを確かめる (crates/kome/src/conform.rs、docs/tla-conformance.md)。突き合わせるのはタイマの割り当て (Quota::timers と Charged::timers) と、マッピングの数の割り当て (Quota::mappings と Space::maps)。他の量の割り当ては同じ Ceiling::admit を通る。"
+tested = "タイマとマッピングの数以外の量 (スレッド、I/O、保持、バイト数) と、状態全体の上限との組み合わせは、tests の試験と、決定的シミュレーションの受理条件のモデル (割り当てに収まる操作を拒まず、超える操作を受け付けない) が見る。"
 scope = "割り当てはプロセスごとで、Limits の状態全体の上限との小さい方が効く。種類ごとに別に掛かり、合計には掛からない。固定 (待機・タイマ・I/O・終了の通知) は保持の割り当てに数えない。"
 

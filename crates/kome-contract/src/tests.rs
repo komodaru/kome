@@ -1,0 +1,219 @@
+//! 検査器そのものの試験 (自前レビュー 282563c §R5: 検査器の変異試験で、kome-lint の壊し方が通らない道が見つかった)。
+
+use super::*;
+
+#[test]
+fn marks_read_each_kind_and_argument_and_skip_a_lone_at() {
+    let found = marks("前: なし @ と @@ は印でない @test(one) @kani(two) @flux");
+    let read: Vec<(&str, &str)> = found.iter().map(|mark| (mark.kind.as_str(), mark.arg.as_str())).collect();
+    assert_eq!(read, [("test", "one"), ("kani", "two"), ("flux", "")]);
+}
+
+#[test]
+fn facts_name_the_function_its_writes_and_its_late_exits() {
+    let source = "pub struct S { a: u32, b: u32 }\n\
+        impl S {\n\
+        \x20   pub fn set(&mut self, to: u32) -> Result<(), ()> {\n\
+        \x20       self.a = to;\n\
+        \x20       if to == 0 {\n\
+        \x20           return Err(());\n\
+        \x20       }\n\
+        \x20       Ok(())\n\
+        \x20   }\n\
+        }\n";
+    let facts = facts(&[("src/s.rs", source)], "src/s.rs");
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    let line = &facts[0];
+    assert!(line.starts_with("src/s.rs:3 S::set [公開] result=true option=false 変える=[self.a] "), "{line}");
+    assert!(line.contains(" 書いた後に抜ける=[6]") && line.ends_with(" 契約=false"), "{line}");
+}
+
+/// 本体の形ごとに、読んだ「変える」と「書いた後に抜ける」行を確かめる。`body` は `S::run(&mut self, to: u32)` の本体。
+fn facts_of(body: &str) -> (String, String) {
+    let source = format!("pub struct S {{ a: u32, b: u32 }}\nimpl S {{\n    pub fn run(&mut self, to: u32) -> Result<(), ()> {{\n{body}\n        Ok(())\n    }}\n}}\n");
+    let facts = facts(&[("src/s.rs", source.as_str())], "src/s.rs");
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    let line = &facts[0];
+    let field = |name: &str| line.split(&format!(" {name}=[")).nth(1).and_then(|rest| rest.split(']').next()).unwrap_or("?").to_owned();
+    (field("変える"), field("書いた後に抜ける"))
+}
+
+#[test]
+fn facts_follow_loops_tuples_and_blocks() {
+    // 本体は 4 行目から。
+    let cases = [
+        // 書き込みは本体の中だけ。条件が偽で始まっても、二周めの後は書いたかもしれない。
+        ("        let mut n = to;\n        while n > 0 { self.a = n; n -= 1; }\n        if to == 3 { return Err(()); }", "self.a", "6"),
+        // 組への代入は、組の各々の根への書き込み。
+        ("        (self.a, self.b) = (to, to);\n        if to == 3 { return Err(()); }", "self.a, self.b", "5"),
+        // 非同期のブロックの中の書き込みも数える。
+        ("        let _ = async { self.a = to; };\n        if to == 3 { return Err(()); }", "self.a", "5"),
+        // 書く前に抜けるだけなら、書いた後に抜ける所は無い。
+        ("        if to == 3 { return Err(()); }\n        self.b = to;", "self.b", ""),
+    ];
+    for (body, writes, late) in cases {
+        assert_eq!(facts_of(body), (writes.to_owned(), late.to_owned()), "{body}");
+    }
+}
+
+/// 試験用の小さなリポジトリ: 一つのファイルだけを持つ。
+struct One(&'static str, String);
+
+impl Source for One {
+    fn files(&self) -> Vec<(&str, &str)> {
+        vec![(self.0, self.1.as_str())]
+    }
+    fn text(&self, path: &str) -> &str {
+        if path == self.0 { &self.1 } else { "" }
+    }
+}
+
+/// 見つけた違反の文を集める。
+struct Collect(Vec<String>);
+
+impl Sink for Collect {
+    fn finding(&mut self, path: &str, line: usize, message: String) {
+        self.0.push(format!("{path}:{line}: {message}"));
+    }
+}
+
+/// `source` を、`K` に「不変」を求める設定で確かめた違反。
+fn findings_with_k_owning_invariants(source: String) -> Vec<String> {
+    let repo = One("src/k.rs", source);
+    let methods = BTreeSet::new();
+    let setting = Setting {
+        ledger: "",
+        verus: "",
+        demands: Demands { invariant_owners: &["K"], ordered_owners: &[] },
+        frames: Frames { owner: "K", methods: &methods },
+        library: &[],
+    };
+    let mut found = Collect(Vec::new());
+    check_all(&repo, &repo.files(), &setting, &mut found);
+    found.0
+}
+
+#[test]
+fn an_invariant_clause_is_demanded_only_of_owner_methods_that_write_the_owner() {
+    let method = |ty: &str, receiver: &str, body: &str, frame: &str| {
+        format!("    /// 名前。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: なし\n    /// - 変える: {frame}\n    pub fn run({receiver}) {{ {body} }}\n").replace("run", &format!("run_{}", ty.to_lowercase()))
+    };
+    let source = format!(
+        "pub struct K {{ a: u32 }}\npub struct S {{ a: u32 }}\nimpl K {{\n{}{}{}}}\nimpl S {{\n{}}}\n",
+        method("K", "&self", "let _ = self.a;", "なし"),
+        method("Kw", "&mut self", "self.a = 1;", "self.a"),
+        method("Kr", "&mut self", "let _ = self.a;", "なし"),
+        method("S", "&mut self", "self.a = 1;", "self.a"),
+    );
+    let found = findings_with_k_owning_invariants(source);
+    let invariant: Vec<&String> = found.iter().filter(|line| line.contains("不変")).collect();
+    // `K` を書く `&mut self` のメソッドだけが「不変」を求められる。読むだけのメソッド (`&mut self` で受けても) と、`K` でない型のメソッドは求められない。
+    assert_eq!(invariant.len(), 1, "{found:#?}");
+    assert!(invariant[0].contains("K::run_kw"), "{found:#?}");
+}
+
+#[test]
+fn a_call_to_a_method_without_a_frame_clause_writes_its_receiver() {
+    let source = "pub struct S { a: u32 }\n\
+        impl S {\n\
+        \x20   /// 書く。\n\
+        \x20   ///\n\
+        \x20   /// # 契約\n\
+        \x20   /// - 前: なし\n\
+        \x20   /// - 後: なし\n\
+        \x20   fn helper(&mut self) { self.a = 1; }\n\
+        \x20   /// 呼ぶ。\n\
+        \x20   ///\n\
+        \x20   /// # 契約\n\
+        \x20   /// - 前: なし\n\
+        \x20   /// - 後: なし\n\
+        \x20   /// - 変える: なし\n\
+        \x20   pub fn run(&mut self) { self.helper(); }\n\
+        }\n";
+    let found = findings_with_k_owning_invariants(source.to_owned());
+    // 「変える」の無い `&mut self` のメソッドを呼べば、受け手の全体が変わりうる。
+    assert!(found.iter().any(|line| line.contains("S::run") && line.contains("self")), "{found:#?}");
+}
+
+/// `files` を読み、`path` の関数 `name` の推定した「変える」。
+fn inferred_frame(files: &[(&str, &str)], path: &str, name: &str) -> String {
+    let facts = facts(files, path);
+    let line = facts.iter().find(|line| line.contains(&format!("::{name} ")) || line.contains(&format!(" {name} "))).unwrap_or_else(|| panic!("{name} が無い: {facts:#?}"));
+    line.split(" 変える=[").nth(1).and_then(|rest| rest.split(']').next()).unwrap_or("?").to_owned()
+}
+
+#[test]
+fn opening_for_writing_and_writing_an_open_file_change_the_outside_files() {
+    let source = "use std::io::Write;\n\
+        pub struct H { a: u32 }\n\
+        impl H {\n\
+        \x20   pub fn by_options(&self) { let opener = std::fs::OpenOptions::new(); let _ = opener.open(\"x\"); }\n\
+        \x20   pub fn by_handle(&self) { if let Ok(mut file) = std::fs::File::create(\"x\") { let _ = file.write_all(b\"a\"); } }\n\
+        \x20   pub fn only_reads(&self) { let _ = std::fs::File::open(\"x\"); }\n\
+        }\n";
+    let files = [("src/h.rs", source)];
+    assert_eq!(inferred_frame(&files, "src/h.rs", "by_options"), crate::OUTSIDE_FILES);
+    assert_eq!(inferred_frame(&files, "src/h.rs", "by_handle"), crate::OUTSIDE_FILES);
+    assert_eq!(inferred_frame(&files, "src/h.rs", "only_reads"), "");
+}
+
+#[test]
+fn a_call_to_a_function_without_a_frame_clause_writes_what_it_borrows_mutably() {
+    let source = "pub struct S { a: u32 }\n\
+        /// 書く。\n\
+        ///\n\
+        /// # 契約\n\
+        /// - 前: なし\n\
+        /// - 後: なし\n\
+        fn bump(s: &mut S) { s.a = 1; }\n\
+        impl S {\n\
+        \x20   /// 呼ぶ。\n\
+        \x20   ///\n\
+        \x20   /// # 契約\n\
+        \x20   /// - 前: なし\n\
+        \x20   /// - 後: なし\n\
+        \x20   /// - 変える: なし\n\
+        \x20   pub fn run(&mut self) { bump(self); }\n\
+        }\n";
+    let found = findings_with_k_owning_invariants(source.to_owned());
+    assert!(found.iter().any(|line| line.contains("S::run") && line.contains("self")), "{found:#?}");
+}
+
+#[test]
+fn methods_are_found_through_field_types_other_files_and_macros() {
+    let inner = "pub struct In { v: u32 }\n\
+        impl In {\n\
+        \x20   pub fn peek(&self) -> u32 { self.v }\n\
+        }\n\
+        pub struct Other { w: u32 }\n\
+        impl Other {\n\
+        \x20   pub fn peek(&mut self) -> u32 { self.w += 1; self.w }\n\
+        }\n\
+        pub fn reset_far(s: &mut crate::s::S) { s.b = 0; }\n\
+        macro_rules! counter { ($name:ident) => { pub struct Meter { n: u32 } impl Meter { pub fn $name(&mut self) { self.n += 1; } } }; }\n\
+        counter!(tick);\n\
+        macro_rules! gauge { ($name:ident) => { pub struct Gauge { n: u32 } impl Gauge { pub fn $name(&self) -> u32 { self.n } } }; }\n\
+        gauge!(level);\n";
+    let outer = "pub struct S { inner: In, b: u32, m: Meter, g: Gauge, list: Vec<In> }\n\
+        impl S {\n\
+        \x20   pub fn looks(&mut self) -> u32 { self.inner.peek() }\n\
+        \x20   pub fn looks_into(&mut self) -> u32 { self.list[0].peek() }\n\
+        \x20   fn inner_mut(&mut self) -> &mut In { &mut self.inner }\n\
+        \x20   pub fn looks_through(&mut self) -> u32 { self.inner_mut().peek() }\n\
+        \x20   pub fn resets(&mut self) { reset_far(self); }\n\
+        \x20   pub fn ticks(&mut self) { self.m.tick(); }\n\
+        \x20   pub fn levels(&mut self) -> u32 { self.g.level() }\n\
+        }\n";
+    let files = [("src/in.rs", inner), ("src/s.rs", outer)];
+    // 共有の参照で受けるメソッドを、欄の型から見つける (同じ名前の `&mut self` のメソッドが別の型にある)。見つからなければ、欄を変えうるとみなす。
+    assert_eq!(inferred_frame(&files, "src/s.rs", "looks"), "");
+    // 添字の要素の型は入れ物の型から、貸す関数の結果の型は貸す先の型から読む。
+    assert_eq!(inferred_frame(&files, "src/s.rs", "looks_into"), "");
+    assert_eq!(inferred_frame(&files, "src/s.rs", "looks_through"), "");
+    // 別のファイルに一つだけある関数を、名前で見つける。
+    assert_eq!(inferred_frame(&files, "src/s.rs", "resets"), "self.b");
+    // マクロが作る `&mut self` のメソッドは受け手を変えうる。
+    assert_eq!(inferred_frame(&files, "src/s.rs", "ticks"), "self.m");
+    // `&mut self` を一つも書かないマクロが作る型のメソッドは、受け手を変えない。
+    assert_eq!(inferred_frame(&files, "src/s.rs", "levels"), "");
+}

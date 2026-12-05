@@ -14,7 +14,7 @@ use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ThreadId};
 use crate::due::Booking;
 use crate::kernel::{Due, Kernel};
-use crate::object::{SignalMode, Sweep};
+use crate::object::{Object, SignalMode, Sweep};
 use crate::store::{List, TryClone};
 use crate::thread::Run;
 use crate::time::Deadline;
@@ -218,20 +218,8 @@ impl Kernel {
     /// - 拒む: 対象が無ければ `Broken(WaitOnce)`
     /// - 後: 「どれか一つ」なら数が 1 以上の最初の対象の位置、「すべて」なら対象が一つ以上あり全ての数が 1 以上のとき `AllSignaled`。成立していなければ `None` @test(wait_all_takes_everything_at_once_or_nothing) @test(a_pure_sleep_ends_only_by_time)
     pub(crate) fn evaluate(&self, targets: &[ObjectId], mode: WaitMode) -> Result<Option<WaitOutcome>, Error> {
-        let mut first = None;
-        let mut all = !targets.is_empty();
-        for (index, target) in (0u32..=u32::MAX).zip(targets) {
-            let object = self.objects.get(*target).ok_or(Error::Broken(Invariant::WaitOnce))?;
-            if object.count() == 0 {
-                all = false;
-            } else if first.is_none() {
-                first = Some(index);
-            }
-        }
-        Ok(match mode {
-            WaitMode::Any => first.map(|index| WaitOutcome::Signaled { index }),
-            WaitMode::All => all.then_some(WaitOutcome::AllSignaled),
-        })
+        let counts = targets.iter().map(|target| self.objects.get(*target).map(Object::count).ok_or(Error::Broken(Invariant::WaitOnce)));
+        decide(mode, counts)
     }
 
     /// 数が 0 の対象の数。
@@ -521,4 +509,30 @@ impl Kernel {
         }
         Ok(())
     }
+}
+
+/// 対象の数の並び `counts` (対象の順) から、待機が成立しているかを決める。Kernel の状態を見ない純粋な判定で、
+/// Kani が対象 3 つまでの全ての数について確かめる (自前レビュー 282563c §R6: WAIT-1 に証明が一つも無かった)。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: `counts` が失敗を出せば、その失敗
+/// - 後: 「どれか一つ」なら数が 1 以上の最初の対象の位置、「すべて」なら対象が一つ以上あり全ての数が 1 以上のとき `AllSignaled`。成立していなければ `None` @kani(a_wait_is_decided_by_the_counts_alone) @test(wait_all_takes_everything_at_once_or_nothing)
+#[inline(always)]
+pub(crate) fn decide(mode: WaitMode, counts: impl IntoIterator<Item = Result<u64, Error>>) -> Result<Option<WaitOutcome>, Error> {
+    let mut first = None;
+    let mut all = true;
+    let mut any_target = false;
+    for (index, count) in (0u32..=u32::MAX).zip(counts) {
+        any_target = true;
+        if count? == 0 {
+            all = false;
+        } else if first.is_none() {
+            first = Some(index);
+        }
+    }
+    Ok(match mode {
+        WaitMode::Any => first.map(|index| WaitOutcome::Signaled { index }),
+        WaitMode::All => (any_target && all).then_some(WaitOutcome::AllSignaled),
+    })
 }

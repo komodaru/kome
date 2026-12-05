@@ -222,6 +222,14 @@ fn seeded(seed: u64, len: usize) -> Vec<(u64, u64, u64, u64)> {
 }
 
 /// 内容の列から、照合値を付け直した記録を作る。
+/// 任意の入力の行に使う語: 操作と値の名前、名前の番号 (あるもの、無いもの、壊れたもの)、境の数、知らない語。
+const WORDS: [&str; 44] = [
+    "CreateProcess", "CreateThread", "CreateObject", "CreateBacking", "CreateTimer", "CreateChannel", "Map", "Unmap", "Protect",
+    "Signal", "Wait", "ArmTimer", "Send", "Receive", "Grant", "Relinquish", "IssueIo", "Complete", "Advance", "SetQuota",
+    "Bits32", "Bits64", "Ready", "Suspended", "All", "Any", "Never", "Messages", "Stream", "Set", "Add", "Reserved",
+    "p0", "p9", "t0", "o0", "b0", "x0", "p", "0", "4096", "18446744073709551615", "-1", "Δ",
+];
+
 fn sealed(lines: &[String]) -> String {
     let mut sealer = Sealer::default();
     for line in lines {
@@ -296,6 +304,24 @@ proptest! {
         lines[line].push_str(" extra");
         let stopped = replay(&sealed(&lines)).map(|replayed| replayed.steps).unwrap_err();
         prop_assert!(matches!(stopped, Stopped::Malformed { line: at_line, .. } if at_line == line + 1), "{:?}", stopped);
+    }
+
+    /// 照合値を付け直した任意の入力の行 (知っている語と知らない語、名前の番号、大きな数を混ぜる) を足した記録は、
+    /// 再生しても panic せず、読めない行か不一致か再生できない入力として止まるか、最後まで再生する
+    /// (自前レビュー 282563c §R7: 照合値が合うと、読み方の全ての道に任意の語が届く。今までの試験は記録した行を
+    /// 傷つけるだけだった)。
+    #[test]
+    fn arbitrary_sealed_input_lines_never_panic(ops in ops(), extra in prop::collection::vec(prop::collection::vec(0usize..WORDS.len(), 0..7), 1..12), replies in any::<bool>()) {
+        let (text, _) = record(&ops);
+        let mut lines: Vec<String> = contents(&text).unwrap().into_iter().map(str::to_owned).collect();
+        for words in extra {
+            let line: Vec<&str> = words.iter().map(|at| WORDS[*at]).collect();
+            lines.push(format!("> {}", line.join(" ")));
+            if replies {
+                lines.push("< effects=0 ready=0 running=0 now=0 alive=0/0/0/0/0/0/0 Ok(Unit)".to_owned());
+            }
+        }
+        let _ = replay(&sealed(&lines));
     }
 
     /// 返答を書き換えた記録 (照合値は付け直す) は、その行で不一致として止まる。

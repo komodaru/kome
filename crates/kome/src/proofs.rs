@@ -13,12 +13,13 @@ use core::num::NonZeroU32;
 use crate::addr::{GuestAddr, GuestRange, PageSize};
 use crate::effect::{Effect, Effects, Seats};
 use crate::sched::RunGen;
-use crate::error::{Error, Refusal, Resource};
+use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::fast::{CodePages, TlbEntry, TlbPage, TlbWord, landing, page_base};
 use crate::id::{Arena, IoId, ThreadId, kind};
 use crate::ipc::ChannelSpec;
 use crate::io::{HostError, IoEmit, IoEvent, IoOutcome, IoState, io_step};
 use crate::mem::{MemFault, MemFaultKind};
+use crate::wait::{WaitMode, WaitOutcome};
 use crate::process::{Ceiling, ExitCode};
 use crate::runq::lent_before;
 use crate::sched::{Budget, Next, Priority, Stop, WorkerId, after_stop, stop_allowed};
@@ -651,4 +652,26 @@ fn pages_of_any_granules_overlap_exactly_when_they_share_a_byte() {
         assert!(inside(&left, shared) && inside(&right, shared));
     }
     assert!(left.overlaps(&right) == right.overlaps(&left));
+}
+
+/// 待機の成立の判定 (台帳 WAIT-1)。対象 3 つまでの全ての数と、どちらの成立の条件についても、「どれか一つ」は数が
+/// 1 以上の最初の対象の位置、「すべて」は対象が一つ以上あり全ての数が 1 以上のときだけ成立する。
+#[kani::proof]
+#[kani::unwind(5)]
+fn a_wait_is_decided_by_the_counts_alone() {
+    let counts: [u64; 3] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 3);
+    let mode = if kani::any() { WaitMode::Any } else { WaitMode::All };
+    let shown = counts.get(..len).unwrap_or(&[]);
+    let decided = crate::wait::decide(mode, shown.iter().map(|count| Ok(*count)));
+    let first = shown.iter().position(|count| *count != 0);
+    let expected = match mode {
+        WaitMode::Any => first.and_then(|index| u32::try_from(index).ok()).map(|index| WaitOutcome::Signaled { index }),
+        WaitMode::All => (len != 0 && shown.iter().all(|count| *count != 0)).then_some(WaitOutcome::AllSignaled),
+    };
+    assert!(decided == Ok(expected));
+    // 数を読めない対象があれば、その失敗をそのまま返す。
+    let broken = crate::wait::decide(mode, [Ok(1), Err(Error::Broken(Invariant::WaitOnce))]);
+    assert!(broken == Err(Error::Broken(Invariant::WaitOnce)));
 }
