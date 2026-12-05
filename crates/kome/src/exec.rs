@@ -157,7 +157,7 @@ struct Slot<C> {
     seat: Seat<C>,
 }
 
-/// 実行のために取り出した、一つのスレッドの文脈。複製できない。[`Contexts::save`] で戻す。
+/// 実行のために取り出した、一つのスレッドの文脈。複製できない。`Contexts::save` で戻す。
 ///
 /// [`start_run`] が取り出した文脈は、実行権と一緒に [`StartedRun`] に入る。
 #[must_use = "取り出した文脈は Contexts::save で戻さなければならない"]
@@ -366,7 +366,7 @@ impl<C> Contexts<C> {
     }
 
     /// `thread` の文脈を取り除いて返す。実行のために取り出している間は、記録だけを取り除いて
-    /// `None` を返す (後の [`Contexts::save`] は `Refused(NoContext)` になり、文脈は捨てられる)。
+    /// `None` を返す (後の `Contexts::save` は `Refused(NoContext)` になり、文脈は捨てられる)。
     ///
     /// # 契約
     /// - 前: なし
@@ -428,7 +428,7 @@ impl Ran {
 /// 始めた実行: 実行権と、その実行のために取り出した文脈の組。
 ///
 /// [`start_run`] だけが作り、[`finish_run`] がまとめて受け取る。中の二つは同じ実行のものである
-/// (文脈は、この実行権で [`Contexts::load`] したもの)。
+/// (文脈は、この実行権で `Contexts::load` したもの)。
 #[must_use = "始めた実行は finish_run で終える"]
 #[derive(Debug)]
 pub struct StartedRun<C> {

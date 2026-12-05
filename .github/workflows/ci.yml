@@ -33,6 +33,8 @@ jobs:
         run: cargo run -q --locked -p kome-lint
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: rustdoc (公開の説明が非公開の項目へ繋がない、繋ぎ先が実在する)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
   test:
     name: test

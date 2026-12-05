@@ -389,7 +389,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: メッセージの数が 0 か、流れのバイト数が 0 なら `Refused(BadChannelSpec)` (メッセージの長さの上限が 0 の列は受け付ける @test(a_channel_of_empty_messages_holds_only_their_count))。記憶域 (中身とメッセージの記録、[`ChannelSpec::sizes`]) の合計が上限を超えれば `Exhausted(ChannelBytes)` @test(the_frame_records_of_a_channel_count_against_its_limits)。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` が作った回収されていない通信路の記憶域の合計が割り当てを超えれば `Exhausted(ChannelBytes)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
+    /// - 拒む: メッセージの数が 0 か、流れのバイト数が 0 なら `Refused(BadChannelSpec)` (メッセージの長さの上限が 0 の列は受け付ける @test(a_channel_of_empty_messages_holds_only_their_count))。記憶域 (中身とメッセージの記録、`ChannelSpec::sizes`) の合計が上限を超えれば `Exhausted(ChannelBytes)` @test(the_frame_records_of_a_channel_count_against_its_limits)。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` が作った回収されていない通信路の記憶域の合計が割り当てを超えれば `Exhausted(ChannelBytes)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。保持の割り当て・表・容量・`Effect` の席が取れなければ `Exhausted(..)` @test(channels_are_bounded_by_the_limits)
     /// - 後: 空の通信路と、読めない・書ける状態の通知の資源を返す。`process` が両端を一つずつ保持する。容量はここで全て確保する @test(messages_keep_their_boundaries_and_order) @test(readers_and_writers_wait_on_the_channel)
     /// - 変える: self.channels, self.channel_bytes, self.objects, self.processes, self.effects
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame

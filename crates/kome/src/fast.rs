@@ -508,7 +508,7 @@ pub(crate) fn landing<W: TlbWord>(page: PageSize, tag: W, addend: W, addr: u64) 
 /// 実体の中の一つの頁。別名のどこから見ても同じ頁を指す。
 ///
 /// 位置は、作った [`CodePages`] (または表) の粒度の倍数で、長さはその粒度である。頁は作った時の粒度を
-/// 持ち、粒度の違う集まりは受け取らない ([`CodePages::protect`])。同じ粒度の頁どうしは、同じバイトを
+/// 持ち、粒度の違う集まりは受け取らない (`CodePages::protect`)。同じ粒度の頁どうしは、同じバイトを
 /// 含むとき、そのときだけ等しい (Kani: `a_code_page_is_the_one_granule_that_holds_the_byte`)。粒度の
 /// 違う頁どうしは、[`BackingPage::overlaps`] が同じバイトを含むかを答える。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

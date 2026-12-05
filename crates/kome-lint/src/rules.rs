@@ -455,6 +455,15 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "rustdoc-clean",
+        about: "CI が rustdoc を警告なしで作る。公開の説明が非公開の項目や無い項目へ繋ぐと、利用者の読む文書で繋ぎ先が消える (v1 前の自前レビュー: 9 か所あった)",
+        check: |_, _| {},
+        keeps: &[
+            Keep { path: CI, needle: "        run: RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps --locked\n", why: "rustdoc の警告で CI を落とす", broken: "" },
+        ],
+        breaks: &[],
+    },
+    Rule {
         id: "reference-independent",
         about: "参照モデルとの比較 (protect の境界と最終個数、運ばれる保持の数、期限を一つずつ処理する列) は、kome の名前を一つも使わないモデルから期待値を作る。製品の更新の手順と同じ誤りを検査の側が共有しない (レビュー 3c0c986 §2)",
         check: reference_independent,
