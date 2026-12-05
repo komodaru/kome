@@ -2,7 +2,7 @@
 name = "kome-noalloc"
 version = "0.0.0"
 edition = "2024"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 publish = false
 description = "kome が「確保しない」と約束した操作が、実際に確保しないことを確かめる"
 
