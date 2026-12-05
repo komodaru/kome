@@ -602,7 +602,7 @@ fn a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order() {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (seed >> 33) % bound
     };
-    for round in 0..rounds_or(200, 12) {
+    for round in 0..rounds_or(200, 6) {
         let mut k = kernel_with(Limits::DEFAULT.with_threads(64).with_workers(2));
         let (p, _) = process(&mut k);
         let consume: Vec<bool> = (0..3).map(|_| next(2) == 0).collect();
@@ -3287,7 +3287,7 @@ fn the_deadline_heap_keeps_every_booking_at_its_place() {
         state
     };
     let mut armed: Vec<Option<u64>> = vec![None; timers.len()];
-    for round in 0..rounds_or(2_000, 200) {
+    for round in 0..rounds_or(2_000, 100) {
         let pick = usize::try_from(next() % 64).unwrap();
         if next() % 3 == 0 {
             assert_eq!(ok!(k, k.disarm_timer(timers[pick])), armed[pick].is_some());
@@ -6171,7 +6171,9 @@ fn counted_rechecks_wake_exactly_like_full_rechecks() {
         seed ^= seed << 17;
         usize::try_from(seed % u64::try_from(below).unwrap()).unwrap()
     };
-    for _ in 0..rounds(40) {
+    // 一つの操作ごとに監査する (ok!)。Miri の下では 200 操作の一回に 7 分かかる (自前レビュー 282563c §R3-4: 40 回で
+    // CI の Miri が 45 分の上限を超えた)。Miri の下では一回の 15 操作にする。
+    for _ in 0..rounds_or(40, 1) {
         let mut k = kernel();
         let (p, _) = process(&mut k);
         let objects: Vec<ObjectId> = (0..6)
@@ -6188,7 +6190,7 @@ fn counted_rechecks_wake_exactly_like_full_rechecks() {
             })
             .collect();
         let mut model = Model { counts: vec![0; 6], consume: (0..6).map(|at| at % 2 == 1).collect(), queues: vec![Vec::new(); 6], waits: vec![None; 10] };
-        for _ in 0..200 {
+        for _ in 0..rounds_or(200, 15) {
             let mut woken = Vec::new();
             let who = next(threads.len());
             if model.waits[who].is_none() && next(3) != 0 {

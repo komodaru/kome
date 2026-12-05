@@ -37,3 +37,4 @@ cfg の下でしか作られない関数の変異体が weekly mutants で生き
 まとめて進めたタイマの次回の登録順で、追加の周期が無い周期タイマを登録し直したものとして並べる	model	test:a_periodic_timer_still_on_its_first_deadline_keeps_its_place_among_coasted_timers	登録順のほかの食い違い (TLA+ Timers の突き合わせが受け持つ)
 「すべて」の待機を、数が 0 の対象が無いと数えたのに成立していないまま確かめ直しが通す	model	test:a_wait_for_all_counted_as_ready_but_unsatisfied_is_an_internal_mismatch	数の食い違いそのもの (audit が受け持つ)
 週次の変異試験が時間切れだけの回も失敗し、本当の生き残りが埋もれる	lint	lint:weekly-mutants	時間切れの中の遅いだけの生き残り (時間切れの一覧を人が見る)
+入れ子の繰り返しの積が Miri の CI ジョブの 45 分を超える (外側も内側も千回に届かない)	lint	lint:miri-rounds	一回が重い試験の積み重ね (Miri の CI ジョブの時間を人が見る)
