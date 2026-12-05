@@ -26,6 +26,9 @@ const TESTS_RS: &str = "crates/kome/src/tests.rs";
 const CONTRACTS_MD: &str = "docs/contracts.md";
 const PAGES_RS: &str = "crates/kome-testkit/src/pages.rs";
 const PIPES_RS: &str = "crates/kome-testkit/src/pipes.rs";
+/// 参照モデルとの比較 (レビュー 3c0c986 §2) と、そのモデル。
+const REFERENCE_RS: &str = "crates/kome-testkit/tests/reference.rs";
+const REFERENCE_MODELS_RS: &str = "crates/kome-testkit/tests/reference_models/mod.rs";
 const IPC_RS: &str = "crates/kome/src/ipc.rs";
 const AUDIT_RS: &str = "crates/kome/src/audit.rs";
 const OBJECT_RS: &str = "crates/kome/src/object.rs";
@@ -449,6 +452,25 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace("owner.space.limbo.reserve(", "owner.space.maps.reserve(")),
             |repo| repo.append(CAPACITY, "waiters\twait\tsignal\t同じ操作"),
             |repo| repo.edit(CAPACITY, |text| text.lines().filter(|line| !line.starts_with("bytes\t")).map(|line| format!("{line}\n")).collect()),
+        ],
+    },
+    Rule {
+        id: "reference-independent",
+        about: "参照モデルとの比較 (protect の境界と最終個数、運ばれる保持の数、期限を一つずつ処理する列) は、kome の名前を一つも使わないモデルから期待値を作る。製品の更新の手順と同じ誤りを検査の側が共有しない (レビュー 3c0c986 §2)",
+        check: reference_independent,
+        keeps: &[
+            Keep { path: REFERENCE_RS, needle: "\nmod reference_models;\n", why: "比較はモデルの module から期待値を作る", broken: "\n" },
+            Keep { path: REFERENCE_RS, needle: "fn protect_matches_a_model_of_page_labels_and_boundaries() {", why: "権限の変更の後の境界と最終個数を、頁の札と境界の印のモデルと比べる", broken: "fn protect() {" },
+            Keep { path: REFERENCE_RS, needle: "fn carried_holds_match_a_model_that_tracks_them_apart() {", why: "運ばれる保持の数を、別に追跡するモデルと比べる", broken: "fn carried() {" },
+            Keep { path: REFERENCE_RS, needle: "fn deadlines_match_a_model_that_fires_one_at_a_time() {", why: "期限を、一つずつ処理するモデルと比べる", broken: "fn deadlines() {" },
+            Keep { path: REFERENCE_RS, needle: "assert_eq!(read_back(&k, p, &backings, base), expected, \"{shown}\");", why: "変更の後の配置を、モデルの答えと比べる (読み戻しどうしで比べない)", broken: "assert_eq!(read_back(&k, p, &backings, base), read_back(&k, p, &backings, base), \"{shown}\");" },
+            Keep { path: REFERENCE_RS, needle: "assert_eq!(held, model.held(who, at), \"{shown}: プロセス {who} の資源 {at} の保持\");", why: "保持の数を kome に問い合わせた値でなく、モデルの数と比べる", broken: "assert_eq!(held, held, \"{shown}: プロセス {who} の資源 {at} の保持\");" },
+            Keep { path: REFERENCE_RS, needle: "assert_eq!(woke, model.take_woken(), \"{shown}: 起きた順\");", why: "起きた順を、一つずつ処理するモデルの順と比べる", broken: "let _ = model.take_woken();" },
+        ],
+        breaks: &[
+            |repo| repo.append(REFERENCE_MODELS_RS, "pub fn judged(k: &kome::Kernel) -> u64 { k.now().nanos() }"),
+            |repo| repo.edit(REFERENCE_MODELS_RS, |text| text.replacen("use std::collections::VecDeque;", "use std::collections::VecDeque;\nuse kome::Prot;", 1)),
+            |repo| repo.remove(REFERENCE_MODELS_RS),
         ],
     },
     Rule {
@@ -3323,6 +3345,20 @@ fn independent_model(repo: &Repo, report: &mut Report) {
     for needed in ["self.check_merged(process, first, count)?;", "&& model.continues(page, PAGE)"] {
         if !repo.text(SIM_RS).contains(needed) {
             report.add(SIM_RS, 1, format!("決定的シミュレーションが、権限の変更の後に項目がまとまったことをモデルと比べていない (`{needed}`)"));
+        }
+    }
+}
+
+fn reference_independent(repo: &Repo, report: &mut Report) {
+    if !repo.has(REFERENCE_MODELS_RS) {
+        report.add(REFERENCE_MODELS_RS, 1, "参照モデルの module が無い");
+        return;
+    }
+    let Some(found) = scanned(report, REFERENCE_MODELS_RS, repo.text(REFERENCE_MODELS_RS), true) else { return };
+    // コメントの外に `kome` が一度でも出れば、モデルが kome の型か判定を借りている。
+    for (name, line) in &found.idents {
+        if name == "kome" {
+            report.add(REFERENCE_MODELS_RS, *line, "参照モデルが kome の名前を使っている。モデルは自分の表現だけで期待値を作る");
         }
     }
 }

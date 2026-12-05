@@ -46,3 +46,7 @@ cargo-mutants が試験の補助関数を変異させ、生き残りに数える
 記録の入力の行の綴りが崩れていると再生が落ちる (照合値は通っている)	model	test:arbitrary_sealed_input_lines_never_panic	語の集まりに無い綴り (語の集まりを広げて足す)
 マッピングの数の割り当てを、変更の後に残る数でなく分割だけを足した数や、まとめを範囲の外まで広げた数で判定する (§R2-1 の型)	model	test:the_mapping_model_and_the_kernel_take_the_same_steps	3 頁より広い空間でだけ起きる形 (差分試験 the_mapping_quota_is_judged_by_the_count_the_change_leaves と決定的シミュレーションが受け持つ)
 実行待ちの列と期限の列の並べ替え手順 (rise/sink/取り外しの詰め直し/作り直し) の一方だけが崩れる、または座席番号が置き場所とずれる	model	test:the_shared_heap_steps_agree_with_a_sorted_list_over_long_runs	5 項目より大きなヒープ (Kani の上限の外。試験の長い列と DST が受け持つ)
+権限の変更が計画した範囲の先まで結合し、境界と最終個数が割り当ての判定と食い違う	model	test:protect_matches_a_model_of_page_labels_and_boundaries	四頁を超える配置と、予約だけの部分を含む変更 (DST が受け持つ)
+資源を運ぶ送受信の課金が、別に追跡した保持の数と食い違う	model	test:carried_holds_match_a_model_that_tracks_them_apart	回収と ID の再利用 (寿命の試験が受け持つ)
+まとめ処理・ヒープが、期限を一つずつ処理した順序・数・起床と食い違う	model	test:deadlines_match_a_model_that_fires_one_at_a_time	周期のまとめの順の鍵のうち周期の長さ (単体試験と TLA+ Timers の conform が受け持つ)
+文書が実装より強い保証 (錠を持つ時間の上限など) を書く	lint	lint:claims-match	保証の範囲そのものの正しさ (試験 one_settle_fires_every_deadline_of_one_instant_past_the_batch などが受け持つ)
