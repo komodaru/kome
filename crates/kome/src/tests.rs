@@ -1574,6 +1574,16 @@ fn audit_detects_a_wrong_count_of_unset_targets() {
     }
 }
 
+/// 数が 0 の対象が無いと数えた「すべて」の待機が成立しなければ、確かめ直しが内部の食い違いとして止める
+/// (自前レビュー 282563c の週次の変異試験: 確かめ直しの条件を「どれか一つ」の側へ向けても、試験が落ちなかった)。
+#[test]
+fn a_wait_for_all_counted_as_ready_but_unsatisfied_is_an_internal_mismatch() {
+    let (mut k, t, [first, _]) = waiting_for_all();
+    let p = thread_mut(&mut k, t).process;
+    wait_mut(&mut k, t).unset = 0;
+    assert_eq!(k.signal(p, first, SignalOp::Set(1)).err(), Some(Error::Broken(Invariant::WaitNoLostWake)));
+}
+
 #[test]
 fn audit_detects_a_wrong_count_of_waits_for_all() {
     for wrong in [0, 2] {
@@ -4015,6 +4025,33 @@ fn coasted_timers_meet_at_an_instant_in_the_order_of_their_last_periods() {
         let mut by_seq: Vec<DueEntry> = k.due.iter().copied().collect();
         by_seq.sort_by_key(|entry| entry.seq);
         assert_eq!(by_seq.into_iter().map(|entry| entry.what).collect::<Vec<Due>>(), vec![Due::Timer(y), Due::Timer(x), Due::Timer(z)]);
+    };
+    run(true);
+    run(false);
+}
+
+#[test]
+fn a_periodic_timer_still_on_its_first_deadline_keeps_its_place_among_coasted_timers() {
+    // 自前レビュー 282563c §R3-2 (TLA+ Timers の突き合わせが見つけた形): x は時刻 2 から周期 1、y は時刻 0 から周期 2。
+    // 一周期ずつなら: 0 で y (登録し直して 2)。2 で x (初めからある期限、登録順が先), y。次回の登録順は x, y。
+    // まとめて 2 まで進めても同じ順でなければならない。x は追加の周期が無く、登録し直した期限ではないので、
+    // 周期の長さで y の後ろへ回さない。
+    let run = |stepwise: bool| {
+        let mut k = kernel_with(Limits::DEFAULT.with_min_period(Period::MIN));
+        let (p, _) = process(&mut k);
+        let sems = [0; 2].map(|_| semaphore(&mut k, p, 0, u64::MAX));
+        let [x, y] = sems.map(|sem| ok!(k, k.create_timer(p, sem)));
+        ok!(k, k.arm_timer(x, at(2), Period::new(Duration::from_nanos(1))));
+        ok!(k, k.arm_timer(y, at(0), Period::new(Duration::from_nanos(2))));
+        if stepwise {
+            assert!(!ok!(k, k.advance(at(0))).more());
+        }
+        assert!(!ok!(k, k.advance(at(2))).more());
+        assert_eq!(due_order(&k), vec![(at(3), Due::Timer(x)), (at(4), Due::Timer(y))]);
+        assert_eq!(sems.map(|sem| k.observe().signal_count(sem).unwrap()), [1, 2]);
+        let mut by_seq: Vec<DueEntry> = k.due.iter().copied().collect();
+        by_seq.sort_by_key(|entry| entry.seq);
+        assert_eq!(by_seq.into_iter().map(|entry| entry.what).collect::<Vec<Due>>(), vec![Due::Timer(x), Due::Timer(y)]);
     };
     run(true);
     run(false);

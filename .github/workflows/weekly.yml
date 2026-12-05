@@ -39,9 +39,18 @@ jobs:
             cargo install --locked cargo-mutants --version 27.1.0
           fi
       - name: mutants
-        run: cargo mutants -p kome --profile mutants --timeout 90 -j 3 --shard ${{ matrix.shard }}/6
-      - name: 生き残った変異を残す
-        if: ${{ failure() }}
+        # 終了コード 2 は生き残りがある、3 は生き残りが無く時間切れだけがある、4 は変異の前の試験が落ちた。
+        # 時間切れは、試験が終わらなくなった (繰り返しが止まらない) 変異で、試験が検出した扱いにする。3 も失敗に
+        # すると、生き残りが 0 の回も毎週失敗し、本当の生き残りが埋もれる (自前レビュー 282563c §R3-3: 手で
+        # 動かした回は 6 つのうち 5 つが失敗し、生き残りは全体で 1 つだった)。時間切れの一覧は毎回残す。
+        run: |
+          status=0
+          cargo mutants -p kome --profile mutants --timeout 90 -j 3 --shard ${{ matrix.shard }}/6 || status=$?
+          if [[ "$status" != 0 && "$status" != 3 ]]; then
+            exit "$status"
+          fi
+      - name: 生き残った変異と時間切れの変異を残す
+        if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mutants-${{ matrix.shard }}

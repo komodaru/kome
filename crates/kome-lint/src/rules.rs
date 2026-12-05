@@ -546,7 +546,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: TIMER_RS, needle: "            Some(stop) => Bound::Before(stop.at),", why: "まとめて足す周期は、起きる待機のありうる最初の期限の時刻より前まで (その時刻の周期は、その期限の後に登録し直した期限として来る)", broken: "            Some(stop) => Bound::UpTo(stop.at)," },
             Keep { path: TIMER_RS, needle: "            return self.coast_head(first, head, Bound::Before(second.at)).map(Some);", why: "先頭だけを進めるときも、次の期限の時刻より前まで", broken: "            return self.coast_head(first, head, Bound::UpTo(second.at)).map(Some);" },
             Keep { path: TIMER_RS, needle: "        due.tail_mut(split).sort_unstable_by_key(|entry| coast_key(timers, limit, *entry));", why: "次回の登録順を、一周期ずつ処理したときに最後の周期を処理する順にする (同じ時刻に重なる期限の順序が変わると、後の起床の順序が変わる)", broken: "        due.tail_mut(split).sort_unstable_by_key(|entry| entry.seq);" },
-            Keep { path: TIMER_RS, needle: "        (Some(period), Some((_, last))) => (last, true, Reverse(period.get().nanos()), Reverse(entry.at), entry.seq),", why: "並べ替えの鍵: 最後の周期の時刻、周期タイマか、周期の長い順、初めの期限の遅い順、元の登録順", broken: "        (Some(period), Some((_, last))) => (last, true, Reverse(0), Reverse(entry.at), entry.seq)," },
+            Keep { path: TIMER_RS, needle: "        (Some(period), Some((extra, last))) if extra != 0 => (last, true, Reverse(period.get().nanos()), Reverse(entry.at), entry.seq),", why: "並べ替えの鍵: 最後の周期の時刻、登録し直した期限か、周期の長い順、初めの期限の遅い順、元の登録順。追加の周期が無い周期タイマは登録し直していないので、元の登録順だけで並ぶ (自前レビュー 282563c §R3-2: この区別を消すと TLA+ Timers の突き合わせが食い違う)", broken: "        (Some(period), Some((_, last))) => (last, true, Reverse(period.get().nanos()), Reverse(entry.at), entry.seq)," },
             Keep { path: TIMER_RS, needle: "        let work = len.saturating_sub(split).saturating_add(len / COAST_SCAN);", why: "列の全体を見た仕事を advance の目安に数える (数えないと、一度の呼び出しの仕事が区切られない)", broken: "        let work = len.saturating_sub(split);" },
             Keep { path: TESTS_RS, needle: "fn coasting_matches_one_deadline_at_a_time_in_any_small_world() {", why: "まとめて進めた結果が、まとめない経路だけを通る一つずつの処理と同じになる (全数と乱数)", broken: "fn coasting_matches() {" },
             Keep { path: TESTS_RS, needle: "    if !at_once {\n        while let Some(next) = k.next_deadline().filter(|next| *next <= to) {\n            assert!(!ok!(k, k.advance(next)).more());\n        }\n    }", why: "差分試験の基準は、期限の時刻そのものへ一つずつ進める (進める先に周期の残りが無いので、まとめて進める経路を通らず、独立した基準になる)", broken: "    if !at_once {\n        assert!(!ok!(k, k.advance(to)).more());\n    }" },
@@ -627,7 +627,10 @@ pub const RULES: &[Rule] = &[
         id: "weekly-mutants",
         about: "週次の変異試験は、変異を分けて並べて動かす。一つのジョブでは上限の時間に収まらず、打ち切られて、最後まで動いたことが無かった (自前レビュー e1d5472 §T1)",
         check: weekly_mutants,
-        keeps: &[],
+        keeps: &[
+            Keep { path: WEEKLY, needle: "          if [[ \"$status\" != 0 && \"$status\" != 3 ]]; then\n            exit \"$status\"", why: "生き残り (2) と変異の前の試験の失敗 (4) だけで失敗させる。時間切れだけの回 (3) は検出した扱いで、毎週の失敗に本当の生き残りが埋もれない (自前レビュー 282563c §R3-3)", broken: "          if [[ \"$status\" != 0 && \"$status\" != 3 && \"$status\" != 2 ]]; then\n            exit \"$status\"" },
+            Keep { path: WEEKLY, needle: "      - name: 生き残った変異と時間切れの変異を残す\n        if: ${{ always() }}", why: "時間切れの一覧は、失敗しない回も残す", broken: "      - name: 生き残った変異と時間切れの変異を残す\n        if: ${{ failure() }}" },
+        ],
         breaks: &[
             |repo| repo.edit(WEEKLY, |text| text.replace(" --shard ${{ matrix.shard }}/6", "")),
             |repo| repo.edit(WEEKLY, |text| text.replace("shard: [0, 1, 2, 3, 4, 5]", "shard: [0, 1, 2, 3, 4]")),
@@ -1917,7 +1920,7 @@ fn unset_targets(repo: &Repo, report: &mut Report) {
 fn weekly_mutants(repo: &Repo, report: &mut Report) {
     const SHARD: &str = "--shard ${{ matrix.shard }}/";
     let text = repo.text(WEEKLY);
-    let run = text.lines().find(|line| line.trim_start().starts_with("run: cargo mutants ")).unwrap_or_default();
+    let run = text.lines().find(|line| line.trim_start().starts_with("cargo mutants ") || line.trim_start().starts_with("run: cargo mutants ")).unwrap_or_default();
     // 分けた数 (`--shard k/n` の n)。
     let parts = run.split_once(SHARD).and_then(|(_, rest)| rest.split_whitespace().next()).and_then(|count| count.parse::<usize>().ok());
     let Some(parts) = parts.filter(|parts| *parts > 1) else {

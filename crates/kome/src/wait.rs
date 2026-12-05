@@ -256,7 +256,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 対象が無ければ `Broken(WaitOnce)`。「すべて」で数が 0 の対象の数が 0 なのに成立していなければ `Broken(WaitNoLostWake)`
+    /// - 拒む: 対象が無ければ `Broken(WaitOnce)`。「すべて」で数が 0 の対象の数が 0 なのに成立していなければ `Broken(WaitNoLostWake)` @test(a_wait_for_all_counted_as_ready_but_unsatisfied_is_an_internal_mismatch)
     /// - 後: `evaluate` と同じ結果 @test(a_waiter_for_all_counts_its_unset_targets) @test(counted_rechecks_wake_exactly_like_full_rechecks)
     fn recheck(&self, wait: &Wait) -> Result<Option<WaitOutcome>, Error> {
         if wait.mode == WaitMode::All && wait.unset != 0 {
