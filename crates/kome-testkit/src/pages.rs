@@ -173,6 +173,12 @@ impl Pages {
         (changed, lost)
     }
 
+    /// ページ `page` の中身。
+    #[must_use]
+    pub fn page(&self, page: u64) -> Option<Page> {
+        self.pages.get(&page).copied()
+    }
+
     /// ページ `page` が、一つ前のページと同じ権限で、同じ実体の続きを見せているか
     /// (二つを一つの区間として表せるか)。
     #[must_use]

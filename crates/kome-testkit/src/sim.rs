@@ -16,7 +16,7 @@ use kome_host_std::InterruptSlot;
 
 use crate::fast::{Discard, Fast, Reached};
 use crate::frame::{self, Verdict};
-use crate::pages::{Expect, Pages, Perm, Touch};
+use crate::pages::{Expect, Page, Pages, Perm, Touch};
 use crate::pipes::{Got, Pipe, Put, Shape};
 use crate::shadow::{Dropped, Flaky, Shadow, Store};
 
@@ -1273,6 +1273,8 @@ impl Sim {
         let before = self.k.map_generation(process);
         let pending = self.k.pending_effects();
         let count_before = self.k.mapping_count(process).ok();
+        // 終わったプロセスは名指せない (変更も拒まれ、境目を比べない)。
+        let starts_before = self.mapping_starts(process).unwrap_or_default();
         let result = protect_observed(&mut self.k, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, prot);
         self.mappings_within(process, count_before, result.map(|_| ()), |k| k.protect(process, range, prot).map(|_| ()))?;
         Ok(match result {
@@ -1295,6 +1297,7 @@ impl Sim {
                 }
                 if changed {
                     self.check_merged(process, first, count)?;
+                    self.check_untouched_beyond(process, first, count, &starts_before)?;
                 }
                 self.space_changed(process, lost)?;
                 Outcome::Accepted
@@ -1327,6 +1330,40 @@ impl Sim {
             previous = Some(range);
             let Some(next) = range.last().get().checked_add(1) else { break };
             from = GuestAddr::new(next);
+        }
+        Ok(())
+    }
+
+    /// `process` のマッピングの先頭のページを、番地の順に並べる。
+    fn mapping_starts(&self, process: ProcessId) -> Result<Vec<u64>, String> {
+        let mut starts = Vec::new();
+        let mut from = GuestAddr::new(0);
+        while let Some(mapping) = self.k.next_mapping(process, from).map_err(|error| format!("{error:?}"))? {
+            let range = mapping.range();
+            starts.push(range.start().get() / PAGE);
+            let Some(next) = range.last().get().checked_add(1) else { break };
+            from = GuestAddr::new(next);
+        }
+        Ok(starts)
+    }
+
+    /// 権限の変更が、範囲 (`first` ページから `count` ページ) の外の項目の境目を動かしていないか。分割と結合が
+    /// 境目を足し引きできるのは、範囲の先頭 (`first`) と範囲の直後 (`first + count`) だけである。それより外の
+    /// 境目が消えたなら、変更が範囲の先まで項目をまとめている。割り当ての判定は範囲とその両隣の結合だけを数える
+    /// ので、まとめすぎると判定に使った数と残る数が食い違う (自前レビュー 282563c §R2-1、§R3-1)。
+    /// 範囲の外に、分かれたまま続いている組があったときに `mem:untouched-beyond` に届く。
+    fn check_untouched_beyond(&mut self, process: ProcessId, first: u64, count: u64, before: &[u64]) -> Result<(), String> {
+        let end = first.saturating_add(count);
+        let outside = |page: &&u64| **page < first || **page > end;
+        let after = self.mapping_starts(process)?;
+        let kept: Vec<u64> = before.iter().filter(outside).copied().collect();
+        let now: Vec<u64> = after.iter().filter(outside).copied().collect();
+        if kept != now {
+            return Err(format!("MEM-2: 範囲 (ページ {first} から {count} ページ) の外の項目の境目が {kept:?} から {now:?} に変わった"));
+        }
+        let model = self.spaces.get(&process).ok_or("モデル")?;
+        if now.iter().any(|page| model.continues(*page, PAGE)) {
+            self.reached.insert("mem:untouched-beyond");
         }
         Ok(())
     }
@@ -1875,7 +1912,15 @@ impl Sim {
                 let held = |process: &ProcessId| source.is_none_or(|(backing, _)| self.k.backing_holds(*process, backing).is_ok_and(|held| held > 0));
                 let Some(process) = r.prefer(&self.processes, |process| self.alive()(process) && held(process)) else { return Ok(Outcome::Skipped) };
                 let (first, count) = (r.below(PAGES), r.below(4).saturating_add(1));
-                let perm = Perm::from_bits(r.byte() & 7);
+                let byte = r.byte();
+                // 権限の byte の 4 ビット目が立っていれば、すぐ前のページの続き (同じ実体の続きの位置、同じ権限) を
+                // 別の項目として置く。対応づけは隣と結合しないので、分かれたまま続いている組ができる。権限の変更が
+                // 範囲の外の組をまとめないことの確かめ (check_untouched_beyond) は、この組があって初めて効く。
+                let previous = first.checked_sub(1).and_then(|before| self.spaces.get(&process).and_then(|space| space.page(before)));
+                let (source, perm) = match previous {
+                    Some(Page::Backed { backing, offset, prot }) if byte & 8 != 0 => (Some((backing, offset.saturating_add(PAGE))), prot),
+                    Some(Page::Backed { .. } | Page::Reserved) | None => (source, Perm::from_bits(byte & 7)),
+                };
                 let prot = prot_of(perm);
                 let map_source = match source {
                     None => MapSource::Reserved,

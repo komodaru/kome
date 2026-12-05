@@ -188,13 +188,14 @@ fn the_generator_reads_resources_with_and_without_a_hold() {
 
 /// ゲストのアドレスでの読み書きが空回りしていないこと: 書き込み、読み出し、ページの境界をまたぐ
 /// 読み出し、先頭での失敗、範囲の途中での失敗、backend が途中のバイトで失敗する書き込みに到達する。
+/// 権限の変更の後、範囲の外に分かれたまま続いている組が残る形 (範囲の外をまとめない確かめが効く形) にも届く。
 #[test]
 fn the_generator_reaches_every_guest_access() {
     let mut reached = BTreeSet::new();
     for seed in 0..200 {
         reached.extend(drive(&noise(seed, 3000)).unwrap().reached.into_iter().filter(|tag| tag.starts_with("mem:")));
     }
-    assert_eq!(reached, BTreeSet::from(["mem:written", "mem:read", "mem:read-across", "mem:fault", "mem:fault-inside", "mem:write-broke"]));
+    assert_eq!(reached, BTreeSet::from(["mem:written", "mem:read", "mem:read-across", "mem:fault", "mem:fault-inside", "mem:write-broke", "mem:untouched-beyond"]));
 }
 
 /// 書き込みの監視が空回りしていないこと: コードを見せていない実体への書き込み、書き込み先そのものが
