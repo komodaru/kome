@@ -241,13 +241,14 @@ pub const RULES: &[Rule] = &[
         about: "store.rs の列のずらしは、一度の写しを MOVE_BYTES (1 KiB) までにする。標準の入れ物の insert / remove / drain は、ずらす要素を一度の memmove で写す。距離の短い大きな前向きの写しは、glibc が rep movsb で行い、CPU によって十倍遅い (2026-12-04、GitHub の Intel Xeon 6975P-C で、先頭のマッピングを置いて外すのが 53.7 µs。CI の時間の判定が、その機械に当たったときだけ落ちた)",
         check: short_moves,
         keeps: &[
+            Keep { path: STORE_RS, needle: "    within_window::<T>(capacity) || within_window::<T>(near)\n", why: "標準の入れ物の一度の写しを使うのは、容量か近い端の側のどちらかが窓に収まるときだけ", broken: "    within_window::<T>(capacity) || near < 4096\n" },
             Keep { path: STORE_RS, needle: "pub(crate) const MOVE_BYTES: usize = 1024;", why: "一度に写す量の上限が、測ったどの CPU の rep movsb の閾値 (2112 バイト以上) より小さい", broken: "pub(crate) const MOVE_BYTES: usize = 1 << 20;" },
             Keep { path: STORE_RS, needle: "    fn shifting_in_windows_matches_one_rotation() {", why: "窓ごとに回すのが一度に回すのと同じ並びになることの試験", broken: "    fn shifting() {" },
             Keep { path: STORE_RS, needle: "    fn a_queue_closes_gaps_and_removes_across_windows_and_the_wrap() {", why: "窓より長い待機列で、環状の端をまたいで区間や要素を外す試験", broken: "    fn queue_gaps() {" },
         ],
         breaks: &[
             |repo| repo.edit(STORE_RS, |text| text.replacen("        let value = self.items.swap_remove(at);\n        rotate_one_left(tail_from(&mut self.items, at));\n        Some(value)", "        Some(self.items.remove(at))", 1)),
-            |repo| repo.edit(STORE_RS, |text| text.replacen("        if within_window::<T>(self.items.capacity()) || within_window::<T>(after.min(from)) {", "        if after.min(from) < 4096 {", 1)),
+            |repo| repo.edit(STORE_RS, |text| text.replacen("        if fits_one_copy::<T>(self.items.capacity(), after.min(from)) {", "        if after.min(from) < 4096 {", 1)),
             |repo| repo.edit(STORE_RS, |text| text.replacen("            self.items.drain(..gone);", "            self.items.drain(0..gone);", 1)),
             |repo| repo.append(STORE_RS, "fn turn<T>(slice: &mut [T]) {\n    slice.rotate_left(1);\n}"),
         ],
@@ -545,7 +546,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: TIMER_RS, needle: "            Some(stop) => Bound::Before(stop.at),", why: "まとめて足す周期は、起きる待機のありうる最初の期限の時刻より前まで (その時刻の周期は、その期限の後に登録し直した期限として来る)", broken: "            Some(stop) => Bound::UpTo(stop.at)," },
             Keep { path: TIMER_RS, needle: "            return self.coast_head(first, head, Bound::Before(second.at)).map(Some);", why: "先頭だけを進めるときも、次の期限の時刻より前まで", broken: "            return self.coast_head(first, head, Bound::UpTo(second.at)).map(Some);" },
             Keep { path: TIMER_RS, needle: "        due.tail_mut(split).sort_unstable_by_key(|entry| coast_key(timers, limit, *entry));", why: "次回の登録順を、一周期ずつ処理したときに最後の周期を処理する順にする (同じ時刻に重なる期限の順序が変わると、後の起床の順序が変わる)", broken: "        due.tail_mut(split).sort_unstable_by_key(|entry| entry.seq);" },
-            Keep { path: TIMER_RS, needle: "        (Some(period), Some((extra, last))) if extra != 0 => (last, true, Reverse(period.get().nanos()), Reverse(entry.at), entry.seq),", why: "並べ替えの鍵: 最後の周期の時刻、登録し直した期限か、周期の長い順、初めの期限の遅い順、元の登録順", broken: "        (Some(period), Some((extra, last))) if extra != 0 => (last, true, Reverse(0), Reverse(entry.at), entry.seq)," },
+            Keep { path: TIMER_RS, needle: "        (Some(period), Some((_, last))) => (last, true, Reverse(period.get().nanos()), Reverse(entry.at), entry.seq),", why: "並べ替えの鍵: 最後の周期の時刻、周期タイマか、周期の長い順、初めの期限の遅い順、元の登録順", broken: "        (Some(period), Some((_, last))) => (last, true, Reverse(0), Reverse(entry.at), entry.seq)," },
             Keep { path: TIMER_RS, needle: "        let work = len.saturating_sub(split).saturating_add(len / COAST_SCAN);", why: "列の全体を見た仕事を advance の目安に数える (数えないと、一度の呼び出しの仕事が区切られない)", broken: "        let work = len.saturating_sub(split);" },
             Keep { path: TESTS_RS, needle: "fn coasting_matches_one_deadline_at_a_time_in_any_small_world() {", why: "まとめて進めた結果が、まとめない経路だけを通る一つずつの処理と同じになる (全数と乱数)", broken: "fn coasting_matches() {" },
             Keep { path: TESTS_RS, needle: "    if !at_once {\n        while let Some(next) = k.next_deadline().filter(|next| *next <= to) {\n            assert!(!ok!(k, k.advance(next)).more());\n        }\n    }", why: "差分試験の基準は、期限の時刻そのものへ一つずつ進める (進める先に周期の残りが無いので、まとめて進める経路を通らず、独立した基準になる)", broken: "    if !at_once {\n        assert!(!ok!(k, k.advance(to)).more());\n    }" },
@@ -567,6 +568,35 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(TIMER_RS, |text| text.replace(DUE_REBUILD, "")),
             |repo| repo.edit(TIMER_RS, |text| text.replace("        self.due.truncate(kept);\n        self.due_rebuild()?;\n", "        self.due_rebuild()?;\n        self.due.truncate(kept);\n")),
         ],
+    },
+    Rule {
+        id: "mutants-cfg-only",
+        about: "変異試験は、検証器だけがコンパイルする関数 (cfg(kani)・cfg(flux_broken)・cfg(verus_broken)) と、docs/mutants-equivalent.tsv に理由と両方の道を通す試験を書いた結果を変えない変異だけを外す。.cargo/mutants.toml の exclude_re は、そのどちらかとちょうど対応する (自前レビュー 282563c の週次の変異試験)",
+        check: mutants_cfg_only,
+        keeps: &[],
+        breaks: &[
+            |repo| repo.edit(MUTANTS_TOML, |text| text.replace("    'CodePages::of ',\n", "")),
+            |repo| repo.edit(MUTANTS_TOML, |text| text.replace("    'flux_broken_',\n", "    'flux_broken_',\n    'Kernel::protect',\n")),
+            |repo| repo.edit(MUTANTS_TOML, |text| text.replace("    'verus_broken_',\n", "    'verus.*',\n")),
+            |repo| repo.edit(MUTANTS_TOML, |text| text.replace("    'replace <= with > in Queue<T>::close_gap',\n", "    'replace <= with > in Queue<T>::close_gap',\n    'replace > with >= in Kernel::protect',\n")),
+            |repo| repo.edit(MUTANTS_EQUIVALENT, |text| text.replace("\ta_queue_closes_gaps_and_removes_across_windows_and_the_wrap\n", "\tno_such_test\n")),
+            |repo| repo.edit(MUTANTS_EQUIVALENT, |text| text.replacen("replace <= with > in rotate_one_left\t", "replace <= with > in rotate_one_up\t", 1)),
+            |repo| repo.append(OBJECT_RS, "impl Kernel {\n    #[cfg(kani)]\n    pub(crate) fn any_object(&self) -> usize {\n        self.objects.len()\n    }\n}"),
+        ],
+    },
+    Rule {
+        id: "mapping-count-planned",
+        about: "マッピングの割り当ては、変更が残す数で判定する。権限の変更は計画 (plan_protect) で数えた数で判定し、確定の結合は計画が数えた組 (範囲の直後の項目との組) までで止める。試験が、計画の数と確定の後の数を比べる (自前レビュー 282563c §R2-1)",
+        check: |_, _| {},
+        keeps: &[
+            Keep { path: MEM_RS, needle: "            if beyond.is_some_and(|beyond| next.start > beyond) {\n                break;", why: "確定の結合は、範囲の直後の番地から始まる項目との組までで止める (その先の続いた項目までまとめると、残る数が判定に使った数より少なくなる)", broken: "            if current.start > last {\n                break;" },
+            Keep { path: MEM_RS, needle: "        let plan = match self.plan_protect(process, range, prot)? {", why: "protect は計画の数で割り当てを判定し、計画の値だけで確定する", broken: "        let plan = match self.plan_protect(process, range, Prot::NONE)? {" },
+            Keep { path: MEM_RS, needle: "        self.ceiling(process, Metered::Mappings).admit(wide(before), wide(count), Resource::Mappings)?;\n        let generation = generation.checked_add(1)", why: "権限の変更の割り当ては、計画の前後の数で判定する", broken: "        let generation = generation.checked_add(1)" },
+            Keep { path: MEM_RS, needle: "        let count = space.maps.len().saturating_add(usize::from(split));", why: "外す変更で増えるのは、一つのマッピングの内側を外して分けるときだけ (そのとき外れる項目は無い)", broken: "        let count = space.maps.len();" },
+            Keep { path: TESTS_RS, needle: "fn the_mapping_quota_is_judged_by_the_count_the_change_leaves() {", why: "乱数と手で選んだ取り合わせの変更について、割り当ての境目で受け付けと拒否を確かめ、計画の数と残った数を比べる", broken: "fn the_mapping_quota() {" },
+            Keep { path: TESTS_RS, needle: "                assert_eq!(planned, after, ", why: "計画の数と、確定の後に残った数が一致する", broken: "                assert_eq!(planned, planned, " },
+        ],
+        breaks: &[],
     },
     Rule {
         id: "unset-targets",
@@ -1756,6 +1786,108 @@ const DUE_REBUILD: &str = "        self.due_rebuild()?;";
 
 const WEEKLY: &str = ".github/workflows/weekly.yml";
 
+const MUTANTS_TOML: &str = ".cargo/mutants.toml";
+
+/// 検証器だけがコンパイルする関数 (`impl` の中なら `型::名前 `、外なら `名前 `) の一覧。
+fn cfg_only_functions(repo: &Repo) -> Vec<(String, String)> {
+    const ONLY: [&str; 3] = ["#[cfg(kani)]", "#[cfg(flux_broken)]", "#[cfg(verus_broken)]"];
+    let mut found = Vec::new();
+    for (path, text) in kernel_files(repo) {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut owner: Option<String> = None;
+        for (at, line) in lines.iter().enumerate() {
+            if let Some(rest) = line.strip_prefix("impl") {
+                // `impl<K, T> Arena<K, T> {` や `impl Ceiling {` の型の名前 (総称の引数を除く)。
+                let rest = rest.trim_start();
+                let rest = if rest.starts_with('<') { rest.split_once("> ").map_or("", |(_, after)| after) } else { rest };
+                owner = rest.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().filter(|name| !name.is_empty()).map(str::to_owned);
+            } else if line.starts_with('}') {
+                owner = None;
+            }
+            if !ONLY.contains(&line.trim()) {
+                continue;
+            }
+            // 続く属性 (複数行のものも) と文書の行を飛ばして、関数の名前を読む。
+            let declares = |line: &&str| ["fn ", "pub fn ", "pub(crate) fn ", "const fn ", "pub(crate) const fn ", "pub const fn "].iter().any(|start| line.starts_with(start));
+            let name = lines.iter().skip(at.saturating_add(1)).map(|line| line.trim()).find(declares)
+                .and_then(|line| line.split("fn ").nth(1)).and_then(|rest| rest.split(|c: char| !(c.is_alphanumeric() || c == '_')).next());
+            if let Some(name) = name {
+                let label = match &owner {
+                    Some(owner) if line.starts_with("    ") => format!("{owner}::{name} "),
+                    Some(_) | None => format!("{name} "),
+                };
+                found.push((path.to_owned(), label));
+            }
+        }
+    }
+    found
+}
+
+const MUTANTS_EQUIVALENT: &str = "docs/mutants-equivalent.tsv";
+
+/// .cargo/mutants.toml の exclude_re の行 (一行に一つ、引用符の中身)。
+fn mutants_excluded(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| !line.starts_with("exclude_re = ["))
+        .skip(1)
+        .take_while(|line| !line.starts_with(']'))
+        .map(|line| line.trim().trim_end_matches(',').trim_matches(|c| c == '\'' || c == '"'))
+        .collect()
+}
+
+/// .cargo/mutants.toml の exclude_re が、検証器だけがコンパイルする関数と、docs/mutants-equivalent.tsv に理由と
+/// 試験を書いた結果を変えない変異とをちょうど外し、それ以外を外さない。
+fn mutants_cfg_only(repo: &Repo, report: &mut Report) {
+    let entries = mutants_excluded(repo.text(MUTANTS_TOML));
+    if entries.is_empty() {
+        report.add_at(repo, MUTANTS_TOML, "exclude_re", "exclude_re が一行に一つの形で書かれていない");
+    }
+    let ledger: Vec<Vec<&str>> = repo.text(MUTANTS_EQUIVALENT).lines().filter(|line| !line.starts_with('#') && !line.trim().is_empty()).map(|line| line.split('\t').collect()).collect();
+    let only = cfg_only_functions(repo);
+    for (path, label) in &only {
+        if !entries.iter().any(|entry| label.contains(entry)) {
+            report.add_at(repo, path, label.trim_end().rsplit("::").next().unwrap_or_default(), format!("検証器だけがコンパイルする {} を、変異試験の exclude_re で外していない (変異が必ず生き残る)", label.trim_end()));
+        }
+    }
+    let tests = repo.text(STORE_RS).to_owned() + repo.text(TESTS_RS);
+    for entry in &entries {
+        if let Some(described) = entry.strip_prefix("replace ") {
+            // 結果を変えない変異: 理由と試験の行がちょうど一つあり、変異させる関数が実在する。
+            let rows: Vec<&Vec<&str>> = ledger.iter().filter(|row| row.first() == Some(entry)).collect();
+            match rows.as_slice() {
+                [row] if row.len() == 3 && row.get(1).is_some_and(|why| why.chars().count() >= 12) => {
+                    let test = row.get(2).copied().unwrap_or_default();
+                    if !tests.contains(&format!("fn {test}() {{")) {
+                        report.add_at(repo, MUTANTS_EQUIVALENT, entry, format!("`{entry}` の試験 {test} が無い"));
+                    }
+                }
+                _ => report.add_at(repo, MUTANTS_TOML, entry, format!("exclude_re の `{entry}` に、docs/mutants-equivalent.tsv の理由と試験の行がちょうど一つ無い")),
+            }
+            // 「replace 演算 with 演算 in 関数」か「replace 関数 -> 型 with 値」。
+            let owner = match described.split_once(" in ") {
+                Some((_, owner)) => owner,
+                None => described.split_whitespace().next().unwrap_or_default(),
+            };
+            let function = owner.rsplit("::").next().unwrap_or_default();
+            if function.is_empty() || !kernel_files(repo).any(|(_, text)| text.contains(&format!("fn {function}"))) {
+                report.add_at(repo, MUTANTS_TOML, entry, format!("exclude_re の `{entry}` の関数が kome に無い"));
+            }
+        } else if entry.is_empty() || !entry.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == ' ') {
+            // 名前の行は正規表現の記号を使わない (外す範囲が名前の字面より広がらない)。
+            report.add_at(repo, MUTANTS_TOML, "exclude_re", format!("exclude_re の `{entry}` が名前の字面でない"));
+        } else if !only.iter().any(|(_, label)| label.contains(entry)) {
+            report.add_at(repo, MUTANTS_TOML, "exclude_re", format!("exclude_re の `{entry}` が、検証器だけがコンパイルする関数を指していない (試験が確かめる関数の変異を隠す)"));
+        }
+    }
+    for row in &ledger {
+        if let Some(pattern) = row.first()
+            && !entries.contains(pattern)
+        {
+            report.add_at(repo, MUTANTS_EQUIVALENT, pattern, format!("`{pattern}` が exclude_re に無い (理由だけが残っている)"));
+        }
+    }
+}
+
 /// 資源の数を書くのは set_count (と試験のための corrupt_count) だけ、資源の数える「すべて」の待機の数を書くのは
 /// 待機の登録と取り外し (wait.rs の 2 か所) だけ。
 fn unset_targets(repo: &Repo, report: &mut Report) {
@@ -2251,13 +2383,14 @@ fn cfg_test(attrs: &[syn::Attribute]) -> bool {
 struct Moves {
     found: Vec<(usize, String)>,
     func: String,
-    /// `within_window` を条件とする `if` の、真の側の中にいる深さ。
+    /// `within_window` か `fits_one_copy` を条件とする `if` の、真の側の中にいる深さ。
     guarded: usize,
 }
 
 impl<'ast> syn::visit::Visit<'ast> for Moves {
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        let checked = quote::ToTokens::to_token_stream(&node.cond).to_string().replace(' ', "").contains("within_window::<T>(");
+        let cond = quote::ToTokens::to_token_stream(&node.cond).to_string().replace(' ', "");
+        let checked = cond.contains("within_window::<T>(") || cond.contains("fits_one_copy::<T>(");
         self.visit_expr(&node.cond);
         if checked {
             self.guarded = self.guarded.saturating_add(1);

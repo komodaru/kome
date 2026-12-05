@@ -3,3 +3,26 @@
 # proofs.rs は Kani だけが読む (cfg(kani))。試験からは見えないので、変異させても何も確かめられない。
 # 証明そのものは scripts/ci/kani.sh が毎回動かす。
 exclude_globs = ["crates/kome/src/proofs.rs"]
+
+# 外す変異 (自前レビュー 282563c の週次の変異試験)。一行に一つ。kome-lint の mutants-cfg-only が確かめる。
+# - 名前だけの行: 検証器だけがコンパイルする関数 (cfg(kani) の Kani 用の作り方、cfg(flux_broken)・
+#   cfg(verus_broken) の、検証器が誤りを見つけることを確かめるわざと誤った定義)。試験のビルドに入らないので、
+#   変異は必ず生き残る。どれも scripts/ci の kani.sh・flux.sh・verus.sh が毎回使う。cfg で検証器だけに入れた
+#   関数とちょうど対応する。
+# - 「replace .. in ..」の行: どちらの道でも結果が同じで、速さだけを決める選択。docs/mutants-equivalent.tsv に
+#   理由と、両方の道が同じ結果になることを確かめる試験を書いた行とちょうど対応する。
+exclude_re = [
+    'Ceiling::of ',
+    'CodePages::of ',
+    'flux_broken_',
+    'verus_broken_',
+    'replace <= with > in rotate_one_left',
+    'replace <= with > in rotate_one_right',
+    'replace \|\| with && in fits_one_copy',
+    'replace fits_one_copy -> bool with true',
+    'replace fits_one_copy -> bool with false',
+    'replace < with == in Queue<T>::remove_first',
+    'replace < with > in Queue<T>::remove_first',
+    'replace < with <= in Queue<T>::remove_first',
+    'replace <= with > in Queue<T>::close_gap',
+]

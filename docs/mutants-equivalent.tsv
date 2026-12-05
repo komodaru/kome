@@ -1,0 +1,14 @@
+# 変異試験で外す、結果を変えない変異 (.cargo/mutants.toml の exclude_re の「replace .. in ..」の行)。
+# どれも速さだけを決める選択で、どちらの道でも結果が同じことを、試験が両方の道を通して確かめる。速さは
+# docs/bench-counts.tsv の命令の数の判定が見る。kome-lint の mutants-cfg-only が、exclude_re と一行ずつ
+# 対応すること、関数と試験が実在することを確かめる (自前レビュー 282563c の週次の変異試験)。
+# 変異 (exclude_re の行)	理由	両方の道を通す試験
+replace <= with > in rotate_one_left	短い並び (SWAPPED 以下) を隣どうしの入れ替えで回すか、窓ごとに回すかの選択。どちらも同じ並びになる	shifting_in_windows_matches_one_rotation
+replace <= with > in rotate_one_right	rotate_one_left と同じ選択の、逆の向き	shifting_in_windows_matches_one_rotation
+replace \|\| with && in fits_one_copy	標準の入れ物の一度の写しと、窓ごとに回す道の選択。どちらも近い端の側をずらし、同じ並びになる	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap
+replace fits_one_copy -> bool with true	いつも標準の入れ物の一度の写しを使う。結果は同じで、長い列では距離の短い大きな写しになる (速さだけ)	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap
+replace fits_one_copy -> bool with false	いつも窓ごとに回す。結果は同じで、小さな列では手数が増える (速さだけ)	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap
+replace < with == in Queue<T>::remove_first	外す要素の前と後ろのどちらをずらすかの選択 (近い方が速い)。どちらも残りの順序を保つ	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap
+replace < with > in Queue<T>::remove_first	前と後ろのどちらをずらすかを逆にする。どちらも残りの順序を保つ	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap
+replace < with <= in Queue<T>::remove_first	前と後ろが同じ数のときにずらす側を変える。どちらも残りの順序を保つ	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap
+replace <= with > in Queue<T>::close_gap	区間の前と後ろのどちらをずらして閉じるかの選択 (近い方が速い)。どちらも残りの順序を保つ	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap

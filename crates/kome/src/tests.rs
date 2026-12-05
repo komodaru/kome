@@ -4,6 +4,7 @@
 
 use alloc::collections::BTreeMap;
 use crate::kernel::{Due, DueEntry};
+use crate::mem::Protecting;
 use crate::process::Charged;
 use crate::thread::Run;
 use crate::*;
@@ -1854,6 +1855,8 @@ fn distinct_io_links_are_pinned_once_each() {
     let notify = event(&mut k, p);
     k.objects.get_mut(target).unwrap().pins = u32::MAX - 1;
     let links = IoLinks::NONE.with_target(target).with_notify(notify);
+    assert_eq!((links.target(), links.notify()), (Some(target), Some(notify)));
+    assert_eq!((IoLinks::NONE.target(), IoLinks::NONE.notify()), (None, None));
     assert!(k.prepare_io(p, links).is_ok());
     assert_eq!(k.objects.get(target).unwrap().pins, u32::MAX);
     let mut k = kernel();
@@ -2208,6 +2211,14 @@ fn audit_names_every_violation_it_can_report() {
                 bent(|w| {
                     thread_mut(&mut w.k, w.ready).turn = u64::MAX;
                     w.k.ready.get_mut(0).unwrap().turn = u64::MAX;
+                }),
+            ),
+            (
+                "実行待ちになった順番が、まだ配っていない番号である",
+                bent(|w| {
+                    let seq = w.k.seq;
+                    thread_mut(&mut w.k, w.ready).turn = seq;
+                    w.k.ready.get_mut(0).unwrap().turn = seq;
                 }),
             ),
             (
@@ -3186,6 +3197,8 @@ fn accessors_return_what_was_stored() {
     assert_eq!(WorkerId::new(5).get(), 5);
     assert_eq!(ExitCode::new(9).get(), 9);
     assert_eq!(HostError::new(7).get(), 7);
+    let spec = SignalSpec::new(SignalMode::Consume, 5).starting_at(3);
+    assert_eq!((spec.mode(), spec.initial(), spec.max()), (SignalMode::Consume, 3, 5));
 }
 
 #[test]
@@ -5464,6 +5477,10 @@ fn a_write_through_another_view_drops_the_code_of_every_executable_view() {
     code.dropped.clear();
     assert_eq!(guest_write_watched(&k, &mut bytes, &mut code, p, GuestAddr::new(0x1ffe), b"over"), Ok(()));
     assert_eq!(code.dropped, vec![(p, range(0x8ffe, 4)), (q, range(0x4000, 2))]);
+    // 見せ方の先頭の一バイトだけに届く書き込みも、その一バイトを捨てる。
+    code.dropped.clear();
+    assert_eq!(guest_write_watched(&k, &mut bytes, &mut code, p, GuestAddr::new(0x2000), b"x"), Ok(()));
+    assert_eq!(code.dropped, vec![(p, range(0x9000, 1)), (q, range(0x4000, 1))]);
     // 実行できる見せ方があっても、長さ 0 の範囲には渡すものが無い。
     let mut empty = 0;
     assert_eq!(k.executable_views(b, BackingOffset::new(0), 0, |_, _| empty += 1), Ok(()));
@@ -6173,4 +6190,202 @@ fn counted_rechecks_wake_exactly_like_full_rechecks() {
             assert_eq!(counts, model.counts);
         }
     }
+}
+
+/// マッピングの割り当ては、変更が残すマッピングの数で判定する (分割で増え、続いた項目の結合で減る数を、確定の前に
+/// 数える)。8 ページの空間に、対応づけ・外す・権限の変更の乱数の列を作り、各変更について、割り当て無しで
+/// 行ったときに残る数を基準にする。割り当てをその数 (と前の数の大きい方) にすれば受け付けて同じ数を残し、
+/// 増える変更は割り当てを一つ減らせば `Exhausted(Mappings)` で拒んで何も変えない (自前レビュー 282563c の
+/// 週次の変異試験: 先に数える手順の誤りが、割り当ての境目でしか見えなかった)。
+#[test]
+fn the_mapping_quota_is_judged_by_the_count_the_change_leaves() {
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Map { page: u64, pages: u64, offset: Option<u64>, prot: Prot },
+        Unmap { page: u64, pages: u64 },
+        Protect { page: u64, pages: u64, prot: Prot },
+    }
+    const PAGES: u64 = 8;
+    const BASE: u64 = 0x1_0000;
+    let prots = [Prot::NONE, Prot::READ, Prot::READ_WRITE];
+    let build = |ops: &[Op]| {
+        let mut k = kernel();
+        let (p, _) = process(&mut k);
+        let backing = ok!(k, k.create_backing(p, PAGES * PAGE));
+        for op in ops {
+            apply(&mut k, p, backing, *op).unwrap();
+        }
+        (k, p, backing)
+    };
+    fn apply(k: &mut Kernel, p: ProcessId, backing: BackingId, op: Op) -> Result<(), Error> {
+        let at = |page: u64, pages: u64| range(BASE + page * PAGE, pages * PAGE);
+        match op {
+            Op::Map { page, pages, offset, prot } => {
+                let source = match offset {
+                    Some(offset) => MapSource::Backing { backing, offset: BackingOffset::new(offset * PAGE) },
+                    None => MapSource::Reserved,
+                };
+                k.map(p, at(page, pages), source, prot).map(|_| ())
+            }
+            Op::Unmap { page, pages } => k.unmap(p, at(page, pages)).map(|_| ()),
+            Op::Protect { page, pages, prot } => k.protect(p, at(page, pages), prot).map(|_| ()),
+        }
+    }
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    let (mut judged, mut grew, mut shrank) = (0usize, 0usize, 0usize);
+    // 手で選んだ取り合わせ: 続いた二つ (権限だけが違う) の、前の項目の途中から後ろの項目の途中までを前の項目の
+    // 権限にする (前の残りと結合し、後ろは分かれる)。範囲が項目の先頭から始まり、手前の項目と結合する変更。
+    let chosen = [
+        vec![Op::Map { page: 0, pages: 4, offset: Some(0), prot: Prot::READ_WRITE }, Op::Map { page: 4, pages: 4, offset: Some(4), prot: Prot::READ }, Op::Protect { page: 2, pages: 4, prot: Prot::READ_WRITE }],
+        vec![Op::Map { page: 0, pages: 4, offset: Some(0), prot: Prot::READ_WRITE }, Op::Map { page: 4, pages: 4, offset: Some(4), prot: Prot::READ }, Op::Protect { page: 4, pages: 2, prot: Prot::READ_WRITE }],
+        vec![Op::Map { page: 1, pages: 3, offset: Some(1), prot: Prot::READ }, Op::Map { page: 4, pages: 3, offset: Some(4), prot: Prot::READ_WRITE }, Op::Protect { page: 2, pages: 4, prot: Prot::READ }],
+        // 範囲の直後の項目が、さらに後ろの項目と続いている (対応づけは隣と結合しない)。
+        vec![Op::Map { page: 0, pages: 2, offset: Some(0), prot: Prot::READ }, Op::Map { page: 2, pages: 2, offset: Some(2), prot: Prot::READ_WRITE }, Op::Map { page: 4, pages: 2, offset: Some(4), prot: Prot::READ_WRITE }, Op::Protect { page: 0, pages: 2, prot: Prot::READ_WRITE }],
+        vec![Op::Map { page: 0, pages: 2, offset: Some(0), prot: Prot::READ }, Op::Map { page: 3, pages: 2, offset: Some(3), prot: Prot::READ_WRITE }, Op::Map { page: 5, pages: 2, offset: Some(5), prot: Prot::READ_WRITE }, Op::Protect { page: 0, pages: 2, prot: Prot::READ_WRITE }],
+    ];
+    for round in 0..rounds_or(40, 4).saturating_add(chosen.len()) {
+        let mut history: Vec<Op> = Vec::new();
+        let mut script = chosen.get(round).cloned().unwrap_or_default().into_iter();
+        for _ in 0..rounds_or(24, 6) {
+            let page = next(PAGES);
+            let pages = 1 + next(PAGES - page);
+            let prot = prots[usize::try_from(next(3)).unwrap()];
+            let op = match script.next() {
+                Some(op) => op,
+                None => match next(3) {
+                // 実体の位置は、ページと同じ (隣と続く) か、ずらす (続かない)。
+                    0 => Op::Map { page, pages, offset: [Some(page), Some((page + 1) % (PAGES - pages + 1)), None][usize::try_from(next(3)).unwrap()], prot },
+                    1 => Op::Unmap { page, pages },
+                    _ => Op::Protect { page, pages, prot },
+                },
+            };
+            let (mut free, p, backing) = build(&history);
+            let before = free.mapping_count(p).unwrap();
+            // 権限の変更は、計画が数えた数が確定の後に残る数と一致する。
+            let planned = match op {
+                Op::Protect { page, pages, prot } => match free.plan_protect(p, range(BASE + page * PAGE, pages * PAGE), prot) {
+                    Ok(Protecting::Change(plan)) => Some(plan.count),
+                    Ok(Protecting::Unchanged(_)) => Some(before),
+                    Err(_) => None,
+                },
+                Op::Map { .. } | Op::Unmap { .. } => None,
+            };
+            match apply(&mut free, p, backing, op) {
+                Ok(()) => {}
+                Err(Error::Refused(_)) => continue,
+                Err(other) => panic!("{history:?} の後の {op:?} が {other:?}"),
+            }
+            let after = free.mapping_count(p).unwrap();
+            if let Some(planned) = planned {
+                assert_eq!(planned, after, "{history:?} の後の {op:?}: 計画の数と残った数が違う");
+            }
+            // 割り当てがちょうど残る数なら受け付け、同じ数を残す。
+            let (mut fits, p, backing) = build(&history);
+            ok!(fits, fits.set_quota(p, Quota::UNLIMITED.with_mappings(u32::try_from(before.max(after)).unwrap())));
+            assert_eq!(apply(&mut fits, p, backing, op), Ok(()), "{history:?} の後の {op:?} ({before} → {after})");
+            assert_eq!(fits.mapping_count(p), Ok(after), "{history:?} の後の {op:?}");
+            fits.audit().unwrap();
+            // 増える変更は、割り当てを一つ減らせば拒み、何も変えない。
+            if after > before {
+                let (mut tight, p, backing) = build(&history);
+                ok!(tight, tight.set_quota(p, Quota::UNLIMITED.with_mappings(u32::try_from(after - 1).unwrap())));
+                assert_eq!(apply(&mut tight, p, backing, op), Err(Error::Exhausted(Resource::Mappings)), "{history:?} の後の {op:?} ({before} → {after})");
+                assert_eq!(tight.mapping_count(p), Ok(before));
+                grew += 1;
+            } else if after < before {
+                shrank += 1;
+            }
+            judged += 1;
+            history.push(op);
+        }
+    }
+    assert!(judged > rounds_or(200, 8) && grew > rounds_or(20, 1) && shrank > rounds_or(20, 1), "変更の取り合わせが足りない: {judged} {grew} {shrank}");
+}
+
+/// 別のプロセスから届く資源は、受け手の保持を増やす前に、送り手の運ばれている数を減らせることを確かめる。
+/// 記録が食い違っていれば (送り手の運ばれている数が 0)、受け手の保持も通信路の中身も変えずに `Broken` を返す
+/// (自前レビュー 282563c の週次の変異試験: 先に確かめる手順を外しても、どの試験も変わらなかった)。
+#[test]
+fn a_parcel_from_another_process_lands_only_if_its_sender_can_count_it_off() {
+    for parcel in [0, 1] {
+        let mut k = kernel();
+        let (p, _) = process(&mut k);
+        let (q, _) = process(&mut k);
+        let c = pipe(&mut k, p).channel();
+        ok!(k, k.retain_channel(q, c, End::Receive));
+        let sent = if parcel == 0 { Parcel::Object(ok!(k, k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)))) } else { Parcel::Backing(ok!(k, k.create_backing(p, PAGE))) };
+        assert_eq!(ok!(k, k.send(p, c, &[], Some(sent))), Sent::Accepted(0));
+        // 送り手の運ばれている数を 0 に壊す。
+        let sender = k.processes.get_mut(p).unwrap();
+        match sent {
+            Parcel::Object(_) => sender.objects.corrupt_carried(0),
+            Parcel::Backing(_) => sender.backings.corrupt_carried(0),
+        }
+        let before = k.snapshot().unwrap();
+        assert_eq!(k.receive(q, c, &mut []), Err(Error::Broken(Invariant::ChannelKept)), "{sent:?}");
+        assert!(k == before, "{sent:?}: 食い違いを見つけた受け取りが何かを変えた");
+    }
+}
+
+/// 内部の食い違いを見つける手順が、それぞれの部分を見る (自前レビュー 282563c の週次の変異試験: 条件の一部を
+/// 変えても、どの試験も変わらなかった)。どれも壊した状態から、何も変えずに `Broken` を返す。
+#[test]
+fn internal_mismatches_are_found_by_every_part_of_their_checks() {
+    // 保持か固定のどちらか一方でも残る資源は破棄しない。
+    for (handles, pins) in [(1, 0), (0, 1)] {
+        let mut k = kernel();
+        let (p, _) = process(&mut k);
+        let o = event(&mut k, p);
+        let entry = k.objects.get_mut(o).unwrap();
+        (entry.handles, entry.pins) = (handles, pins);
+        let before = k.snapshot().unwrap();
+        assert_eq!(k.reclaim_object(o), Err(Error::Broken(Invariant::ObjectRefs)), "保持 {handles}、固定 {pins}");
+        assert!(k == before);
+    }
+    // 取り戻す実行権の worker と、スレッドが覚えている worker が違えば取り戻さない。
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (t, _) = thread(&mut k, p);
+    let permit = ok!(k, k.grant(W0)).unwrap();
+    if let Run::Running { worker, .. } = &mut thread_mut(&mut k, t).run {
+        *worker = W1;
+    }
+    let before = k.snapshot().unwrap();
+    assert_eq!(k.abandon_run(permit.worker(), permit.run()), Err(Error::Broken(Invariant::RunOnePermit)));
+    assert!(k == before);
+    // 期限の列の項目と、タイマの覚えている登録順が違えば (時刻は同じ)、処理しない。
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let sem = semaphore(&mut k, p, 0, 100);
+    let timer = ok!(k, k.create_timer(p, sem));
+    ok!(k, k.arm_timer(timer, at(5), None));
+    let armed = k.timers.get_mut(timer).unwrap().armed.as_mut().unwrap();
+    armed.booking.seq = armed.booking.seq.wrapping_add(1);
+    assert_eq!(k.advance(at(5)).err(), Some(Error::Broken(Invariant::TimeOrder)));
+}
+
+/// 表の引き方は、ページに揃わない番地でも契約どおりに答える (自前レビュー 282563c の週次の変異試験: 揃った番地
+/// だけでは、「`last` より後に始まる」と「`last` 以後に始まる」の区別がつかなかった)。
+#[test]
+fn lookups_answer_exactly_at_the_edges_of_a_mapping() {
+    let mapping = |start: u64, last: u64| crate::mem::Mapping { start, last, prot: Prot::READ, source: MapSource::Reserved };
+    let table = [mapping(0x10, 0x1f), mapping(0x30, 0x3f)];
+    // 二番目は 0x30 に始まる: 0x30 までの範囲は入らず、0x2f までなら入る。
+    assert!(!crate::lookup::free_at(&table, 1, 0x30));
+    assert!(crate::lookup::free_at(&table, 1, 0x2f));
+    assert!(crate::lookup::free_at(&table, 2, u64::MAX));
+    // 含むマッピングは、先頭と最後のバイトちょうどでも見つかり、その外では見つからない。
+    assert_eq!(crate::lookup::containing(&table, 0x30), Some(1));
+    assert_eq!(crate::lookup::containing(&table, 0x3f), Some(1));
+    assert_eq!(crate::lookup::containing(&table, 0x2f), None);
+    assert_eq!(crate::lookup::containing(&table, 0x40), None);
+    assert_eq!(crate::lookup::first_ending_at_or_after(&table, 0x1f), 0);
+    assert_eq!(crate::lookup::first_ending_at_or_after(&table, 0x20), 1);
+    assert_eq!(crate::lookup::first_ending_at_or_after(&table, 0x40), 2);
 }

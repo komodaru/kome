@@ -52,7 +52,7 @@ pub(crate) const MOVE_BYTES: usize = 1024;
 /// - 後: 1 以上で、要素が [`MOVE_BYTES`] より小さければ、その数の要素の大きさの和は [`MOVE_BYTES`] 以下
 pub(crate) const fn move_window<T>() -> usize {
     match MOVE_BYTES.checked_div(core::mem::size_of::<T>()) {
-        Some(count) if count > 1 => count,
+        Some(count) if count != 0 => count,
         Some(_) | None => 1,
     }
 }
@@ -66,6 +66,17 @@ pub(crate) const fn move_window<T>() -> usize {
 /// - 後: `moved` が [`move_window`] 以下のときちょうど真
 const fn within_window<T>(moved: usize) -> bool {
     moved <= move_window::<T>()
+}
+
+/// 両端キューから要素を外すのに、標準の入れ物の一度の写しを使ってよいか: 容量の全てが窓に収まる (小さな列は
+/// どこを外しても写しが窓に収まる) か、近い端の側にずらす `near` 個が窓に収まる。どちらでもなければ窓ごとに
+/// 回す。この判定は速さだけを決め、どちらの道でも結果は同じ (docs/mutants-equivalent.tsv)。
+///
+/// # 契約
+/// - 前: なし
+/// - 後: `capacity` か `near` が [`move_window`] 以下のときちょうど真 @test(the_move_window_is_the_largest_count_within_the_bytes)
+const fn fits_one_copy<T>(capacity: usize, near: usize) -> bool {
+    within_window::<T>(capacity) || within_window::<T>(near)
 }
 
 /// これ以下の長さの並びは、隣どうしの入れ替えで回す (標準の `rotate_left` は 24 個より短い並びを、剰余を
@@ -90,7 +101,7 @@ fn rotate_one_left<T>(slice: &mut [T]) {
     let step = move_window::<T>();
     // 窓 start..start + step + 1 を回すと、先頭だった要素が窓の末尾 (次の窓の先頭) へ移る。
     let mut start = 0usize;
-    while let Some(part) = slice.get_mut(start..start.saturating_add(step).saturating_add(1).min(len)).filter(|part| part.len() > 1) {
+    while let Some(part) = slice.get_mut(start..start.saturating_add(step).saturating_add(1).min(len)).filter(|part| !part.is_empty()) {
         part.rotate_left(1);
         start = start.saturating_add(step);
     }
@@ -112,7 +123,7 @@ fn rotate_one_right<T>(slice: &mut [T]) {
     let step = move_window::<T>();
     // 窓 end - step - 1..end を回すと、末尾だった要素が窓の先頭 (次の窓の末尾) へ移る。
     let mut end = slice.len();
-    while let Some(part) = slice.get_mut(end.saturating_sub(step).saturating_sub(1)..end).filter(|part| part.len() > 1) {
+    while let Some(part) = slice.get_mut(end.saturating_sub(step).saturating_sub(1)..end).filter(|part| !part.is_empty()) {
         part.rotate_right(1);
         end = end.saturating_sub(step);
     }
@@ -395,12 +406,9 @@ impl<T> List<T> {
     /// - 後: `at` 番目が `value` で、元の `at` 番目以降が一つずつ後ろへずれる。確保しない
     /// - 変える: self.items
     fn put_in(&mut self, at: usize, value: T) {
-        let len = self.items.len();
         self.items.push(value);
-        // 末尾へ足すとき (並べて入れる表で最もよくある) は、ずらす要素が無い。
-        if at < len {
-            rotate_one_right(tail_from(&mut self.items, at));
-        }
+        // 末尾へ足すとき (並べて入れる表で最もよくある) は、回す並びが足した一つだけで、何も動かない。
+        rotate_one_right(tail_from(&mut self.items, at));
     }
 
     /// 確保済みの容量の中でだけ、`at` の位置へ挿入する。前もって [`List::reserve`] で場所を取った後に呼ぶ。
@@ -759,7 +767,7 @@ impl<T> Queue<T> {
         let len = self.items.len();
         // 容量の全てが窓に収まる列 (中断の要求の列のような小さな列) は、どこを外しても写しが窓に収まる。この判定は
         // 位置によらないので、Kani の証明は窓ごとに回す道を展開しない。
-        if within_window::<T>(self.items.capacity()) || within_window::<T>(at.min(len.saturating_sub(at))) {
+        if fits_one_copy::<T>(self.items.capacity(), at.min(len.saturating_sub(at))) {
             return self.items.remove(at);
         }
         if at < len.saturating_sub(at) {
@@ -808,7 +816,7 @@ impl<T: Copy> Queue<T> {
         if gone == 0 {
             return Ok(());
         }
-        if within_window::<T>(self.items.capacity()) || within_window::<T>(after.min(from)) {
+        if fits_one_copy::<T>(self.items.capacity(), after.min(from)) {
             self.items.drain(from..to);
             return Ok(());
         }
@@ -965,6 +973,23 @@ mod tests {
                 assert_eq!(list.capacity(), capacity, "外しても確保は変わらない");
             }
         }
+    }
+
+    /// 一度に写す窓は、要素が小さければ MOVE_BYTES に収まる最大の数で、大きければ 1。窓に収まるかの判定は、
+    /// 窓の数ちょうどまで真 (自前レビュー 282563c の週次の変異試験)。
+    #[test]
+    fn the_move_window_is_the_largest_count_within_the_bytes() {
+        assert_eq!(move_window::<u8>(), MOVE_BYTES);
+        assert_eq!(move_window::<u64>(), MOVE_BYTES / 8);
+        assert_eq!(move_window::<[u8; 600]>(), 1);
+        assert_eq!(move_window::<[u8; 2048]>(), 1);
+        assert_eq!(move_window::<()>(), 1);
+        let window = move_window::<u64>();
+        assert!(within_window::<u64>(0) && within_window::<u64>(window));
+        assert!(!within_window::<u64>(window + 1));
+        assert!(within_window::<[u8; 2048]>(1) && !within_window::<[u8; 2048]>(2));
+        assert!(fits_one_copy::<u64>(window, window + 1) && fits_one_copy::<u64>(window + 1, window));
+        assert!(!fits_one_copy::<u64>(window + 1, window + 1));
     }
 
     #[test]

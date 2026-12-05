@@ -30,3 +30,6 @@ CodePages::protect を crate の外から呼べる・protect_code が自分の�
 数を追う確かめ直しが、全ての対象を見直す素朴な評価と違う待機を起こす	model	test:counted_rechecks_wake_exactly_like_full_rechecks	手数の退行 (bench が受け持つ)
 「すべて」の待機ごとに通知のたびに全ての対象を見直す (待機者と対象の積の手数)	bench	bench:「すべて」で 64 個を待つ 255 本がいる資源の数を 1 にして 0 に戻す	数の書き換えの漏れ (lint が受け持つ)
 資源の数を set_count の外で書く・資源の数える「すべて」の待機の数を登録と取り外しの外で書く	lint	lint:unset-targets	数を書く正しい場所での計算の誤り (audit と model が受け持つ)
+権限の変更で、割り当ての判定に使った数と確定の後に残るマッピングの数が違う (結合が範囲の先まで進む)	model	test:the_mapping_quota_is_judged_by_the_count_the_change_leaves	計画を経ずに数を判定する書き方 (lint が受け持つ)
+権限の変更が計画 (plan_protect) を経ずに割り当てを判定する	lint	lint:mapping-count-planned	計画の数え方そのものの誤り (model が受け持つ)
+cfg の下でしか作られない関数の変異体が weekly mutants で生き残りとして数えられる・等価な変異体が理由と試験なしに除かれる	lint	lint:mutants-cfg-only	除外の理由の正しさ (人のレビューが受け持つ)

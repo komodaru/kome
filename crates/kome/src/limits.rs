@@ -178,10 +178,16 @@ mod tests {
         // どの上限も既定値と違う値にして、名前と数の組から同じものを作り直す。
         let mut changed = Limits::DEFAULT;
         let mut names = Vec::new();
+        let mut written = Vec::new();
         Limits::DEFAULT.each(|name, value| {
             changed = changed.with_named(name, value / 2 + 3).unwrap();
             names.push(name);
+            written.push((name, value / 2 + 3));
         });
+        // 書いた値を、そのまま読み戻す。
+        let mut read = Vec::new();
+        changed.each(|name, value| read.push((name, value)));
+        assert_eq!(read, written);
         let mut rebuilt = Limits::DEFAULT;
         changed.each(|name, value| {
             assert_ne!(Limits::DEFAULT.with_named(name, value), Some(Limits::DEFAULT), "{name}");

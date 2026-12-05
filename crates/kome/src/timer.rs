@@ -576,8 +576,13 @@ fn last_period(limit: Bound, at: Instant, period: Option<Period>) -> Option<(u64
 /// まとめて進めるタイマの期限 `entry` を、一周期ずつ処理したときに最後の周期を処理する順へ並べる鍵
 /// (理由は [`Kernel::coast`])。小さい方が先。
 ///
-/// 鍵は (最後の周期の時刻, 周期の途中で登録し直した期限か, 周期の長い順, 初めの期限の遅い順, 元の登録順)。
-/// 最後の周期が初めの期限そのもの (追加の周期が無い) なら、元の登録順だけで並ぶ。
+/// 鍵は (最後の周期の時刻, 周期タイマか, 周期の長い順, 初めの期限の遅い順, 元の登録順)。周期の無いタイマは
+/// 時刻と元の登録順だけで並ぶ。
+///
+/// 追加の周期が無い周期タイマ (最後の周期が初めの期限そのもの) も、追加の周期があるものと同じ鍵で並べる。
+/// 最後の周期の時刻が同じ二つの周期タイマは、周期が違えば次回の時刻が違う (次回の順は時刻で決まり、並べた順は
+/// 見えない)。周期が同じなら、追加の周期が無い方が初めの期限が遅く、一周期ずつ処理したときと同じく先に並ぶ
+/// (自前レビュー 282563c の週次の変異試験: 追加の周期が無いものを別に扱う分岐は、結果を変えなかった)。
 ///
 /// # 契約
 /// - 前: なし
@@ -587,7 +592,7 @@ fn coast_key(timers: &Arena<kind::Timer, Timer>, limit: Bound, entry: DueEntry) 
     let Due::Timer(timer) = entry.what else { return plain };
     let period = timers.get(timer).and_then(|record| record.armed).and_then(|armed| armed.period);
     match (period, last_period(limit, entry.at, period)) {
-        (Some(period), Some((extra, last))) if extra != 0 => (last, true, Reverse(period.get().nanos()), Reverse(entry.at), entry.seq),
+        (Some(period), Some((_, last))) => (last, true, Reverse(period.get().nanos()), Reverse(entry.at), entry.seq),
         (Some(_) | None, Some(_) | None) => plain,
     }
 }

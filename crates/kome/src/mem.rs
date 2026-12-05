@@ -158,6 +158,47 @@ impl Mapping {
     }
 }
 
+/// [`Kernel::plan_protect`] の結果。
+#[derive(Debug)]
+pub(crate) enum Protecting {
+    /// 範囲の全体が既にその権限: 何も変えず、今の世代を返す。
+    Unchanged(MapGen),
+    /// 変える計画。
+    Change(ProtectPlan),
+}
+
+/// 権限の変更の計画 ([`Kernel::plan_protect`])。確定 ([`Kernel::protect`]) はこの値だけを使う。
+#[derive(Debug)]
+pub(crate) struct ProtectPlan {
+    /// 範囲の最初と最後の番地。
+    start: u64,
+    last: u64,
+    /// 範囲に掛かる最初と最後のマッピングの位置。
+    first: usize,
+    end: usize,
+    /// 範囲の先頭で分けて、新しい権限にする部分 (最初のマッピングが範囲より前から始まるとき)。
+    middle: Option<Mapping>,
+    /// 範囲の末尾で分けて、元の権限で残る部分 (最後のマッピングが範囲より後まで続くとき)。
+    right: Option<Mapping>,
+    /// 分割で参照が一つ増える実体と、分けた直後の権限。
+    grown: [Option<(BackingId, Prot)>; 2],
+    /// 確定の後のマッピングの数 (割り当ての判定に使う)。
+    pub(crate) count: usize,
+    /// 権限が減る部分があるか。
+    reduces: bool,
+}
+
+impl ProtectPlan {
+    /// 範囲の端での分割で増える項目の数。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 先頭と末尾のうち、分ける部分がある側の数 (0 から 2) @test(protect_needs_full_coverage_and_splits_at_both_ends)
+    fn splits(middle: Option<&Mapping>, right: Option<&Mapping>) -> usize {
+        usize::from(middle.is_some()).saturating_add(usize::from(right.is_some()))
+    }
+}
+
 /// 一つのマッピングの内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MappingInfo {
@@ -682,7 +723,6 @@ impl Kernel {
         let mut cut_bytes = 0u64;
         let mut cut_backed = 0u32;
         let mut split = false;
-        let mut removed = 0usize;
         for mapping in space.maps.iter().skip(first).take_while(|mapping| mapping.start <= last) {
             let from = mapping.start.max(start);
             let to = mapping.last.min(last);
@@ -690,9 +730,6 @@ impl Kernel {
             bytes = bytes.saturating_add(piece).saturating_add(1);
             if mapping.start < start && mapping.last > last {
                 split = true;
-            }
-            if mapping.start >= start && mapping.last <= last {
-                removed = removed.saturating_add(1);
             }
             if let Some(backing) = mapping.backing() {
                 cut_bytes = cut_bytes
@@ -712,7 +749,9 @@ impl Kernel {
         }
         let generation = space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
         let backed = space.backed.checked_sub(cut_bytes).ok_or(Error::Broken(Invariant::MemLayout))?;
-        let count = space.maps.len().saturating_add(usize::from(split)).saturating_sub(removed);
+        // 割り当ては増える変更だけを拒む (Ceiling::refuses)。外す変更で数が増えるのは、一つのマッピングの内側を
+        // 外して二つに分けるときだけで、そのとき外れる項目は無い (一つ増える)。それ以外は増えない。
+        let count = space.maps.len().saturating_add(usize::from(split));
         self.ceiling(process, Metered::Mappings).admit(wide(space.maps.len()), wide(count), Resource::Mappings)?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         owner.space.maps.reserve(usize::from(split))?;
@@ -772,23 +811,15 @@ impl Kernel {
         Ok(bytes)
     }
 
-    /// 範囲の権限を変える。範囲のすべてが実体のあるマッピングでなければ、何も変えずに
-    /// 拒否する。範囲の端をまたぐマッピングは分割し、変更の後、隣り合う項目が同じ権限で
-    /// 同じ実体の続きを見せていれば一つにまとめる。
-    ///
-    /// 範囲の全体が既に `prot` なら、何も変えずに今の世代を返す (分割も中断の要求もしない)。
-    /// 権限が減る部分が無い変更 (増やすだけ) は、世代を進めるが、実行中のスレッドを止めない。
-    /// 古い世代で検証したマッピングは、変更の前より狭い権限しか持たないからである。
+    /// 権限の変更の計画: 範囲を確かめ、分割で増える項目と、変更の後にまとまる項目を数える。何も変えない。
+    /// [`Kernel::protect`] はこの計画の数で割り当てを判定してから確定する。試験は、確定の後に残った数が計画の
+    /// 数と一致することを確かめる (自前レビュー 282563c §R2-1: 確定の結合が計画より先まで進み、数がずれていた)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。範囲が揃っていないか幅を超えれば拒む。範囲に隙間があれば `Refused(NotMapped)`、予約だけの部分があれば `Refused(NotBacked)`。マッピングの数・実体の参照・世代が尽きれば `Exhausted(..)` @test(protect_needs_full_coverage_and_splits_at_both_ends) @test(protect_counts_the_mappings_left_after_merging)
-    /// - 後: 全体が既に `prot` なら何も変えずに今の世代を返す。そうでなければ端を分割して権限を変え、続いている項目をまとめ、世代を一つ進めて返す。減らす変更なら実行中の古い世代に中断を求める @test(protect_needs_full_coverage_and_splits_at_both_ends) @test(protecting_to_the_same_protection_changes_nothing) @test(protect_round_trips_do_not_fragment_a_mapping) @test(only_a_change_that_takes_a_permission_away_stops_running_threads)
-    /// - 変える: self.processes, self.backings, self.threads, self.ready, self.effects
-    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
-    /// - 順序: 減らす変更の後、古い世代の実行が残る間はそのプロセスへ貸さない @tla(MemBarrier:NoLendBehindBarrier) @tla(MemBarrier:StaleAreAsked)
-    /// - 不変: マッピングは揃い、重ならない @inv(MEM-2) @inv(MEM-3) @verus(splitting_keeps_the_order) @verus(joining_keeps_the_order)
-    pub fn protect(&mut self, process: ProcessId, range: GuestRange, prot: Prot) -> Result<MapGen, Error> {
+    /// - 拒む: [`Kernel::protect`] と同じ (割り当てと世代の尽きを除く)
+    /// - 後: 全体が既に `prot` なら今の世代。そうでなければ、分けた部分、増える実体の参照、確定の後のマッピングの数 @test(the_mapping_quota_is_judged_by_the_count_the_change_leaves)
+    pub(crate) fn plan_protect(&self, process: ProcessId, range: GuestRange, prot: Prot) -> Result<Protecting, Error> {
         let owner = self.alive(process)?;
         let space = &owner.space;
         let (start, last, first) = space.locate(range)?;
@@ -813,13 +844,13 @@ impl Kernel {
             end = end.saturating_add(1);
         }
         if !changes {
-            return Ok(space.generation());
+            return Ok(Protecting::Unchanged(space.generation()));
         }
         let head = *space.maps.get(first).ok_or(Error::Broken(Invariant::MemLayout))?;
         let tail = *space.maps.get(end).ok_or(Error::Broken(Invariant::MemLayout))?;
         let middle = if head.start < start { head.tail_from(start) } else { None };
         let right = last.checked_add(1).and_then(|from| tail.tail_from(from));
-        let extra = usize::from(middle.is_some()).saturating_add(usize::from(right.is_some()));
+        let extra = ProtectPlan::splits(middle.as_ref(), right.as_ref());
         // 分割で増えるマッピングの数を、実体ごとに先に確かめる。分けた直後の権限は元のマッピングのもの。
         let grown = [middle.and_then(|middle| middle.backing().map(|backing| (backing, head.prot))), right.and_then(|right| right.backing().map(|backing| (backing, tail.prot)))];
         for (at, grew) in grown.iter().enumerate() {
@@ -849,8 +880,37 @@ impl Kernel {
             merges = merges.saturating_add(usize::from(piece.continues_into(after)));
         }
         let count = space.maps.len().saturating_add(extra).saturating_sub(merges);
-        self.ceiling(process, Metered::Mappings).admit(wide(space.maps.len()), wide(count), Resource::Mappings)?;
-        let generation = space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
+        Ok(Protecting::Change(ProtectPlan { start, last, first, end, middle, right, grown, count, reduces }))
+    }
+
+    /// 範囲の権限を変える。範囲のすべてが実体のあるマッピングでなければ、何も変えずに
+    /// 拒否する。範囲の端をまたぐマッピングは分割し、変更の後、隣り合う項目が同じ権限で
+    /// 同じ実体の続きを見せていれば一つにまとめる。
+    ///
+    /// 範囲の全体が既に `prot` なら、何も変えずに今の世代を返す (分割も中断の要求もしない)。
+    /// 権限が減る部分が無い変更 (増やすだけ) は、世代を進めるが、実行中のスレッドを止めない。
+    /// 古い世代で検証したマッピングは、変更の前より狭い権限しか持たないからである。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。範囲が揃っていないか幅を超えれば拒む。範囲に隙間があれば `Refused(NotMapped)`、予約だけの部分があれば `Refused(NotBacked)`。マッピングの数・実体の参照・世代が尽きれば `Exhausted(..)` @test(protect_needs_full_coverage_and_splits_at_both_ends) @test(protect_counts_the_mappings_left_after_merging)
+    /// - 後: 全体が既に `prot` なら何も変えずに今の世代を返す。そうでなければ端を分割して権限を変え、続いている項目をまとめ、世代を一つ進めて返す。減らす変更なら実行中の古い世代に中断を求める @test(protect_needs_full_coverage_and_splits_at_both_ends) @test(protecting_to_the_same_protection_changes_nothing) @test(protect_round_trips_do_not_fragment_a_mapping) @test(only_a_change_that_takes_a_permission_away_stops_running_threads)
+    /// - 変える: self.processes, self.backings, self.threads, self.ready, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence)
+    /// - 順序: 減らす変更の後、古い世代の実行が残る間はそのプロセスへ貸さない @tla(MemBarrier:NoLendBehindBarrier) @tla(MemBarrier:StaleAreAsked)
+    /// - 不変: マッピングは揃い、重ならない @inv(MEM-2) @inv(MEM-3) @verus(splitting_keeps_the_order) @verus(joining_keeps_the_order)
+    pub fn protect(&mut self, process: ProcessId, range: GuestRange, prot: Prot) -> Result<MapGen, Error> {
+        let plan = match self.plan_protect(process, range, prot)? {
+            Protecting::Unchanged(generation) => return Ok(generation),
+            Protecting::Change(plan) => plan,
+        };
+        let ProtectPlan { start, last, first, end, middle, right, grown, count, reduces } = plan;
+        let extra = ProtectPlan::splits(middle.as_ref(), right.as_ref());
+        // 計画は `self` を借りたまま作った。確定までに変わったものは無く、前の数と世代はそのまま読める。
+        let space = &self.alive(process)?.space;
+        let (before, generation) = (space.maps.len(), space.generation);
+        self.ceiling(process, Metered::Mappings).admit(wide(before), wide(count), Resource::Mappings)?;
+        let generation = generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         let maps = &mut owner.space.maps;
         maps.reserve(extra)?;
@@ -877,14 +937,18 @@ impl Kernel {
             mapping.prot = prot;
         }
         owner.space.generation = generation;
-        // 続いている項目をまとめる。範囲の一つ手前から始め、範囲を過ぎたら終える。
+        // 続いている項目をまとめる。範囲の一つ手前から始め、範囲の直後の番地 (範囲が空間の末尾までなら無い) から
+        // 始まる項目との組までで終える。割り当ては、この組までの結合を数えて判定した (`merges`)。その先の項目どうし
+        // が続いていても (対応づけは隣と結合しない) まとめない。まとめると、残る数が判定に使った数より少なくなる
+        // (自前レビュー 282563c §R2-1)。
+        let beyond = last.checked_add(1);
         let mut at = from.saturating_sub(1);
         loop {
             let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
             let maps = &mut owner.space.maps;
             let following = at.saturating_add(1);
             let (Some(current), Some(next)) = (maps.get(at).copied(), maps.get(following).copied()) else { break };
-            if current.start > last {
+            if beyond.is_some_and(|beyond| next.start > beyond) {
                 break;
             }
             if !current.continues_into(next) {

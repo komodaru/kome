@@ -444,16 +444,18 @@ impl<K: Kind, T> Arena<K, T> {
         Ok(id)
     }
 
-    /// 確保なしで、上限の中で、次の [`Arena::insert`] が成功するか ([`Arena::reserve`] が何も足さずに成功する状態か)。
+    /// 確保なしで、次の [`Arena::insert`] が入れる場所があるか。上限は見ない: 上限に達していれば、続く `insert`
+    /// が `Exhausted` で拒み、[`Arena::insert_reserved`] はそれを `Broken` にする (ここで上限も見ると、同じ判定が
+    /// 二か所に分かれ、片方を誤っても結果が変わらない。自前レビュー 282563c の週次の変異試験)。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 生きている数が上限より小さく、空きのスロットがあるか、確保なしで新しいスロットとその空きの列の場所を足せるときちょうど真 @test(an_insert_into_a_reserved_place_never_fails_but_an_unreserved_one_is_broken)
+    /// - 後: 空きのスロットがあるか、確保なしで新しいスロットとその空きの列の場所を足せるときちょうど真 @test(an_insert_into_a_reserved_place_never_fails_but_an_unreserved_one_is_broken) @test(a_reserved_place_needs_both_a_slot_and_room_in_the_free_list)
     fn has_room(&self) -> bool {
         let fresh = self.slots.len() < self.slots.capacity()
             && u32::try_from(self.slots.len()).is_ok()
             && self.free.capacity() > self.slots.len();
-        self.live < self.limit && (!self.free.is_empty() || fresh)
+        !self.free.is_empty() || fresh
     }
 
     /// 前もって [`Arena::reserve`] か [`Arena::reserve_many`] で取った場所へ入れる。取った場所があれば失敗しない
@@ -730,6 +732,36 @@ mod tests {
         assert_eq!(arena.remove(first), Some(1));
         let again = arena.insert_reserved(4).unwrap();
         assert_eq!((again.slot(), arena.get(again)), (first.slot(), Some(&4)));
+    }
+
+    /// 予約の無い挿入は、場所の一部だけがあっても確保せずに拒む: スロットの容量だけ、空きの列の容量だけ、
+    /// 両方。上限を超える予約は拒む。
+    #[test]
+    fn a_reserved_place_needs_both_a_slot_and_room_in_the_free_list() {
+        let broken = Err(Error::Broken(crate::error::Invariant::IdFresh));
+        // スロットの容量だけがある。
+        let mut arena = Things::new(InstanceId::new(1), 4);
+        arena.slots.reserve(1).unwrap();
+        assert!(arena.slots.capacity() > arena.slots.len() && arena.free.capacity() <= arena.slots.len());
+        assert_eq!(arena.insert_reserved(1), broken);
+        // 空きの列の容量だけがある。
+        let mut arena = Things::new(InstanceId::new(1), 4);
+        arena.free.reserve_total(4).unwrap();
+        assert!(arena.slots.capacity() == arena.slots.len() && arena.free.capacity() > arena.slots.len());
+        assert_eq!(arena.insert_reserved(1), broken);
+        assert_eq!((arena.len(), arena.slots.len()), (0, 0), "拒んだ挿入が何かを足した");
+        // 両方あれば、確保せずに入れる。
+        arena.slots.reserve(1).unwrap();
+        let capacity = (arena.slots.capacity(), arena.free.capacity());
+        assert!(arena.insert_reserved(1).is_ok());
+        assert_eq!((arena.slots.capacity(), arena.free.capacity()), capacity);
+        // 上限を超える数の予約は拒み、上限ちょうどは受け付ける。
+        let mut arena = Things::new(InstanceId::new(1), 2);
+        assert_eq!(arena.reserve_many(3), Err(Error::Exhausted(Resource::Objects)));
+        assert_eq!(arena.reserve_many(2), Ok(()));
+        arena.insert_reserved(1).unwrap();
+        assert_eq!(arena.reserve_many(2), Err(Error::Exhausted(Resource::Objects)));
+        assert_eq!(arena.reserve_many(1), Ok(()));
     }
 
     #[test]

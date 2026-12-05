@@ -475,8 +475,9 @@ impl Kernel {
     pub(crate) fn settle(&mut self, object: ObjectId) -> Result<(), Error> {
         let Some(entry) = self.objects.get(object) else { return Ok(()) };
         let len = entry.waiters.len();
-        // 待つ者が無いか数が 0 なら、確定する待機も詰める跡も無い。通知のたびの手数を増やさない。
-        if len == 0 || entry.count() == 0 {
+        // 数が 0 なら、確定する待機も詰める跡も無い。通知のたびの手数を増やさない (待つ者が無ければ、下の繰り返しが
+        // 一度も回らずに返る)。
+        if entry.count() == 0 {
             return Ok(());
         }
         // `kept` より前は残す待機、`kept` から `read` の手前は確定した待機の跡、`read` から後はまだ見ていない待機。

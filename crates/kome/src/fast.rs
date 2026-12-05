@@ -1619,6 +1619,45 @@ mod tests {
         assert_eq!((code.len(), code.holds(kept), code.holds(page)), (1, true, false));
     }
 
+    /// 表が集まりの変更に遅れている (別の表が頁を加えた) ときに頁を加えても、表は集まりに合ったことにしない。
+    /// 次に合わせるときに、遅れていた間に加わった頁の書き込みの側も空ける (自前レビュー 282563c の週次の
+    /// 変異試験: 「加えた、かつ直前に合っていた」の片方だけで合ったことにしても、どの試験も変わらなかった)。
+    #[test]
+    fn a_table_behind_the_code_set_stays_behind_after_adding_a_page() {
+        let (mut kernel, process, backing, layout) = world();
+        let mut code = kernel.code_pages(page()).unwrap();
+        let mut late: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
+        let mut other: SoftTlb<u32> = SoftTlb::new(process, page(), 8).unwrap();
+        // 実体の頁 0 と 1 を、実行できる場所 (0x1000) と書ける場所 (0x5000) に見せる。
+        map_observed(&mut kernel, &mut late, process, range(0x1000, 2 * PAGE), backed(backing, 0), Prot::READ_EXECUTE).unwrap();
+        map_observed(&mut kernel, &mut late, process, range(0x5000, 2 * PAGE), backed(backing, 0), Prot::READ_WRITE).unwrap();
+        other.sync(&kernel, &code);
+        late.fill(&kernel, &layout, &code, GuestAddr::new(0x5008), Access::Write).unwrap();
+        assert!(late.probe(GuestAddr::new(0x5008), Access::Write).is_some());
+        // 別の表が頁 0 を加える。遅れた表は知らない。
+        other.protect_code(&kernel, &mut code, GuestAddr::new(0x1000), Translator::Idle).unwrap();
+        // 遅れた表が頁 1 を加えても、頁 0 のことはまだ知らない。合わせると、頁 0 の書き込みの側も空く。
+        late.protect_code(&kernel, &mut code, GuestAddr::new(0x2000), Translator::Idle).unwrap();
+        late.sync(&kernel, &code);
+        assert_eq!(late.probe(GuestAddr::new(0x5008), Access::Write), None, "遅れていた間に加わったコードの頁へ書ける");
+    }
+
+    /// 隣り合う頁は重ならない (どちらの向きでも)。粒度が違っても、重なるのはバイトを共有するときだけ。
+    #[test]
+    fn adjacent_backing_pages_do_not_overlap() {
+        let (mut kernel, _, backing, _) = world();
+        let small = kernel.code_pages(page()).unwrap();
+        let big = kernel.code_pages(PageSize::new(2 * PAGE).unwrap()).unwrap();
+        let first = small.page_of(backing, BackingOffset::new(0));
+        let second = small.page_of(backing, BackingOffset::new(PAGE));
+        assert!(!first.overlaps(&second) && !second.overlaps(&first));
+        assert!(first.overlaps(&first));
+        let pair = big.page_of(backing, BackingOffset::new(0));
+        let next_pair = big.page_of(backing, BackingOffset::new(2 * PAGE));
+        assert!(pair.overlaps(&second) && second.overlaps(&pair));
+        assert!(!next_pair.overlaps(&second) && !second.overlaps(&next_pair));
+    }
+
     /// 実体の同じ頁を、実行できる場所 (`text`) と書ける場所 (`alias`) の二か所に見せたプロセス。表は `alias` への
     /// 書き込みを載せてある。
     struct Aliased {
