@@ -74,3 +74,7 @@ cargo mutants -p kome --profile mutants   # 変異試験 (週次)
 誤りを直したら、同じ誤りが戻らないようにする。型や API で防げるならそうする。防げないものは
 `crates/kome-lint/src/rules.rs` に規則を足し、その規則が検出しなければならない壊し方 (`breaks`) を
 一つ以上付ける。`cargo test -p kome-lint` が、壊し方ごとに検出を確かめる。
+
+## ライセンス
+
+[PolyForm Noncommercial License 1.0.0](LICENSE)。非営利の目的に限って使える。営利の目的で使うには、著作権者の別の許諾が要る。

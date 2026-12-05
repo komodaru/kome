@@ -1702,6 +1702,7 @@ pub const RULES: &[Rule] = &[
             |repo| repo.append(STORE_RS, "struct Marks { items: Vec<u32> }\nimpl Marks {\n    /// 消す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 最初の 1 を 0 にする\n    /// - 変える: なし\n    fn clear_one(&mut self) { if let Some(item) = self.items.iter_mut().find(|item| **item == 1) { *item = 0; } }\n}"),
         ],
     },
+    crate::license::RULE,
 ];
 
 /// 契約を求める範囲: カーネルと、それを動かす参照ホストと、記録・再生。試験・検査・計測の crate は外す。
