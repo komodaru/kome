@@ -84,8 +84,9 @@ jobs:
       - name: 合わせた数
         run: |
           mkdir -p all
+          # 一覧の無い shard (分類が 0 件) は飛ばし、ある分だけをつなぐ。
           for kind in caught missed timeout unviable; do
-            cat shards/*/"$kind".txt > "all/$kind.txt" 2>/dev/null || : > "all/$kind.txt"
+            find shards -name "$kind.txt" -exec cat {} + > "all/$kind.txt"
           done
           scripts/ci/mutants-summary.sh all "全体"
 

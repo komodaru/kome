@@ -110,6 +110,8 @@ fn protect_matches_a_model_of_page_labels_and_boundaries() {
                         let shown = format!("{layout:?} 0x{base:x} {from}..{to} {perm:?} 割り当て {quota:?}");
                         // 割り当ては、数が増えて上限を超えるときだけ拒む (前と後で比べる)。
                         let admitted = quota.is_none_or(|quota| after_count <= before_count || after_count <= quota);
+                        // 受理した変更ならモデルの後の配置、そうでなければ前の配置が残る。
+                        let left = after.filter(|_| admitted).unwrap_or(*layout);
                         match (after, admitted) {
                             (None, _) => {
                                 assert_eq!(result, Ok(generation), "{shown}");
@@ -128,7 +130,7 @@ fn protect_matches_a_model_of_page_labels_and_boundaries() {
                                 refused += 1;
                             }
                         }
-                        assert_eq!(wide(k.mapping_count(p).unwrap()), read_back(&k, p, &backings, base).count(), "{shown}");
+                        assert_eq!(wide(k.mapping_count(p).unwrap()), left.count(), "{shown}: マッピングの数");
                         k.audit().unwrap();
                         compared += 1;
                     }
