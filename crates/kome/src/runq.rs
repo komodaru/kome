@@ -10,11 +10,12 @@
 //! まま戻す。
 
 use crate::error::{Error, Invariant};
-use crate::id::{ProcessId, ThreadId};
+use crate::heap::{self, Ordered};
+use crate::id::{Arena, ProcessId, ThreadId, kind};
 use crate::kernel::Kernel;
 use crate::sched::Priority;
 use crate::store::plain_try_clone;
-use crate::thread::Run;
+use crate::thread::{Run, Thread};
 
 /// 列の一つの席。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,15 @@ pub(crate) const fn lent_before(a: (Priority, u64), b: (Priority, u64)) -> bool 
 }
 
 const BROKEN: Error = Error::Broken(Invariant::RunQueue);
+
+impl Ordered for Waiting {
+    const BROKEN: Error = BROKEN;
+
+    #[inline(always)]
+    fn precedes(&self, other: &Waiting) -> bool {
+        self.ahead_of(other)
+    }
+}
 
 impl Kernel {
     /// 実行待ちの末尾の順番を与えて、列へ入れる。容量は [`Kernel::create_thread`] が確保してある。
@@ -100,14 +110,12 @@ impl Kernel {
     /// - 失敗: 何も変えない
     /// - 不変: 列はヒープの順序を保つ @inv(RUN-2)
     pub(crate) fn unqueue(&mut self, at: usize) -> Result<Waiting, Error> {
-        let last = self.ready.len().checked_sub(1).ok_or(BROKEN)?;
-        self.ready.swap(at, last).ok_or(BROKEN)?;
-        let gone = self.ready.pop().ok_or(BROKEN)?;
+        let (gone, refill) = heap::detach(&mut self.ready, at)?;
         // 終了の途中では、スレッドの記録は既に無い。
         if let Some(entry) = self.threads.get_mut(gone.thread) {
             entry.queued = None;
         }
-        if at < last {
+        if let Some(at) = refill {
             self.place(at)?;
         }
         Ok(gone)
@@ -190,6 +198,22 @@ impl Kernel {
         Ok(())
     }
 
+    /// `at` の席を、ヒープの順序を保つ位置へ動かし、動いた席のスレッドへ位置を記録する。
+    ///
+    /// # 契約
+    /// - 前: `at` の席のほかはヒープの順序を保っている
+    /// - 拒む: 列が食い違えば `Broken(RunQueue)`
+    /// - 後: 列全体がヒープの順序で、動いた席のスレッドの位置の記録が正しい
+    /// - 変える: self.ready, self.threads
+    /// - 失敗: 何も変えない
+    /// - 不変: 列はヒープの順序を保ち、スレッドの位置の記録が列と一致する @inv(RUN-2)
+    // 呼ぶ側へ展開させない。出し入れの各所へ展開すると、実行権を借りて返す道の命令の数が 5% 余り増えた
+    // (bench-counts の「実行権を借りて返す」が 605 → 640)。
+    #[inline(never)]
+    fn place(&mut self, at: usize) -> Result<(), Error> {
+        heap::place(&mut self.ready, at, &mut |waiting, at| seat(&mut self.threads, waiting, at))
+    }
+
     /// # 契約
     /// - 前: なし
     /// - 拒む: `process` が無ければ `Broken(ProcessTree)`
@@ -198,95 +222,19 @@ impl Kernel {
         let owner = self.processes.get(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         Ok(owner.threads.get(at).copied())
     }
+}
 
-    /// `at` の席を、親より先なら上へ、子より後なら下へ動かし、動いた席の位置を記録する。
-    ///
-    /// # 契約
-    /// - 前: `at` は列の中の位置
-    /// - 拒む: 列が食い違えば `Broken(RunQueue)`
-    /// - 後: `at` の席が親より先なら上へ、子より後なら下へ動き、動いた席の位置が記録される
-    /// - 変える: self.ready, self.threads
-    /// - 失敗: 何も変えない
-    /// - 不変: 列はヒープの順序を保つ @inv(RUN-2)
-    fn place(&mut self, at: usize) -> Result<(), Error> {
-        let at = self.rise(at)?;
-        self.sink(at)
-    }
-
-    /// # 契約
-    /// - 前: `at` は列の中の位置で、`at` の部分木はヒープの順序を保つ
-    /// - 拒む: 列が食い違えば `Broken(RunQueue)`
-    /// - 後: 席を親より先でなくなるまで上へ動かし、最後の位置を返す。通った席の位置を記録する
-    /// - 変える: self.ready, self.threads
-    /// - 失敗: 何も変えない
-    /// - 不変: 列はヒープの順序を保つ @inv(RUN-2)
-    fn rise(&mut self, mut at: usize) -> Result<usize, Error> {
-        // 木の深さは usize のビット数を超えない。
-        for _ in 0..usize::BITS {
-            let Some(parent) = at.checked_sub(1).map(|below| below >> 1) else { break };
-            if !self.ahead(at, parent)? {
-                break;
-            }
-            self.ready.swap(at, parent).ok_or(BROKEN)?;
-            self.seat(at)?;
-            at = parent;
-        }
-        self.seat(at)?;
-        Ok(at)
-    }
-
-    /// # 契約
-    /// - 前: `at` は列の中の位置で、`at` の子の部分木はヒープの順序を保つ
-    /// - 拒む: 列が食い違えば `Broken(RunQueue)`
-    /// - 後: 席を子より後でなくなるまで下へ動かし、通った席の位置を記録する
-    /// - 変える: self.ready, self.threads
-    /// - 失敗: 何も変えない
-    /// - 不変: 列はヒープの順序を保つ @inv(RUN-2)
-    fn sink(&mut self, mut at: usize) -> Result<(), Error> {
-        for _ in 0..usize::BITS {
-            let left = at.saturating_mul(2).saturating_add(1);
-            let right = left.saturating_add(1);
-            let mut first = at;
-            if left < self.ready.len() && self.ahead(left, first)? {
-                first = left;
-            }
-            if right < self.ready.len() && self.ahead(right, first)? {
-                first = right;
-            }
-            if first == at {
-                break;
-            }
-            self.ready.swap(at, first).ok_or(BROKEN)?;
-            self.seat(at)?;
-            at = first;
-        }
-        self.seat(at)
-    }
-
-    /// 列の `a` の席を `b` の席より先に貸すか。
-    ///
-    /// # 契約
-    /// - 前: なし
-    /// - 拒む: どちらかが列の外なら `Broken(RunQueue)`
-    /// - 後: 列の `a` の席を `b` の席より先に貸すか
-    fn ahead(&self, a: usize, b: usize) -> Result<bool, Error> {
-        let a = self.ready.get(a).ok_or(BROKEN)?;
-        let b = self.ready.get(b).ok_or(BROKEN)?;
-        Ok(a.ahead_of(b))
-    }
-
-    /// `at` の席のスレッドへ、列の中の位置を記録する。
-    ///
-    /// # 契約
-    /// - 前: なし
-    /// - 拒む: `at` が列の外か、席のスレッドが無ければ `Broken(RunQueue)`
-    /// - 後: 席のスレッドの位置の記録が `at`
-    /// - 変える: self.threads
-    /// - 失敗: 何も変えない
-    /// - 不変: スレッドの位置の記録が列と一致する @inv(RUN-2)
-    fn seat(&mut self, at: usize) -> Result<(), Error> {
-        let thread = self.ready.get(at).ok_or(BROKEN)?.thread;
-        self.threads.get_mut(thread).ok_or(BROKEN)?.queued = Some(at);
-        Ok(())
-    }
+/// 列の席が `at` へ動いたとき、そのスレッドへ位置を記録する。
+///
+/// # 契約
+/// - 前: なし
+/// - 拒む: 席のスレッドが無ければ `Broken(RunQueue)`
+/// - 後: 席のスレッドの位置の記録が `at`
+/// - 変える: threads
+/// - 失敗: 何も変えない
+/// - 不変: スレッドの位置の記録が列と一致する @inv(RUN-2)
+#[inline(always)]
+fn seat(threads: &mut Arena<kind::Thread, Thread>, waiting: Waiting, at: usize) -> Result<(), Error> {
+    threads.get_mut(waiting.thread).ok_or(BROKEN)?.queued = Some(at);
+    Ok(())
 }

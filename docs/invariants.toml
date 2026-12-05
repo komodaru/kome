@@ -69,8 +69,8 @@ tests = [
     "crates/kome/src/tests.rs::threads_held_back_by_old_runs_return_in_their_original_order",
     "crates/kome-testkit/tests/sim.rs::every_property_holds_for_any_operation_sequence",
 ]
-proofs = ["the_lending_order_is_a_strict_total_order"]
-proved = "貸す順序 (lent_before) について、三つの席の優先度と実行待ちになった順番の全ての値。どの二つにも順序が付き、回らない。前提は無い。列 (ヒープ) の出し入れで形が保たれること、各スレッドが持つ位置が席と合うことは示していない。"
+proofs = ["the_lending_order_is_a_strict_total_order", "a_heap_keeps_its_order_and_every_seat", "rebuilding_puts_any_order_into_a_heap"]
+proved = "貸す順序 (lent_before) について、三つの席の優先度と実行待ちになった順番の全ての値。どの二つにも順序が付き、回らない。前提は無い。列 (ヒープ) の出し入れの手順 (heap.rs、期限の列と同じもの) は、小さな上限での証明: 4 項目までの任意の並びからの作り直しと、その後の一つの変更 (足す、順位を変える、外して埋める) で、ヒープの順序と、持ち主へ知らせた位置が席と合うことが保たれる。前提: 比べ方が狭義の全順序であること (lent_before は上の証明が示す)。5 項目より長い列と、変更の列は示していない (試験と決定的シミュレーション、audit が見る)。"
 models = [
     "RunPermits:QueueExact",
     "RunPermits:NoLendWhileSuspended",
@@ -412,6 +412,8 @@ tests = [
 proofs = [
     "instant_add_never_wraps",
     "a_period_moves_the_deadline_forward",
+    "a_heap_keeps_its_order_and_every_seat",
+    "rebuilding_puts_any_order_into_a_heap",
 ]
 models = [
     "Timers:OneToOne",
@@ -423,7 +425,7 @@ models = [
 modelled = "Timers は、タイマ二つ (周期の違う資源二つへの通知)・期限つきか期限なしの待機一つについて、設定・停止・待機・時刻の前進の全ての順序を、時刻 3 まで調べる。モデルは期限を一つずつ処理する。調べるのは設計であり、Rust のコードではない。"
 tied = "生成した表は使わない。状態と遷移の全体を、scripts/ci/tla.sh が TLC の状態グラフと実際の Kernel の動きを突き合わせて、過不足なく一致することを確かめる (crates/kome/src/conform.rs、docs/tla-conformance.md)。実装はまとめて進める経路 (Kernel::coast) を通り、仕事の目安が 1 の Kernel と既定の Kernel の両方で同じ結果になることも確かめる。"
 tested = "同じ資源へ通知する複数のタイマ、多数のタイマ、時刻の範囲の端、仕事の量の上限は、tests の差分試験 (一つずつ進めた世界との比較)、audit の数え直し、決定的シミュレーションが見る。"
-proved = "時刻の加算と周期の加算について、u64 の全ての値。前提は無い。期限の列の順序と advance の処理は Kani では示していない (TLA+ の Timers と突き合わせ、audit の数え直し、試験、決定的シミュレーションが見る)。"
+proved = "時刻の加算と周期の加算について、u64 の全ての値。前提は無い。期限の列の出し入れの手順 (heap.rs、実行待ちの列と同じもの) は、小さな上限での証明: 4 項目までの任意の並びからの作り直しと、その後の一つの変更 (足す、先頭などの期限を変える、外して埋める) で、ヒープの順序と持ち主へ知らせた位置が保たれる。前提: 比べ方が狭義の全順序であること ((時刻, 登録順) の辞書順)。advance の処理と、まとめて進める経路は Kani では示していない (TLA+ の Timers と突き合わせ、audit の数え直し、試験、決定的シミュレーションが見る)。"
 scope = "時刻は外から与える仮想時刻で、戻らない。実時間との対応は Host が持つ。周期と周期の下限は 0 を表せない型 (Period) で、周期タイマの次の期限は必ず後になる。一度の advance が処理する期限の数には目安 (Limits::advance_batch) があり、残りがあれば区切って返る。区切っても、起床の順序・結果・通知の数は変わらない。"
 
 [[invariant]]

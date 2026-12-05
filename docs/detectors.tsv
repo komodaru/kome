@@ -45,3 +45,4 @@ cargo-mutants が試験の補助関数を変異させ、生き残りに数える
 待ちの判定 (Any は最初に数の残る対象、All は全ての対象に数が残る) が数以外の何かに左右される	model	test:a_wait_is_decided_by_the_counts_alone	対象が 4 つ以上の組 (Kani の上限の外。試験と DST が受け持つ)
 記録の入力の行の綴りが崩れていると再生が落ちる (照合値は通っている)	model	test:arbitrary_sealed_input_lines_never_panic	語の集まりに無い綴り (語の集まりを広げて足す)
 マッピングの数の割り当てを、変更の後に残る数でなく分割だけを足した数や、まとめを範囲の外まで広げた数で判定する (§R2-1 の型)	model	test:the_mapping_model_and_the_kernel_take_the_same_steps	3 頁より広い空間でだけ起きる形 (差分試験 the_mapping_quota_is_judged_by_the_count_the_change_leaves と決定的シミュレーションが受け持つ)
+実行待ちの列と期限の列の並べ替え手順 (rise/sink/取り外しの詰め直し/作り直し) の一方だけが崩れる、または座席番号が置き場所とずれる	model	test:the_shared_heap_steps_agree_with_a_sorted_list_over_long_runs	5 項目より大きなヒープ (Kani の上限の外。試験の長い列と DST が受け持つ)

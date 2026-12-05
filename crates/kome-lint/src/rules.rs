@@ -115,6 +115,8 @@ const EFFECT_RS: &str = "crates/kome/src/effect.rs";
 const ID_RS: &str = "crates/kome/src/id.rs";
 const SCHED_RS: &str = "crates/kome/src/sched.rs";
 const RUNQ_RS: &str = "crates/kome/src/runq.rs";
+const HEAP_RS: &str = "crates/kome/src/heap.rs";
+const DUE_RS: &str = "crates/kome/src/due.rs";
 const TRACE_RS: &str = "crates/kome-trace/src/lib.rs";
 const TRACE_WORDS_RS: &str = "crates/kome-trace/src/words.rs";
 const TRACE_TESTS_RS: &str = "crates/kome-trace/tests/cases/mod.rs";
@@ -129,7 +131,7 @@ const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
 /// 書き換えるメソッド (`&mut self`) の全てを Kani の集合に入れる型。席の勘定と Effect のキュー (台帳 FX-1)。
 const KANI_OWNERS: [&str; 2] = ["Seats", "Effects"];
 /// Kani の集合の大きさの下限。集合から関数を外すには、この値を下げる変更が要る (黙って外せない)。
-const KANI_SET_FLOOR: usize = 35;
+const KANI_SET_FLOOR: usize = 39;
 const WORDS: &str = "crates/kome-lint/src/escape-words.txt";
 
 /// すべての規則。
@@ -1093,7 +1095,10 @@ pub const RULES: &[Rule] = &[
             |repo| repo.append(MEM_RS, "fn shove(kernel: &mut Kernel, waiting: crate::runq::Waiting) {\n    let _ = kernel.ready.push(waiting);\n}"),
             |repo| repo.edit(MEM_RS, |text| text.replace("            self.hold_back(process)?;\n", "")),
             |repo| repo.edit(SCHED_RS, |text| text.replace("                self.let_in(process)?;\n", "")),
-            |repo| repo.edit(RUNQ_RS, |text| text.replace("        for _ in 0..usize::BITS {", "        loop {")),
+            |repo| repo.edit(HEAP_RS, |text| text.replacen("    for _ in 0..usize::BITS {", "    loop {", 1)),
+            // 列の手順を runq.rs へ書き戻す (二つの列が別々の手順を持つ形へ戻す)。
+            |repo| repo.append(RUNQ_RS, "fn sink(ready: &mut crate::store::List<Waiting>, at: usize) {\n    let _ = ready.swap(at, at.saturating_mul(2).saturating_add(1));\n}"),
+            |repo| repo.append(DUE_RS, "fn rise(due: &mut crate::store::List<DueEntry>, at: usize) {\n    let _ = due.swap(at, at.saturating_sub(1) >> 1);\n}"),
         ],
     },
     Rule {
@@ -3378,10 +3383,18 @@ fn run_queue_kept(repo: &Repo, report: &mut Report) {
             report.add(path, 1, format!("実行待ちの列の約束が崩れている: {what}"));
         }
     }
-    // 並べ替えの繰り返しは、木の深さで必ず止まる形にする。
-    let runq = repo.text(RUNQ_RS);
-    if runq.matches("        for _ in 0..usize::BITS {").count() != 2 || runq.contains("loop {") {
-        report.add(RUNQ_RS, 1, "席を上下へ動かす繰り返しは、回数に上限のある形 (`for _ in 0..usize::BITS`) で書く");
+    // 並べ替えの繰り返しは、木の深さで必ず止まる形にする。手順は heap.rs の一つだけで、実行待ちの列と期限の列が
+    // 共に使う (Kani が a_heap_keeps_its_order_and_every_seat で示すのはこの手順。自前レビュー 282563c §R9)。
+    let heap = repo.text(HEAP_RS);
+    if heap.matches("    for _ in 0..usize::BITS {").count() != 2 || heap.contains("loop {") {
+        report.add(HEAP_RS, 1, "席を上下へ動かす繰り返しは、回数に上限のある形 (`for _ in 0..usize::BITS`) で書く");
+    }
+    for path in [RUNQ_RS, DUE_RS] {
+        let text = repo.text(path);
+        let own = [".swap(", "fn rise(", "fn sink("].iter().any(|needle| text.contains(needle));
+        if own || !text.contains("heap::place(") {
+            report.add(path, 1, "列の並べ替えは heap.rs の手順 (heap::place・heap::detach・heap::rebuild) だけで行う。列ごとの手順を持たない");
+        }
     }
 }
 

@@ -48,6 +48,7 @@ mod effect;
 mod error;
 mod exec;
 mod fast;
+mod heap;
 mod id;
 mod input;
 mod io;

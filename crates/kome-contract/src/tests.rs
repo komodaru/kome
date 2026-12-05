@@ -145,8 +145,10 @@ fn inferred_frame(files: &[(&str, &str)], path: &str, name: &str) -> String {
 #[test]
 fn opening_for_writing_and_writing_an_open_file_change_the_outside_files() {
     let source = "use std::io::Write;\n\
-        pub struct H { a: u32 }\n\
+        pub struct H { a: u32, log: Option<std::fs::File> }\n\
         impl H {\n\
+        \x20   pub fn by_file_options(&self) { let opener = std::fs::File::options(); let _ = opener.open(\"x\"); }\n\
+        \x20   pub fn by_held_file(&mut self) -> Result<(), ()> { let _ = self.log.as_mut().ok_or(())?.write_all(b\"a\"); Ok(()) }\n\
         \x20   pub fn by_options(&self) { let opener = std::fs::OpenOptions::new(); let _ = opener.open(\"x\"); }\n\
         \x20   pub fn by_handle(&self) { if let Ok(mut file) = std::fs::File::create(\"x\") { let _ = file.write_all(b\"a\"); } }\n\
         \x20   pub fn only_reads(&self) { let _ = std::fs::File::open(\"x\"); }\n\
@@ -154,6 +156,9 @@ fn opening_for_writing_and_writing_an_open_file_change_the_outside_files() {
     let files = [("src/h.rs", source)];
     assert_eq!(inferred_frame(&files, "src/h.rs", "by_options"), crate::OUTSIDE_FILES);
     assert_eq!(inferred_frame(&files, "src/h.rs", "by_handle"), crate::OUTSIDE_FILES);
+    assert_eq!(inferred_frame(&files, "src/h.rs", "by_file_options"), crate::OUTSIDE_FILES);
+    // 欄の型 (`Option<File>`) が持つ開いたファイルは、取り出すだけのメソッドを通しても開いたファイルを指す。
+    assert!(inferred_frame(&files, "src/h.rs", "by_held_file").contains(crate::OUTSIDE_FILES));
     assert_eq!(inferred_frame(&files, "src/h.rs", "only_reads"), "");
 }
 
@@ -216,4 +221,12 @@ fn methods_are_found_through_field_types_other_files_and_macros() {
     assert_eq!(inferred_frame(&files, "src/s.rs", "ticks"), "self.m");
     // `&mut self` を一つも書かないマクロが作る型のメソッドは、受け手を変えない。
     assert_eq!(inferred_frame(&files, "src/s.rs", "levels"), "");
+}
+
+#[test]
+fn calling_a_closure_taken_by_unique_reference_changes_it() {
+    let source = "pub fn call_it(f: &mut impl FnMut(u32), g: &impl Fn(u32)) { f(1); g(2); }\n";
+    let files = [("src/c.rs", source)];
+    // `&mut` の閉包は呼ぶと変わり、共有の参照の閉包は変わらない。
+    assert_eq!(inferred_frame(&files, "src/c.rs", "call_it"), "f");
 }

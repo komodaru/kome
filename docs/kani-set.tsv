@@ -36,3 +36,7 @@ lent_before	crates/kome/src/runq.rs	the_lending_order_is_a_strict_total_order
 page_base	crates/kome/src/fast.rs	a_code_page_is_the_one_granule_that_holds_the_byte
 stop_allowed	crates/kome/src/sched.rs	a_stop_reason_is_accepted_only_when_it_fits
 decide	crates/kome/src/wait.rs	a_wait_is_decided_by_the_counts_alone
+place	crates/kome/src/heap.rs	a_heap_keeps_its_order_and_every_seat
+sink	crates/kome/src/heap.rs	a_heap_keeps_its_order_and_every_seat
+rebuild	crates/kome/src/heap.rs	rebuilding_puts_any_order_into_a_heap
+detach	crates/kome/src/heap.rs	a_heap_keeps_its_order_and_every_seat

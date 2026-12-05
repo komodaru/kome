@@ -23,7 +23,8 @@ use crate::wait::{WaitMode, WaitOutcome};
 use crate::process::{Ceiling, ExitCode};
 use crate::runq::lent_before;
 use crate::sched::{Budget, Next, Priority, Stop, WorkerId, after_stop, stop_allowed};
-use crate::store::Queue;
+use crate::heap;
+use crate::store::{List, Queue};
 use crate::time::{Duration, Instant, Period};
 
 fn any_range() -> GuestRange {
@@ -674,4 +675,142 @@ fn a_wait_is_decided_by_the_counts_alone() {
     // 数を読めない対象があれば、その失敗をそのまま返す。
     let broken = crate::wait::decide(mode, [Ok(1), Err(Error::Broken(Invariant::WaitOnce))]);
     assert!(broken == Err(Error::Broken(Invariant::WaitOnce)));
+}
+
+/// 証明する列の長さの上限 (足す項目の番号はこの値)。
+const HEAP_MAX: usize = 4;
+
+/// 証明の列の項目 (上位 8 ビットが順位、下位 8 ビットが持ち主の番号) の、持ち主の番号。
+fn some_id(item: u16) -> usize {
+    usize::from(item & 0xff)
+}
+
+/// 証明の列の項目: 順位 `rank` の、番号 `id` の持ち主。
+fn some_item(rank: u8, id: usize) -> u16 {
+    (u16::from(rank) << 8) | u16::try_from(id).unwrap_or(0xff)
+}
+
+/// 列がヒープの順序で、全ての項目の持ち主が覚えている位置がその項目の位置か。
+fn some_heap_holds(items: &List<u16>, seats: &[usize; HEAP_MAX + 1]) -> bool {
+    let mut at = 0usize;
+    while at < items.len() {
+        let Some(item) = items.get(at).copied() else { return false };
+        if seats.get(some_id(item)) != Some(&at) {
+            return false;
+        }
+        if let Some(parent) = at.checked_sub(1).map(|below| below >> 1)
+            && items.get(parent).is_none_or(|parent| item < *parent)
+        {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// 任意の並び (`len` 項目まで、順位は任意、番号は 0 から順に) の列。
+fn some_list(len: usize, ranks: &[u8; HEAP_MAX + 1]) -> Option<List<u16>> {
+    let mut items: List<u16> = List::new();
+    if items.reserve_total(HEAP_MAX + 1).is_err() {
+        return None;
+    }
+    let mut id = 0usize;
+    while id < len {
+        if items.push_within(some_item(ranks[id], id)).is_err() {
+            return None;
+        }
+        id += 1;
+    }
+    Some(items)
+}
+
+/// ヒープの手順 (heap.rs) は、任意の並びを作り直すと、ヒープの順序になり、全ての持ち主が位置を知る
+/// (期限の列をまとめて進めた後の並べ直し。台帳 TIME-1。自前レビュー 282563c §R9)。
+#[kani::proof]
+#[kani::unwind(6)]
+fn rebuilding_puts_any_order_into_a_heap() {
+    let ranks: [u8; HEAP_MAX + 1] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= HEAP_MAX);
+    let Some(mut items) = some_list(len, &ranks) else { return };
+    let mut seats = [usize::MAX; HEAP_MAX + 1];
+    assert!(heap::rebuild(&mut items, &mut |item: u16, at| {
+        seats[some_id(item)] = at;
+        Ok(())
+    })
+    .is_ok());
+    assert!(items.len() == len);
+    assert!(some_heap_holds(&items, &seats));
+}
+
+/// 実行待ちの列と期限の列が使うヒープの手順 (heap.rs) は、ヒープの順序で全ての持ち主が位置を知っている列への
+/// 一つの変更 (末尾へ足して並べる、ある項目の順位を変えて並べる、ある項目を外して埋めた位置を並べる) の後も、
+/// ヒープの順序と位置の記録を保ち、外した項目だけが無くなる (台帳 RUN-2、TIME-1。自前レビュー 282563c §R9)。
+/// 手順は項目の型によらず `Ordered::precedes` だけで比べるので、狭義の全順序を持つ小さな項目 (u16) で示す。
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_heap_keeps_its_order_and_every_seat() {
+    let ranks: [u8; HEAP_MAX + 1] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= HEAP_MAX);
+    let Some(mut items) = some_list(len, &ranks) else { return };
+    // 項目 i が位置 i にあり、それがヒープの順序である列だけを始まりにする。
+    let mut seats = [usize::MAX; HEAP_MAX + 1];
+    let mut id = 0usize;
+    while id < len {
+        seats[id] = id;
+        id += 1;
+    }
+    kani::assume(some_heap_holds(&items, &seats));
+    let at: usize = kani::any();
+    let change: u8 = kani::any();
+    kani::assume(change < 3);
+    let mut gone = None;
+    let changed = match change {
+        0 => {
+            assert!(items.push_within(some_item(ranks[HEAP_MAX], HEAP_MAX)).is_ok());
+            heap::place(&mut items, len, &mut |item: u16, at| {
+                seats[some_id(item)] = at;
+                Ok(())
+            })
+        }
+        1 => {
+            kani::assume(at < len);
+            let Some(item) = items.get_mut(at) else { return };
+            *item = some_item(ranks[HEAP_MAX], some_id(*item));
+            heap::place(&mut items, at, &mut |item: u16, at| {
+                seats[some_id(item)] = at;
+                Ok(())
+            })
+        }
+        _ => {
+            kani::assume(at < len);
+            let detached = heap::detach(&mut items, at);
+            assert!(detached.is_ok());
+            let Ok((item, refill)) = detached else { return };
+            gone = Some(some_id(item));
+            seats[some_id(item)] = usize::MAX;
+            match refill {
+                Some(refill) => heap::place(&mut items, refill, &mut |item: u16, at| {
+                    seats[some_id(item)] = at;
+                    Ok(())
+                }),
+                None => Ok(()),
+            }
+        }
+    };
+    assert!(changed.is_ok());
+    assert!(some_heap_holds(&items, &seats));
+    // 項目の数は、足せば一つ増え、外せば一つ減り、外した項目だけが無い。
+    let expected = match change {
+        0 => len + 1,
+        1 => len,
+        _ => len - 1,
+    };
+    assert!(items.len() == expected);
+    let mut index = 0usize;
+    while index < items.len() {
+        assert!(items.get(index).is_some_and(|item| Some(some_id(*item)) != gone));
+        index += 1;
+    }
 }

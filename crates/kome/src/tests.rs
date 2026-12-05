@@ -6428,3 +6428,76 @@ fn lookups_answer_exactly_at_the_edges_of_a_mapping() {
     assert_eq!(crate::lookup::first_ending_at_or_after(&table, 0x20), 1);
     assert_eq!(crate::lookup::first_ending_at_or_after(&table, 0x40), 2);
 }
+
+/// ヒープの手順 (heap.rs) を、長い操作の列で、全てを並べた手本と比べる。Kani の証明は 5 項目までなので、
+/// 深い木と、変更の積み重ねはこの試験が見る (自前レビュー 282563c §R9)。
+#[test]
+fn the_shared_heap_steps_agree_with_a_sorted_list_over_long_runs() {
+    use crate::heap;
+    use crate::store::List;
+    let mut items: List<u16> = List::new();
+    items.reserve_total(256).unwrap();
+    // 持ち主の番号 (下位 8 ビット) ごとの、覚えている位置。
+    let mut seats = [usize::MAX; 256];
+    let mut model: Vec<u16> = Vec::new();
+    let mut state = 0x2545_f491_u32;
+    let mut next = |bound: u32| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state % bound
+    };
+    let mut free: Vec<u16> = (0..=255).collect();
+    for _ in 0..rounds_or(20_000, 300) {
+        let choice = next(4);
+        let mut tell = |item: u16, at: usize| {
+            seats[usize::from(item & 0xff)] = at;
+            Ok(())
+        };
+        match choice {
+            0 | 1 if !free.is_empty() => {
+                let id = free.swap_remove(usize::try_from(next(u32::try_from(free.len()).unwrap())).unwrap());
+                let item = (u16::try_from(next(16)).unwrap() << 8) | id;
+                let last = items.len();
+                items.push_within(item).unwrap();
+                heap::place(&mut items, last, &mut tell).unwrap();
+                model.push(item);
+            }
+            2 if !model.is_empty() => {
+                let at = usize::try_from(next(u32::try_from(items.len()).unwrap())).unwrap();
+                let (gone, refill) = heap::detach(&mut items, at).unwrap();
+                if let Some(refill) = refill {
+                    heap::place(&mut items, refill, &mut tell).unwrap();
+                }
+                model.retain(|item| *item != gone);
+                free.push(gone & 0xff);
+            }
+            3 if !model.is_empty() => {
+                let at = usize::try_from(next(u32::try_from(items.len()).unwrap())).unwrap();
+                let item = items.get_mut(at).unwrap();
+                let old = *item;
+                *item = (u16::try_from(next(16)).unwrap() << 8) | (old & 0xff);
+                let new = *item;
+                heap::place(&mut items, at, &mut tell).unwrap();
+                *model.iter_mut().find(|item| **item == old).unwrap() = new;
+            }
+            _ => {
+                // 順序を崩してから並べ直す (期限をまとめて書き換えた後の並べ直し)。
+                let len = items.len();
+                for at in 0..len / 2 {
+                    items.swap(at, len - 1 - at).unwrap();
+                }
+                heap::rebuild(&mut items, &mut tell).unwrap();
+            }
+        }
+        // 先頭は手本の最小、全ての項目は親より先でなく、全ての持ち主は自分の位置を知っている。
+        assert_eq!(items.get(0).copied(), model.iter().min().copied());
+        assert_eq!(items.len(), model.len());
+        for (at, item) in items.iter().enumerate() {
+            assert_eq!(seats[usize::from(item & 0xff)], at);
+            if let Some(parent) = at.checked_sub(1).map(|below| below >> 1) {
+                assert!(items.get(parent).unwrap() < item);
+            }
+        }
+    }
+}

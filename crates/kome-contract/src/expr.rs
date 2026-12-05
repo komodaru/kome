@@ -389,6 +389,14 @@ impl<'a> Flow<'a> {
                     if writes_files(&call.func) {
                         self.write_interior(Place::whole(OUTSIDE_FILES));
                     }
+                    // `&mut` で受け取った閉包 (`seat: &mut impl FnMut(..)`) を呼ぶと、その閉包の状態が変わる。
+                    if let syn::Expr::Path(path) = &*call.func
+                        && let Some(name) = path.path.get_ident().map(ToString::to_string)
+                        && self.unique_base(&name)
+                        && let Some(place) = self.tracked(&name)
+                    {
+                        self.write(place);
+                    }
                 }
             }
         }
