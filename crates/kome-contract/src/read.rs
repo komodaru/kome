@@ -105,7 +105,8 @@ pub(super) fn guard_type(ty: &syn::Type, guards: &BTreeSet<String>) -> bool {
 /// 書き込める guard を返す錠の型 (`lock()` などの戻り値)。中身を `*guard = ..` で書き換えられる。
 pub(super) const GUARD_TYPES: [&str; 4] = ["MutexGuard", "RwLockWriteGuard", "MappedMutexGuard", "MappedRwLockWriteGuard"];
 
-/// ファイルの中で、書き換えられる参照を中に持つ型の別名 (`type Guard<'a> = MutexGuard<'a, S>`)。
+/// ファイルの中で、書き換えられる参照を中に持つ型の別名 (`type Guard<'a> = MutexGuard<'a, S>`) と、それを
+/// 一つだけ包む tuple の構造体 (`struct Waited<'a>(Result<Guard<'a>, E>)`、[`wrapped`])。
 pub(super) fn lending_aliases(file: &syn::File) -> BTreeSet<String> {
     let mut aliases = BTreeSet::new();
     // 別名の別名も見つかるまで繰り返す (別名の数より多くは回らない)。
@@ -116,11 +117,23 @@ pub(super) fn lending_aliases(file: &syn::File) -> BTreeSet<String> {
                 && lends_type(&alias.ty, &aliases) {
                     aliases.insert(alias.ident.to_string());
                 }
+            if let Some(name) = wrapped(item, &aliases) {
+                aliases.insert(name);
+            }
         }
         if aliases.len() == before {
             return aliases;
         }
     }
+}
+
+/// `item` が、書き換えられる参照を中に持つ値を一つだけ包む tuple の構造体なら、その名前。
+fn wrapped(item: &syn::Item, guards: &BTreeSet<String>) -> Option<String> {
+    let syn::Item::Struct(item) = item else { return None };
+    let syn::Fields::Unnamed(fields) = &item.fields else { return None };
+    let mut fields = fields.unnamed.iter();
+    let (Some(only), None) = (fields.next(), fields.next()) else { return None };
+    lends_type(&only.ty, guards).then(|| item.ident.to_string())
 }
 
 /// 戻り値の `&mut T` の `T` の名前。`Result` と `Option` の中も見る。

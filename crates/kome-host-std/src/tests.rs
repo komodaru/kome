@@ -337,8 +337,10 @@ fn three_due_timers() -> Result<(Host<u32, FailOnce>, kome::ProcessId, kome::Obj
     Ok((Host::new(kernel, FailOnce::default(), Clock::manual(Instant::from_nanos(10))), process, object))
 }
 
-/// 一度の settle は kome の目安の分の期限だけを処理し、残っていれば `more` を真で返す (錠を持つ時間が
-/// 期限の数によらない。レビュー 3d324ba §4)。残りは次の settle が続きから処理する。
+/// 別々の時刻の期限なら、一度の settle は kome が区切った所までを処理し、残っていれば `more` を真で返す
+/// (レビュー 3d324ba §4)。残りは次の settle が続きから処理する。目安を超える場合は
+/// `one_settle_fires_every_deadline_of_one_instant_past_the_batch` と
+/// `effects_that_set_deadlines_keep_one_settle_going_past_the_batch` が示す。
 #[test]
 fn one_settle_fires_at_most_one_batch_of_deadlines() {
     let (host, process, object) = three_due_timers().unwrap();
@@ -349,6 +351,88 @@ fn one_settle_fires_at_most_one_batch_of_deadlines() {
         assert_eq!(guard.kernel.signal_count(process, object), Ok(count));
     }
     assert_eq!((guard.kernel.now(), guard.kernel.next_deadline()), (Instant::from_nanos(10), None));
+}
+
+/// 目安 1、worker 一つの kome と、そのプロセス一つ。
+fn batch_of_one() -> (Kernel, kome::ProcessId) {
+    let limits = Limits::DEFAULT.with_workers(1).with_advance_batch(core::num::NonZeroU32::MIN);
+    let mut kernel = Kernel::new(InstanceId::new(1), limits).unwrap();
+    let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
+    (kernel, process)
+}
+
+/// 同じ時刻に並ぶ期限は、kome が分けずに処理するので、目安 1 でも一度の settle で全て処理する (目安は処理量の
+/// 上限ではない。Host::settle の説明。レビュー 3c0c986 §1)。
+#[test]
+fn one_settle_fires_every_deadline_of_one_instant_past_the_batch() {
+    const TIMERS: u64 = 256;
+    let (mut kernel, process) = batch_of_one();
+    let object = kernel.create_object(process, kome::SignalSpec::new(kome::SignalMode::Keep, TIMERS)).unwrap();
+    for _ in 0..TIMERS {
+        let timer = kernel.create_timer(process, object).unwrap();
+        kernel.arm_timer(timer, Instant::from_nanos(5), None).unwrap();
+    }
+    let host = Host::new(kernel, FailOnce::default(), Clock::manual(Instant::from_nanos(10)));
+    let mut guard = host.inner.state.lock().unwrap();
+    let settled = host.settle(&mut guard).unwrap();
+    assert_eq!((settled.changed, settled.more), (true, false));
+    assert_eq!(guard.kernel.signal_count(process, object), Ok(TIMERS));
+    assert_eq!((guard.kernel.now(), guard.kernel.next_deadline()), (Instant::from_nanos(10), None));
+}
+
+/// 待機が終わるたびに、待機を登録し直して今の時刻へタイマを設定し直す Personality。`left` 回まで続ける。
+struct Rearm {
+    left: u32,
+    rounds: u32,
+    timer: kome::TimerId,
+    object: kome::ObjectId,
+}
+
+impl Personality<u32> for Rearm {
+    fn stopped(&mut self, _kernel: &mut Kernel, _contexts: &mut Contexts<u32>, _ran: &Ran) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn effect(&mut self, kernel: &mut Kernel, effect: Effect) -> Result<(), Error> {
+        let Effect::WaitDone { thread, .. } = effect else { return Ok(()) };
+        self.rounds = self.rounds.saturating_add(1);
+        if self.left == 0 {
+            return Ok(());
+        }
+        self.left = self.left.saturating_sub(1);
+        let started = kernel.wait(thread, &[self.object], kome::WaitMode::Any, kome::Deadline::Never, kome::Interruptible::No)?;
+        assert_eq!(started, kome::WaitStart::Blocked, "数は待機が消費したので、登録し直した待機は待つ");
+        kernel.arm_timer(self.timer, kernel.now(), None)
+    }
+
+    fn finished(&self) -> bool {
+        false
+    }
+}
+
+/// 頼まれた仕事の処理が今の時刻へ期限を足し続けると、kome の advance が毎回残りなしで返っても、目安 1 の一度の
+/// settle がその連鎖を最後まで処理する (Host::settle の説明: 仕事を処理した周はもう一度回る。目安は処理量と
+/// 錠を持つ時間の上限ではない。レビュー 3c0c986 §1)。どの callback も自分では繰り返さない。
+#[test]
+fn effects_that_set_deadlines_keep_one_settle_going_past_the_batch() {
+    const ROUNDS: u32 = 256;
+    let (mut kernel, process) = batch_of_one();
+    let object = kernel.create_object(process, kome::SignalSpec::new(kome::SignalMode::Consume, 1)).unwrap();
+    let timer = kernel.create_timer(process, object).unwrap();
+    let (thread, _) = kernel.create_thread(process, Start::Ready).unwrap();
+    let permit = kernel.grant(WorkerId::new(0)).unwrap().unwrap();
+    assert_eq!(kernel.relinquish(permit, Stop::Trap, kome::Budget::new(1)).unwrap(), kome::ThreadFate::Servicing);
+    let started = kernel.wait(thread, &[object], kome::WaitMode::Any, kome::Deadline::Never, kome::Interruptible::No).unwrap();
+    assert_eq!(started, kome::WaitStart::Blocked);
+    kernel.arm_timer(timer, Instant::from_nanos(5), None).unwrap();
+    let host = Host::new(kernel, Rearm { left: ROUNDS - 1, rounds: 0, timer, object }, Clock::manual(Instant::from_nanos(10)));
+    let mut guard = host.inner.state.lock().unwrap();
+    let settled = host.settle(&mut guard).unwrap();
+    assert_eq!((settled.changed, settled.more), (true, false));
+    assert_eq!((guard.personality().rounds, guard.personality().left), (ROUNDS, 0));
+    assert_eq!((guard.kernel.now(), guard.kernel.next_deadline()), (Instant::from_nanos(10), None));
+    assert_eq!(guard.kernel.thread_phase(thread), Ok(ThreadPhase::Servicing));
+    guard.kernel.audit().unwrap();
 }
 
 /// 期限を区切って処理する間、錠を待っている別の入口は、区切りで錠を取れる (取り直す側が順番を

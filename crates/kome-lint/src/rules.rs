@@ -643,6 +643,11 @@ pub const RULES: &[Rule] = &[
             Keep { path: WEEKLY, needle: "cargo mutants -p kome -p kome-host-std -p kome-trace ", why: "変異試験は kome だけでなく、参照ホストと記録と再生の crate にも掛ける (初めて掛けた回に生き残りが 9 件あった。自前レビュー 282563c §R4)", broken: "cargo mutants -p kome " },
             Keep { path: WEEKLY, needle: "          if [[ \"$status\" != 0 && \"$status\" != 3 ]]; then\n            exit \"$status\"", why: "生き残り (2) と変異の前の試験の失敗 (4) だけで失敗させる。時間切れだけの回 (3) は検出した扱いで、毎週の失敗に本当の生き残りが埋もれない (自前レビュー 282563c §R3-3)", broken: "          if [[ \"$status\" != 0 && \"$status\" != 3 && \"$status\" != 2 ]]; then\n            exit \"$status\"" },
             Keep { path: WEEKLY, needle: "      - name: 生き残った変異と時間切れの変異を残す\n        if: ${{ always() }}", why: "時間切れの一覧は、失敗しない回も残す", broken: "      - name: 生き残った変異と時間切れの変異を残す\n        if: ${{ failure() }}" },
+            Keep { path: WEEKLY, needle: "        run: scripts/ci/mutants-summary.sh mutants.out \"shard ${{ matrix.shard }}\"\n", why: "時間切れは成功にしても検出とは別に数えて見せる (レビュー 3c0c986 §5)", broken: "" },
+            Keep { path: WEEKLY, needle: "    needs: mutants\n    if: ${{ always() }}", why: "分けた回の数を合わせた表は、生き残りで失敗した回も作る", broken: "    needs: mutants\n" },
+            Keep { path: WEEKLY, needle: "          scripts/ci/mutants-summary.sh all \"全体\"\n", why: "6 つの回の分類ごとの数を合わせて見せる", broken: "" },
+            Keep { path: "scripts/ci/mutants-summary.sh", needle: "if [ \"$timeout\" -ne 0 ]; then\n    echo \"::warning ", why: "時間切れがあれば警告の注記を出す (成功の回に埋もれない)", broken: "if false; then\n    echo \"::warning " },
+            Keep { path: "scripts/ci/mutants-summary.sh", needle: "| 時間切れ (timeout。検出とは数えない) | $timeout |", why: "時間切れを検出と別の行に数える", broken: "" },
         ],
         breaks: &[
             |repo| repo.edit(WEEKLY, |text| text.replace(" --shard ${{ matrix.shard }}/6", "")),
@@ -720,7 +725,7 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "host-turns",
-        about: "参照ホストは錠を一度持つ間に kome の目安の分の期限だけを処理し、残りは錠を譲って取り直してから続ける。錠を持つ時間が期限の数や過ぎた周期の数によらない (レビュー 3d324ba §4)",
+        about: "参照ホストの期限の処理は kome の advance を一度ずつ呼び、kome が区切って返ったら (more が真)、錠を譲って取り直してから続ける。錠を取る所は全て入口を数える (レビュー 3d324ba §4。目安は上限ではない: 規則 claims-match)",
         check: host_turns,
         keeps: &[
             Keep { path: HOST_RS, needle: "                return Ok(Settled { changed, more: true });", why: "settle は区切って返った期限が残れば、錠の中で続けずに返る", broken: "                continue;" },
@@ -735,6 +740,30 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(HOST_RS, |text| text.replace("            guard = self.hand_over(guard)?;\n        }\n    }", "            drop(guard);\n            guard = self.admit(self.lock(self.arrive()))?;\n        }\n    }")),
             |repo| repo.edit(HOST_RS, |text| text.replace("                guard = self.hand_over(guard)?;\n                continue;", "                drop(guard);\n                guard = self.admit(self.lock(self.arrive()))?;\n                continue;")),
             |repo| repo.edit(HOST_RS, |text| text.replacen("let mut guard = self.admit(self.lock(self.arrive()))?;", "let mut guard = self.lock(self.arrive())?;", 1)),
+            // 巻き戻しの見張りが、入口を数えずに錠を待つ (レビュー 3c0c986 §4)。
+            |repo| repo.edit(HOST_RS, |text| text.replacen("if let Ok(mut guard) = self.host.admit(self.host.lock(self.host.arrive())) {", "if let Ok(mut guard) = self.host.inner.state.lock() {", 1)),
+        ],
+    },
+    Rule {
+        id: "claims-match",
+        about: "文書とコメントが実装の保証より強いことを書かない: 錠を持つ時間の上限は保証しない、周期のまとめ処理一回は O(D + T log T)、錠を放した後に期限が残らないのは処理を終えた時点だけ (レビュー 3c0c986 §1)",
+        check: crate::claims::claims_match,
+        keeps: &[
+            Keep { path: HOST_TESTS_RS_INNER, needle: "fn one_settle_fires_every_deadline_of_one_instant_past_the_batch() {", why: "同じ時刻の期限で、一度の settle が目安を超えることを示す", broken: "fn one_instant() {" },
+            Keep { path: HOST_TESTS_RS_INNER, needle: "fn effects_that_set_deadlines_keep_one_settle_going_past_the_batch() {", why: "頼まれた仕事が足す期限で、一度の settle が目安を超えることを示す", broken: "fn chain() {" },
+            Keep { path: ARCHITECTURE_MD, needle: "- 処理を終えて戻る時点 (", why: "参照ホストの説明が、処理を終えた時点の状態を書く", broken: "- 戻る時点 (" },
+            Keep { path: ARCHITECTURE_MD, needle: "- 続けるために錠を譲る途中 (", why: "参照ホストの説明が、区切りの間に見える途中の状態を書く", broken: "- 途中 (" },
+        ],
+        breaks: &[
+            // 以前の Host::settle の説明 (錠を持つ時間が期限の数によらない)。
+            |repo| repo.edit(HOST_RS, |text| text.replacen("錠を持つ時間の上限は保証しない", "錠を持つ時間は期限の数や過ぎた周期の数によらない", 1)),
+            // 行をまたいだ文も見る。
+            |repo| repo.append(HOST_RS, "/// 一度に錠を持つ時間は\n/// 目安の分の仕事で抑えられる。\nfn held() {}"),
+            |repo| repo.append(BENCH_MD, "参照ホストが錠を持つ時間は、\n目安の分の仕事で抑えられる。"),
+            // 以前のタイマの概要 (列の長さに比例)。
+            |repo| repo.append(TIMER_RS, "//! まとめて進める一回の仕事は、先頭のタイマだけなら列の長さの対数、そうでなければ\n//! 列の長さに比例する。"),
+            // 以前のアーキテクチャ文書 (錠を放した後に期限が残らない)。
+            |repo| repo.append(ARCHITECTURE_MD, "区切って残った期限は同じ錠の中で処理し終える。錠を放した後に今の時刻までの期限が\n残らないことは、Shuttle の筋書きが確かめる。"),
         ],
     },
     Rule {
@@ -2082,6 +2111,14 @@ fn host_turns(repo: &Repo, report: &mut Report) {
         let calls = line.matches("self.lock(").count();
         if calls != 0 && !line.trim_start().starts_with("//") && line.matches("self.admit(self.lock(self.arrive()))").count() != calls {
             report.add(HOST_RS, at.saturating_add(1), "錠を取る所が、入口の数えを前後で進めていない (self.admit(self.lock(self.arrive())) で取る。譲る側から見えない入口は、区切りの間に入れない)");
+        }
+    }
+    // 錠そのものに触れるのは Host::lock だけ (他の所は、入口を数えずに錠を待つことになる)。`host_fail_late` は
+    // 変異の見本 (cfg) で、製品には入らない。
+    let lock_body = host_fn(text, "fn lock(&self");
+    for (at, line) in text.lines().enumerate() {
+        if line.contains("inner.state.lock()") && !lock_body.contains(line) && !line.contains("cfg!(host_fail_late)") {
+            report.add(HOST_RS, at.saturating_add(1), "錠を Host::lock の外で直に取っている (入口を数えずに待つと、区切りで錠を譲る側から見えない)。self.admit(self.lock(self.arrive())) で取る");
         }
     }
     // 錠を区切る所 (settle を続きから呼ぶ所) は、放して取り直すのではなく譲る。

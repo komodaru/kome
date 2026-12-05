@@ -230,3 +230,28 @@ fn calling_a_closure_taken_by_unique_reference_changes_it() {
     // `&mut` の閉包は呼ぶと変わり、共有の参照の閉包は変わらない。
     assert_eq!(inferred_frame(&files, "src/c.rs", "call_it"), "f");
 }
+
+/// guard を一つだけ包む tuple の構造体は guard として読む (レビュー 3c0c986 §4: 参照ホストの `Waited`)。読まなければ、
+/// 包みを返す関数が貸すと読めず (中の `lock()` の書き込みを数え落として「変える」が空に読める)、包みを受け取る関数も
+/// guard を受け取ると読めない。
+#[test]
+fn a_struct_wrapping_a_guard_lends_what_the_guard_lends() {
+    let source = "use std::sync::{Mutex, MutexGuard};\n\
+        type Guard<'a> = MutexGuard<'a, u32>;\n\
+        struct Waited<'a>(Result<Guard<'a>, ()>);\n\
+        pub struct S { state: Mutex<u32>, count: u32 }\n\
+        impl S {\n\
+        \x20   fn lock(&self) -> Waited<'_> {\n\
+        \x20       Waited(self.state.lock().map_err(|_| ()))\n\
+        \x20   }\n\
+        }\n";
+    let facts = facts(&[("src/s.rs", source)], "src/s.rs");
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(facts[0].contains(" 変える=[self.state] "), "{}", facts[0]);
+    let file = syn::parse_file(source).unwrap();
+    let guards = read::lending_aliases(&file);
+    assert!(guards.contains("Waited") && guards.contains("Guard"), "{guards:?}");
+    // 二つの値を包む構造体や、guard を持たない包みは数えない。
+    let others = syn::parse_file("struct Two<'a>(MutexGuard<'a, u32>, u32);\nstruct Plain(u32);\n").unwrap();
+    assert_eq!(read::lending_aliases(&others), BTreeSet::new());
+}

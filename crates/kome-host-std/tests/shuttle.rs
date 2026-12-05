@@ -279,7 +279,9 @@ fn tick(host: &Host<Actor, Town>) {
         host.wait_until(|state| state.personality().process_exited || state.kernel.next_deadline().is_some()).unwrap();
         let (exited, due, now) =
             host.with(|state| (state.personality().process_exited, state.kernel.next_deadline(), state.kernel.now())).unwrap();
-        // 錠を放した後に、今の時刻までの期限が残っていない (時刻が進まない呼び出しでも処理している)。
+        // 直前の入口は最後の settle の more が偽になるまで処理してから錠を放したので、今の時刻までの期限が残っていない
+        // (時刻が進まない呼び出しでも処理している)。目安は既定のままで区切り (more が真) は起きないので、区切りの
+        // 途中の状態はここでは見えない。
         assert!(due.is_none_or(|due| due > now), "時刻 {now:?} までの期限 {due:?} が残っている");
         if exited {
             return;

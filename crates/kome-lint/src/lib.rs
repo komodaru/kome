@@ -8,6 +8,7 @@
 //! 依存を持たないこと、OS の語彙を持ち込まないこと、台帳と実装と検証が食い違わないこと。
 
 pub use kome_contract as contract;
+mod claims;
 pub mod cover;
 pub mod dup;
 mod flux_shapes;
