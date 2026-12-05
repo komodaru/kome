@@ -562,7 +562,7 @@ struct Arrived(());
 struct Fired {
     /// 期限が来たか。
     fired: bool,
-    /// 今の時刻までの期限がまだ残っているか (目安の分を処理して区切った)。
+    /// 今の時刻までの期限がまだ残っているか (kome の advance が区切って返った)。
     more: bool,
 }
 
