@@ -737,15 +737,15 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "miri-rounds",
-        about: "kome のライブラリの試験 (CI の miri ジョブが Miri の下で全て動かす) で、千回以上の繰り返し (入れ子なら Miri の下の回数の積、自前レビュー 282563c §R3-4) は rounds / rounds_or か cfg!(miri) で Miri の下の回数を決める。Miri の一歩は千倍ほど遅く、決めていない繰り返しはジョブの 45 分の上限を超えて、残りの試験が動かないまま打ち切られる (自前レビュー 538391c の直しの CI)",
+        about: "kome のライブラリの試験 (CI の miri ジョブが Miri の下で全て動かす) で、千回以上の繰り返し (入れ子なら Miri の下の回数の積、自前レビュー 282563c §R3-4) は rounds / rounds_or か cfg!(miri) で Miri の下の回数を決める。Miri の一歩は千倍ほど遅く、決めていない繰り返しはジョブの上限 (90 分) を超えて、残りの試験が動かないまま打ち切られる (自前レビュー 538391c の直しの CI)",
         check: miri_rounds,
         keeps: &[
             Keep { path: TESTS_RS, needle: "pub(crate) fn rounds_or(full: usize, miri: usize) -> usize {\n    if cfg!(miri) { full.min(miri) } else { full }\n}", why: "Miri の下の回数を決める関数が、Miri の下で回数を減らしている", broken: "pub(crate) fn rounds_or(full: usize, miri: usize) -> usize {\n    if cfg!(miri) { full.max(miri) } else { full }\n}" },
         ],
         breaks: &[
             |repo| repo.edit(FAST_RS, |text| text.replace("for _ in 0..crate::tests::rounds_or(4000, 600) {", "for _ in 0..4000 {")),
-            |repo| repo.edit(TESTS_RS, |text| text.replace("for round in 0..rounds_or(2_000, 100) {", "for round in 0..2_000u64 {")),
-            |repo| repo.edit(TESTS_RS, |text| text.replace("    for _ in 0..rounds_or(40, 1) {", "    for _ in 0..rounds(40) {").replace("        for _ in 0..rounds_or(200, 15) {", "        for _ in 0..200 {")),
+            |repo| repo.edit(TESTS_RS, |text| text.replace("for round in 0..rounds_or(2_000, 200) {", "for round in 0..2_000u64 {")),
+            |repo| repo.edit(TESTS_RS, |text| text.replace("    for _ in 0..rounds_or(40, 4) {", "    for _ in 0..rounds(40) {").replace("        for _ in 0..rounds_or(200, 50) {", "        for _ in 0..200 {")),
         ],
     },
     Rule {
@@ -2093,12 +2093,12 @@ fn miri_rounds(repo: &Repo, report: &mut Report) {
                 let rest = &line[start.saturating_add(6)..];
                 let count = miri_count(rest);
                 if !line.contains("rounds") && !line.contains("cfg!(miri)") && count.is_some_and(|count| count >= MIRI_FREE_ROUNDS) {
-                    report.add(path, at.saturating_add(1), format!("{} 回の繰り返しは、rounds_or などで Miri の下の回数を決める (Miri の CI ジョブの 45 分に収める)", count.unwrap_or_default()));
+                    report.add(path, at.saturating_add(1), format!("{} 回の繰り返しは、rounds_or などで Miri の下の回数を決める (Miri の CI ジョブの 90 分に収める)", count.unwrap_or_default()));
                     continue;
                 }
                 let count = count.unwrap_or(1);
                 if enclosing.saturating_mul(count) >= MIRI_FREE_ROUNDS && !line.contains("cfg!(miri)") && enclosing > 1 {
-                    report.add(path, at.saturating_add(1), format!("外側の繰り返しとの積で Miri の下で {} 回になる。内側か外側を rounds_or で絞る (Miri の CI ジョブの 45 分に収める)", enclosing.saturating_mul(count)));
+                    report.add(path, at.saturating_add(1), format!("外側の繰り返しとの積で Miri の下で {} 回になる。内側か外側を rounds_or で絞る (Miri の CI ジョブの 90 分に収める)", enclosing.saturating_mul(count)));
                 }
                 here = here.saturating_mul(count);
             }

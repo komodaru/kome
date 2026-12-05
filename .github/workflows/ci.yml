@@ -94,7 +94,8 @@ jobs:
   miri:
     name: miri
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 全ての lib の試験を Miri の下で動かすと約 50 分 (2026-12-05)。上限は余裕を見て 90 分。
+    timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-11-26
       MIRIFLAGS: -Zmiri-disable-isolation
