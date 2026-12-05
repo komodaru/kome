@@ -6432,6 +6432,21 @@ fn lookups_answer_exactly_at_the_edges_of_a_mapping() {
 /// ヒープの手順 (heap.rs) を、長い操作の列で、全てを並べた手本と比べる。Kani の証明は 5 項目までなので、
 /// 深い木と、変更の積み重ねはこの試験が見る (自前レビュー 282563c §R9)。
 #[test]
+fn the_small_heap_items_are_ordered_strictly() {
+    use crate::heap::Ordered;
+    // 狭義の全順序: 自分より先ではなく、異なる二つにはちょうど一方向の順序が付く。等しい項目を先と言うと、
+    // 上へ動かす手順が同じ順位の項目を入れ替え続ける。
+    for a in [0u16, 1, 0x0100, 0x01ff, u16::MAX] {
+        assert!(!a.precedes(&a));
+        for b in [0u16, 1, 0x0100, 0x01ff, u16::MAX] {
+            if a != b {
+                assert_ne!(a.precedes(&b), b.precedes(&a));
+            }
+        }
+    }
+}
+
+#[test]
 fn the_shared_heap_steps_agree_with_a_sorted_list_over_long_runs() {
     use crate::heap;
     use crate::store::List;
