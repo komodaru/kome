@@ -12,3 +12,4 @@ replace < with == in Queue<T>::remove_first	外す要素の前と後ろのどち
 replace < with > in Queue<T>::remove_first	前と後ろのどちらをずらすかを逆にする。どちらも残りの順序を保つ	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap
 replace < with <= in Queue<T>::remove_first	前と後ろが同じ数のときにずらす側を変える。どちらも残りの順序を保つ	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap
 replace <= with > in Queue<T>::close_gap	区間の前と後ろのどちらをずらして閉じるかの選択 (近い方が速い)。どちらも残りの順序を保つ	a_queue_closes_gaps_and_removes_across_windows_and_the_wrap
+replace && with \|\| in Host<C, P>::wake	眠っている worker を、起こす理由が無くても起こすかどうかの選択。起こされた worker は貸せるスレッドも来た期限も無ければもう一度眠るので、どの worker が何を実行するかは変わらない	one_worker_and_the_waiter_never_miss_each_other

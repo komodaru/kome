@@ -25,4 +25,5 @@ exclude_re = [
     'replace < with > in Queue<T>::remove_first',
     'replace < with <= in Queue<T>::remove_first',
     'replace <= with > in Queue<T>::close_gap',
+    'replace && with \|\| in Host<C, P>::wake',
 ]

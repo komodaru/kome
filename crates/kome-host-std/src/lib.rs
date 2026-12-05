@@ -524,7 +524,7 @@ impl Turnstile {
     ///
     /// # 契約
     /// - 前: `seen` は錠を放す前に読んだ取った回数で、錠は放してある @caller
-    /// - 後: 待っている者がいないか、`seen` の後に誰かが錠を取った @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
+    /// - 後: 待っている者がいないか、`seen` の後に誰かが錠を取った @test(yielding_waits_until_the_queued_entry_has_taken_the_lock) @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
     fn yield_to_queued(&self, seen: u64) {
         while self.queued.load(Ordering::SeqCst) != 0 && self.entries.load(Ordering::SeqCst) == seen {
             yield_now();
@@ -993,17 +993,19 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// # 契約
     /// - 前: なし
     /// - 拒む: 時計が実時間で進むなら、何も変えずに `RealTimeClock` (ホストを閉じない) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)。錠が壊れていれば `Poisoned`。後の処理の失敗は [`Host::with`] と同じ
-    /// - 後: 時計の時刻が、前の時刻と `to` の遅くない方になり、段階が `Failed` でなければ kome の時刻がそこまで進んで、その時刻までの期限は残っていない。時刻が進んだら、眠っている worker と待っている者は全て起こされている @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
+    /// - 後: 時計の時刻が、前の時刻と `to` の遅くない方になり、段階が `Failed` でなければ kome の時刻がそこまで進んで、その時刻までの期限は残っていない。待っている者は起こされ、期限を処理して貸せるスレッドか最も近い期限が変わったら眠っている worker も起こされている ([`Host::with`] の起こし方) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
     /// - 順序: 時刻を進めることと期限の処理は同じ錠の中で起こり、錠を放した後に、進めた時刻までの期限を待って眠り続ける worker はいない @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)
     /// - 変える: self.inner
     /// - 失敗: 変えうる self.inner — 時計は進み、途中まで処理した仕事は残り、段階は `Failed` に確定している。実時間の時計と壊れた錠では何も変えない @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)
     pub fn advance_clock(&self, to: Instant) -> Result<(), HostFault> {
         let Source::Manual(nanos) = &self.inner.clock.source else { return Err(HostFault::RealTimeClock) };
-        let moved = self.with(|_| nanos.fetch_max(to.nanos(), Ordering::SeqCst) < to.nanos());
-        if moved.as_ref().is_ok_and(|moved| *moved) {
-            self.wake_everyone();
-        }
-        moved.map(|_| ())
+        // 起こすのは with の wake に任せる: 進めた時刻までの期限を処理して、貸せるスレッドか最も近い期限が変われば、
+        // 眠っている worker を起こす (待っている者は毎回起こす)。どちらも変わらなければ、眠っている worker が待つ
+        // 期限はまだ来ていない (自前レビュー 282563c §R4-1: ここで全員を起こし直していたが、変異試験で、起こさなくても
+        // 試験の結果が変わらないことが分かった。起こし直す理由が無い)。
+        self.with(|_| {
+            nanos.fetch_max(to.nanos(), Ordering::SeqCst);
+        })
     }
 
     /// 閉じたときと失敗したときに、待っている全員を起こす。
@@ -1171,5 +1173,8 @@ fn flux_broken_host(count: u32) -> u32 {
     count + 1
 }
 
-#[cfg(all(test, not(any(loom, shuttle))))]
+// 変異試験 (cargo-mutants) が試験のモジュールと分かるのは、`#[cfg(test)]` を単独で持つ項目だけである
+// (自前レビュー 282563c §R4-1: `cfg(all(test, ..))` では試験の補助関数まで変異させていた)。
+#[cfg(test)]
+#[cfg(not(any(loom, shuttle)))]
 mod tests;

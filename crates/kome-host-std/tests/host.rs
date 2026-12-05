@@ -433,7 +433,7 @@ fn the_flat_store_keeps_contents_within_each_backing() {
     assert_eq!(store.create(a, 8192), Ok(()));
     assert_eq!(store.create(a, 1), Err(fault::DUPLICATE));
     assert_eq!(store.create(b, 4096), Ok(()));
-    assert_eq!(store.len(), 2);
+    assert_eq!((store.len(), store.is_empty()), (2, false));
     assert_eq!(store.write(a, BackingOffset::new(8190), b"xy"), Ok(()));
     assert_eq!(store.write(a, BackingOffset::new(8191), b"xy"), Err(fault::OUT_OF_BOUNDS));
     assert_eq!(store.write(a, BackingOffset::new(u64::MAX), b"x"), Err(fault::OUT_OF_BOUNDS));
@@ -448,6 +448,8 @@ fn the_flat_store_keeps_contents_within_each_backing() {
     assert_eq!(store.read(a, BackingOffset::new(0), &mut out), Err(fault::NO_BACKING));
     assert_eq!(store.write(a, BackingOffset::new(0), b"z"), Err(fault::NO_BACKING));
     assert_eq!(store.create(b, u64::MAX), Err(fault::DUPLICATE));
+    assert!(store.retire(b));
+    assert_eq!((store.len(), store.is_empty()), (0, true));
 }
 
 /// 時計と kome の時刻が同じでも、その時刻までの期限は全て処理する。区切って返った

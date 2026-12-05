@@ -38,3 +38,5 @@ cfg の下でしか作られない関数の変異体が weekly mutants で生き
 「すべて」の待機を、数が 0 の対象が無いと数えたのに成立していないまま確かめ直しが通す	model	test:a_wait_for_all_counted_as_ready_but_unsatisfied_is_an_internal_mismatch	数の食い違いそのもの (audit が受け持つ)
 週次の変異試験が時間切れだけの回も失敗し、本当の生き残りが埋もれる	lint	lint:weekly-mutants	時間切れの中の遅いだけの生き残り (時間切れの一覧を人が見る)
 入れ子の繰り返しの積が Miri の CI ジョブの 45 分を超える (外側も内側も千回に届かない)	lint	lint:miri-rounds	一回が重い試験の積み重ね (Miri の CI ジョブの時間を人が見る)
+cargo-mutants が試験の補助関数を変異させ、生き残りに数える (`cfg(all(test, ..))` のモジュール)	lint	lint:mutants-test-modules	試験の補助関数の誤り (試験そのものが受け持つ)
+変異試験を kome だけに掛け、参照ホストと記録と再生の試験の穴を見ない	lint	lint:weekly-mutants	生き残りの中身 (人が分類する)

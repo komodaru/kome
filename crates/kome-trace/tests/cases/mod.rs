@@ -284,6 +284,20 @@ proptest! {
         }
     }
 
+    /// 入力の行の末尾に語を足した記録 (照合値は付け直す) は、その行で読めない行として止まる (自前レビュー 282563c
+    /// §R4-2 の変異試験: 照合値を付け直さない傷だけを試していたので、行の終わりの確かめを外しても通った)。
+    #[test]
+    fn an_extra_word_on_an_input_line_stops_the_replay(ops in ops(), at in any::<prop::sample::Index>()) {
+        let (text, _) = record(&ops);
+        let mut lines: Vec<String> = contents(&text).unwrap().into_iter().map(str::to_owned).collect();
+        let inputs: Vec<usize> = (0..lines.len()).filter(|line| lines[*line].starts_with("> ")).collect();
+        prop_assume!(!inputs.is_empty());
+        let line = inputs[at.index(inputs.len())];
+        lines[line].push_str(" extra");
+        let stopped = replay(&sealed(&lines)).map(|replayed| replayed.steps).unwrap_err();
+        prop_assert!(matches!(stopped, Stopped::Malformed { line: at_line, .. } if at_line == line + 1), "{:?}", stopped);
+    }
+
     /// 返答を書き換えた記録 (照合値は付け直す) は、その行で不一致として止まる。
     #[test]
     fn a_changed_reply_is_a_mismatch_at_that_line(ops in ops(), at in any::<prop::sample::Index>()) {

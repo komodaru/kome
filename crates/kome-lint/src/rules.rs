@@ -570,6 +570,16 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "mutants-test-modules",
+        about: "試験のモジュールは `#[cfg(test)]` を単独で持つ。cargo-mutants は `cfg(all(test, ..))` の項目を試験と見分けず、試験の補助関数まで変異させて生き残りに数える (自前レビュー 282563c §R4-1)",
+        check: mutants_test_modules,
+        keeps: &[],
+        breaks: &[
+            |repo| repo.edit(HOST_RS, |text| text.replace("#[cfg(test)]\n#[cfg(not(any(loom, shuttle)))]\nmod tests;", "#[cfg(all(test, not(any(loom, shuttle))))]\nmod tests;")),
+            |repo| repo.append(KERNEL_RS, "#[cfg(any(test, kani))]\nfn helper() {}"),
+        ],
+    },
+    Rule {
         id: "mutants-cfg-only",
         about: "変異試験は、検証器だけがコンパイルする関数 (cfg(kani)・cfg(flux_broken)・cfg(verus_broken)) と、docs/mutants-equivalent.tsv に理由と両方の道を通す試験を書いた結果を変えない変異だけを外す。.cargo/mutants.toml の exclude_re は、そのどちらかとちょうど対応する (自前レビュー 282563c の週次の変異試験)",
         check: mutants_cfg_only,
@@ -628,6 +638,7 @@ pub const RULES: &[Rule] = &[
         about: "週次の変異試験は、変異を分けて並べて動かす。一つのジョブでは上限の時間に収まらず、打ち切られて、最後まで動いたことが無かった (自前レビュー e1d5472 §T1)",
         check: weekly_mutants,
         keeps: &[
+            Keep { path: WEEKLY, needle: "cargo mutants -p kome -p kome-host-std -p kome-trace ", why: "変異試験は kome だけでなく、参照ホストと記録と再生の crate にも掛ける (初めて掛けた回に生き残りが 9 件あった。自前レビュー 282563c §R4)", broken: "cargo mutants -p kome " },
             Keep { path: WEEKLY, needle: "          if [[ \"$status\" != 0 && \"$status\" != 3 ]]; then\n            exit \"$status\"", why: "生き残り (2) と変異の前の試験の失敗 (4) だけで失敗させる。時間切れだけの回 (3) は検出した扱いで、毎週の失敗に本当の生き残りが埋もれない (自前レビュー 282563c §R3-3)", broken: "          if [[ \"$status\" != 0 && \"$status\" != 3 && \"$status\" != 2 ]]; then\n            exit \"$status\"" },
             Keep { path: WEEKLY, needle: "      - name: 生き残った変異と時間切れの変異を残す\n        if: ${{ always() }}", why: "時間切れの一覧は、失敗しない回も残す", broken: "      - name: 生き残った変異と時間切れの変異を残す\n        if: ${{ failure() }}" },
         ],
@@ -680,6 +691,7 @@ pub const RULES: &[Rule] = &[
         about: "参照ホストの時計は Kernel の時刻より遅れない。写しから復元した Kernel を載せても期限が止まらない (自前レビュー 538391c §H1)",
         check: clock_follows_kernel,
         keeps: &[
+            Keep { path: HOST_RS, needle: "        self.with(|_| {\n            nanos.fetch_max(to.nanos(), Ordering::SeqCst);\n        })", why: "手で時計を進めるのは錠の中で、起こすのは Host::with の wake に任せる (進めた時刻までの期限を処理し、変わったときだけ眠っている worker を起こす。自前レビュー 282563c §R4-1)", broken: "        nanos.fetch_max(to.nanos(), Ordering::SeqCst);\n        self.with(|_| {\n        })" },
             Keep { path: HOST_RS, needle: "        let now = self.inner.clock.at_least(state.kernel.now());", why: "期限を処理する時刻は、時計を Kernel の時刻まで追いつかせてから読む", broken: "        let now = self.inner.clock.now();" },
             Keep { path: HOST_TESTS_RS, needle: "fn a_restored_kernel_keeps_its_deadlines_under_the_real_clock() {", why: "1 時間動いた Kernel の写しを実時間の時計で動かしても、10 ms のタイマが来る", broken: "fn restored_real() {" },
             Keep { path: HOST_TESTS_RS, needle: "fn a_restored_kernel_keeps_its_deadlines_under_a_manual_clock() {", why: "手で進める時計でも同じ", broken: "fn restored_manual() {" },
@@ -1845,6 +1857,20 @@ fn mutants_excluded(text: &str) -> Vec<&str> {
 
 /// .cargo/mutants.toml の exclude_re が、検証器だけがコンパイルする関数と、docs/mutants-equivalent.tsv に理由と
 /// 試験を書いた結果を変えない変異とをちょうど外し、それ以外を外さない。
+fn mutants_test_modules(repo: &Repo, report: &mut Report) {
+    for (path, text) in repo.all() {
+        if !(path.starts_with("crates/") && path.contains("/src/") && path.ends_with(".rs")) || path.starts_with("crates/kome-lint/") {
+            continue;
+        }
+        for (at, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            if code.contains("cfg(all(test") || code.contains("cfg(any(test") {
+                report.add(path, at.saturating_add(1), "試験の項目は `#[cfg(test)]` を単独で持つ (他の条件は別の `#[cfg(..)]` に分ける)。変異試験が試験の補助関数を変異させないように");
+            }
+        }
+    }
+}
+
 fn mutants_cfg_only(repo: &Repo, report: &mut Report) {
     let entries = mutants_excluded(repo.text(MUTANTS_TOML));
     if entries.is_empty() {
@@ -1857,7 +1883,7 @@ fn mutants_cfg_only(repo: &Repo, report: &mut Report) {
             report.add_at(repo, path, label.trim_end().rsplit("::").next().unwrap_or_default(), format!("検証器だけがコンパイルする {} を、変異試験の exclude_re で外していない (変異が必ず生き残る)", label.trim_end()));
         }
     }
-    let tests = repo.text(STORE_RS).to_owned() + repo.text(TESTS_RS);
+    let tests = [STORE_RS, TESTS_RS, HOST_TESTS_RS, HOST_TESTS_RS_INNER, "crates/kome-host-std/tests/loom.rs"].map(|path| repo.text(path)).concat();
     for entry in &entries {
         if let Some(described) = entry.strip_prefix("replace ") {
             // 結果を変えない変異: 理由と試験の行がちょうど一つあり、変異させる関数が実在する。
@@ -1877,8 +1903,9 @@ fn mutants_cfg_only(repo: &Repo, report: &mut Report) {
                 None => described.split_whitespace().next().unwrap_or_default(),
             };
             let function = owner.rsplit("::").next().unwrap_or_default();
-            if function.is_empty() || !kernel_files(repo).any(|(_, text)| text.contains(&format!("fn {function}"))) {
-                report.add_at(repo, MUTANTS_TOML, entry, format!("exclude_re の `{entry}` の関数が kome に無い"));
+            let declared = |text: &str| text.contains(&format!("fn {function}"));
+            if function.is_empty() || !(kernel_files(repo).any(|(_, text)| declared(text)) || declared(repo.text(HOST_RS))) {
+                report.add_at(repo, MUTANTS_TOML, entry, format!("exclude_re の `{entry}` の関数が kome にも kome-host-std にも無い"));
             }
         } else if entry.is_empty() || !entry.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':' || c == ' ') {
             // 名前の行は正規表現の記号を使わない (外す範囲が名前の字面より広がらない)。

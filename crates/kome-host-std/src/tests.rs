@@ -353,6 +353,26 @@ fn one_settle_fires_at_most_one_batch_of_deadlines() {
 
 /// 期限を区切って処理する間、錠を待っている別の入口は、区切りで錠を取れる (取り直す側が順番を
 /// 抜かさない)。待っている入口は、三つの期限の一つ目だけを処理した状態を見る。最後は全て処理されている。
+/// 譲る側は、待っている者がいる間、取った回数が進むまで戻らない (自前レビュー 282563c §R4-1 の変異試験: 条件を
+/// 逆にして譲らなくしても、錠の受け渡しの試験は通った。std の Mutex は、放した側がすぐ取り直しても、待っていた側が
+/// 取れることがあるから)。取った回数を進める側は、譲る側が回り始めてから少し後に進める。
+#[test]
+fn yielding_waits_until_the_queued_entry_has_taken_the_lock() {
+    let turnstile = std::sync::Arc::new(crate::Turnstile::default());
+    turnstile.arrive();
+    let seen = turnstile.entries.load(crate::Ordering::SeqCst);
+    let other = std::sync::Arc::clone(&turnstile);
+    let entrant = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(100));
+        other.entered();
+    });
+    turnstile.yield_to_queued(seen);
+    assert_eq!(turnstile.entries.load(crate::Ordering::SeqCst), seen + 1, "待っている者が錠を取る前に戻った");
+    entrant.join().unwrap();
+    // 待っている者がいなければ、すぐ戻る。
+    turnstile.yield_to_queued(seen);
+}
+
 #[test]
 fn settling_in_turns_lets_another_entry_take_the_lock_between_batches() {
     let (host, process, object) = three_due_timers().unwrap();

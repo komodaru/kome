@@ -406,7 +406,7 @@ impl<'a> Words<'a> {
 
     /// # 契約
     /// - 前: なし
-    /// - 拒む: 語が残っていれば、その語を添えた失敗 @test(any_damage_to_the_text_stops_the_replay)
+    /// - 拒む: 語が残っていれば、その語を添えた失敗 @test(an_extra_word_on_an_input_line_stops_the_replay)
     /// - 後: 行を読み終えている @test(every_operation_is_recorded_and_replayed)
     fn end(mut self) -> Result<(), String> {
         self.rest.next().map_or(Ok(()), |extra| Err(format!("余分な語: {extra}")))

@@ -18,7 +18,8 @@ env:
 
 jobs:
   mutants:
-    # kome の全ての変異について、kome 自身の試験のどれかが落ちることを確かめる。生き残りがあれば失敗する。
+    # kome と参照ホスト (kome-host-std)、記録と再生 (kome-trace) の全ての変異について、その crate の試験のどれかが
+    # 落ちることを確かめる (ホストと記録は自前レビュー 282563c §R4 から)。生き残りがあれば失敗する。
     # 変異を 6 つに分けて並べて動かす。一つのジョブで全部を動かすと 120 分に収まらず、打ち切られて、
     # 最後まで動いたことが無かった (2026-11-28 の回。1245 個のうち半分ほどで打ち切り。自前レビュー e1d5472 §T1)。
     name: mutants (${{ matrix.shard }})
@@ -45,7 +46,7 @@ jobs:
         # 動かした回は 6 つのうち 5 つが失敗し、生き残りは全体で 1 つだった)。時間切れの一覧は毎回残す。
         run: |
           status=0
-          cargo mutants -p kome --profile mutants --timeout 90 -j 3 --shard ${{ matrix.shard }}/6 || status=$?
+          cargo mutants -p kome -p kome-host-std -p kome-trace --profile mutants --timeout 90 -j 3 --shard ${{ matrix.shard }}/6 || status=$?
           if [[ "$status" != 0 && "$status" != 3 ]]; then
             exit "$status"
           fi
