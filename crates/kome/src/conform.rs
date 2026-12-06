@@ -222,7 +222,15 @@ fn trap(k: &mut Kernel) -> ThreadId {
 }
 
 fn drain(k: &mut Kernel) -> Vec<Effect> {
-    core::iter::from_fn(|| k.poll_effect()).collect()
+    // 覗いた先頭と取り出したものは同じで、取り出すたびに残りの数が一つ減る。
+    core::iter::from_fn(|| {
+        let (pending, head) = (k.pending_effects(), k.peek_effect(0));
+        let polled = k.poll_effect();
+        assert_eq!(head, polled, "覗いた先頭と取り出した Effect が違う");
+        assert_eq!(k.pending_effects(), pending.saturating_sub(1), "取り出しても残りの数が一つ減らない");
+        polled
+    })
+    .collect()
 }
 
 /// 操作を受け付けたか。拒否と、もう無い相手への操作は「その動きは無い」で、他の失敗は試験の誤りである。
@@ -247,17 +255,22 @@ enum Back {
 /// 終了しない筋書きで試す、返す理由の全て。
 const BACKS: [Back; 4] = [Back::Yielded, Back::BudgetExhausted, Back::Interrupted, Back::Trap];
 
+/// 実行権を返す理由 `back` で止まった実行の結果。
+fn stopped_for(permit: &RunPermit, back: Back) -> Stopped {
+    match back {
+        Back::Yielded => Stopped::new(Stop::Yielded, Budget::new(1)),
+        Back::BudgetExhausted => Stopped::new(Stop::BudgetExhausted, permit.budget()),
+        Back::Interrupted => Stopped::new(Stop::Interrupted, Budget::new(1)),
+        Back::Trap => Stopped::new(Stop::Trap, Budget::new(1)),
+        Back::Exited => Stopped::new(Stop::Exited(CODE), Budget::new(1)),
+    }
+}
+
 /// 実行権を、この理由で返す。受理したかを返す。拒否されるのは、要求していない中断に応じたと
 /// 言ったときだけである。
 fn give_back(k: &mut Kernel, permit: RunPermit, back: Back) -> bool {
-    let (stop, consumed) = match back {
-        Back::Yielded => (Stop::Yielded, Budget::new(1)),
-        Back::BudgetExhausted => (Stop::BudgetExhausted, permit.budget()),
-        Back::Interrupted => (Stop::Interrupted, Budget::new(1)),
-        Back::Trap => (Stop::Trap, Budget::new(1)),
-        Back::Exited => (Stop::Exited(CODE), Budget::new(1)),
-    };
-    match k.relinquish(permit, stop, consumed) {
+    let stopped = stopped_for(&permit, back);
+    match k.relinquish(permit, stopped.stop(), stopped.consumed()) {
         Ok(_) => true,
         Err(NotRelinquished::Rejected(_, Error::Refused(Refusal::NotInterrupted))) => false,
         Err(other) => panic!("実行権を返すのが {other:?} で失敗した"),
@@ -809,7 +822,58 @@ impl Driven for RunPermits {
         ops
     }
 
+    /// 実行権を直に貸し借りする層 (`grant`・`relinquish`)、実行を始めて終える層 (`start_run`・`finish_run`)、
+    /// 貸した実行権で一度に実行する層 (`run_permit`) の三つで行う。どの層でも受け付ける操作と行き着く状態が同じで、
+    /// それがモデルの状態である。
     fn run(path: &[PermitOp]) -> Option<String> {
+        let raw = RunPermits::run_with(path, Layer::Raw);
+        for layer in [Layer::Started, Layer::Whole] {
+            assert_eq!(RunPermits::run_with(path, layer), raw, "{layer:?} の層の結果が、実行権を直に貸し借りしたときと違う: {path:?}");
+        }
+        raw
+    }
+}
+
+/// 実行権の貸し借りを、どの公開の口で行うか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer {
+    /// `Kernel::grant`・`Kernel::relinquish`。
+    Raw,
+    /// `start_run`・`finish_run` (文脈を置き場から出し入れする)。
+    Started,
+    /// `run_permit` (返すときに、始めて実行して終えるまでを一度に)。
+    Whole,
+}
+
+/// 決めた結果で止まる実行器。
+struct Fixed(Stopped);
+
+impl Executor for Fixed {
+    type Context = u32;
+
+    fn run(&mut self, permit: &RunPermit, context: &mut u32) -> Stopped {
+        assert_eq!(*context, permit.thread().slot(), "実行器に渡された文脈が、そのスレッドのものでない");
+        self.0
+    }
+}
+
+/// 貸した実行権 (層 Started では、始めた実行)。
+enum Out {
+    Permit(RunPermit),
+    Started(StartedRun<u32>),
+}
+
+impl Out {
+    fn permit(&self) -> &RunPermit {
+        match self {
+            Out::Permit(permit) => permit,
+            Out::Started(run) => run.permit(),
+        }
+    }
+}
+
+impl RunPermits {
+    fn run_with(path: &[PermitOp], layer: Layer) -> Option<String> {
         let mut k = kernel(LIMIT);
         let p = process(&mut k);
         let made: [ThreadId; 3] = threads(&mut k, p);
@@ -819,7 +883,17 @@ impl Driven for RunPermits {
         }
         drain(&mut k);
         let index = |thread: ThreadId| made.iter().position(|other| *other == thread).unwrap();
-        let mut permits: [Option<RunPermit>; 3] = [None, None, None];
+        let mut permits: [Option<Out>; 3] = [None, None, None];
+        // 文脈はスレッドの番号 (slot)。層 Raw は文脈を使わない。
+        let mut contexts: Contexts<u32> = Contexts::new(&k);
+        assert_eq!(contexts.instance(), k.instance());
+        for thread in made {
+            assert_eq!(contexts.insert(&k, thread, thread.slot()), Ok(None));
+        }
+        // 層 Started で落とした実行の文脈 (取り戻した後で置き場へ戻す)。
+        let mut dropped: [Option<u32>; 3] = [None; 3];
+        // 実行した量の累計 (`Kernel::executed`)。
+        let mut executed = [0u64; 3];
         // 失った実行権の worker と実行の番号。実行権そのものは捨ててあり、もう誰も返せない。
         let mut lost: [Option<(WorkerId, RunGen)>; 3] = [None; 3];
         let mut sent = [0u32; 3];
@@ -834,7 +908,7 @@ impl Driven for RunPermits {
                             overtaken |= waiting.iter().any(|other| other.thread != chosen.thread && goes_first(other, chosen));
                             let at = index(permit.thread());
                             lent_suspended |= k.suspend_count(made[at]).unwrap() != 0;
-                            permits[at] = Some(permit);
+                            permits[at] = Some(lend(&mut k, permit, &mut contexts, layer, p));
                             true
                         }
                         Ok(None) | Err(Error::Refused(Refusal::WorkerBusy) | Error::Exhausted(Resource::Workers)) => false,
@@ -845,14 +919,18 @@ impl Driven for RunPermits {
                     Ok(permit) => {
                         assert_eq!(permit.thread(), made[at]);
                         lent_suspended |= k.suspend_count(made[at]).unwrap() != 0;
-                        permits[at] = Some(permit);
+                        permits[at] = Some(lend(&mut k, permit, &mut contexts, layer, p));
                         true
                     }
                     Err(Error::Refused(Refusal::WorkerBusy | Refusal::NotReady) | Error::Exhausted(Resource::Workers)) => false,
                     Err(other) => panic!("実行権を名指しで貸すのが {other:?} で失敗した"),
                 },
-                PermitOp::Return(at, back) => permits[at].take().is_some_and(|permit| {
-                    let accepted = give_back(&mut k, permit, back);
+                PermitOp::Return(at, back) => permits[at].take().is_some_and(|out| {
+                    let stopped = stopped_for(out.permit(), back);
+                    let accepted = finish(&mut k, out, back, &mut contexts, layer);
+                    if accepted {
+                        executed[at] = executed[at].checked_add(stopped.consumed().get()).unwrap();
+                    }
                     // 中断に応じたと言えるのは、中断を要求した実行だけである。
                     assert!(!matches!(back, Back::Interrupted) || accepted == (sent[at] != 0), "中断に応じた返却の受理が、要求の有無と合わない");
                     if accepted {
@@ -866,9 +944,12 @@ impl Driven for RunPermits {
                     k.suspend_count(made[at]).unwrap() < MAX_SUSPEND && taken(k.suspend_thread(made[at]).map(|_| ()))
                 }
                 PermitOp::Unsuspend(at) => taken(k.unsuspend_thread(made[at]).map(|_| ())),
-                PermitOp::Lose(at) => permits[at].take().is_some_and(|permit| {
-                    lost[at] = Some((permit.worker(), permit.run()));
-                    drop(permit);
+                PermitOp::Lose(at) => permits[at].take().is_some_and(|out| {
+                    lost[at] = Some((out.permit().worker(), out.permit().run()));
+                    if let Out::Started(mut run) = out {
+                        dropped[at] = Some(*run.context());
+                        drop(run);
+                    }
                     true
                 }),
                 PermitOp::Abandon(at) => lost[at].take().is_some_and(|(worker, run)| {
@@ -877,6 +958,11 @@ impl Driven for RunPermits {
                     assert!(matches!(k.abandon_run(other, run), Err(Error::Refused(Refusal::NotRunning | Refusal::StalePermit))));
                     assert_eq!(k.abandon_run(worker, run), Ok(ThreadFate::Servicing), "失った実行権の実行を取り戻せない");
                     assert_eq!(k.abandon_run(worker, run), Err(Error::Refused(Refusal::NotRunning)), "取り戻した実行を、もう一度取り戻せた");
+                    // 落とした実行の文脈は置き場に無い。持ち主が置き場へ戻す。
+                    if let Some(context) = dropped[at].take() {
+                        assert_eq!(contexts.remove(made[at]), Ok(None), "落とした実行の文脈が置き場に残っている");
+                        assert_eq!(contexts.insert(&k, made[at], context), Ok(None));
+                    }
                     sent[at] = 0;
                     true
                 }),
@@ -890,7 +976,7 @@ impl Driven for RunPermits {
                     panic!("この筋書きで出るはずのない出力: {effect:?}");
                 };
                 let at = index(thread);
-                let current = permits[at].as_ref().map(|permit| (permit.worker(), permit.run())).or(lost[at]);
+                let current = permits[at].as_ref().map(|out| (out.permit().worker(), out.permit().run())).or(lost[at]);
                 assert_eq!(current, Some((worker, run)), "中断の要求が、いまの実行を指していない");
                 sent[at] = sent[at].checked_add(1).unwrap();
             }
@@ -898,6 +984,20 @@ impl Driven for RunPermits {
         k.audit().unwrap();
         let out = permits.iter().flatten().count().checked_add(lost.iter().flatten().count()).unwrap();
         assert_eq!(k.running_count(), out, "貸した数と、返っていない実行権 (失ったものを含む) の数が違う");
+        // 公開の照会: 貸している実行権は lent が認め、どのスレッドもこのプロセスに属し、優先度は設定したもの、
+        // 実行した量は受理した返却の量の和。
+        for (at, out) in permits.iter().enumerate() {
+            if let Some(out) = out {
+                assert_eq!(k.lent(out.permit()), Ok(()));
+                assert_eq!(out.permit().process(), p);
+            }
+            assert_eq!(k.process_of(made[at]), Ok(p));
+            assert_eq!(k.priority(made[at]), Ok(if at == 0 { Priority::DEFAULT } else { HIGH }));
+            assert_eq!(k.executed(made[at]), Ok(executed[at]));
+        }
+        assert_eq!(k.thread_count(p), Ok(3));
+        // 置き場は、文脈を出している (始めた・落とした実行の) スレッドも、持っているスレッドに数える。
+        assert_eq!((contexts.len(), contexts.is_empty()), (3, false));
         let entry = |at: usize| k.threads.get(made[at]).unwrap();
         let run: Vec<&str> = (0..3)
             .map(|at| match entry(at).run {
@@ -939,6 +1039,54 @@ impl Driven for RunPermits {
             format!("overtaken = {}", truth(overtaken)),
         ]))
     }
+}
+
+/// 貸した実行権を、層ごとの形で持つ。層 Started は実行を始める (文脈を置き場から出す)。
+fn lend(k: &mut Kernel, permit: RunPermit, contexts: &mut Contexts<u32>, layer: Layer, process: ProcessId) -> Out {
+    assert_eq!(permit.process(), process);
+    match layer {
+        Layer::Raw | Layer::Whole => Out::Permit(permit),
+        Layer::Started => {
+            let thread = permit.thread();
+            let mut run = start_run(k, permit, contexts).unwrap_or_else(|refused| panic!("貸したばかりの実行を始められない: {:?}", refused.error()));
+            assert_eq!(run.permit().thread(), thread);
+            let (permit, context) = run.parts();
+            assert_eq!(*context, permit.thread().slot(), "始めた実行の文脈が、そのスレッドのものでない");
+            Out::Started(run)
+        }
+    }
+}
+
+/// 貸した実行権を、理由 `back` で返す。受理したかを返す。拒否されるのは、要求していない中断に応じたと言ったときだけ。
+fn finish(k: &mut Kernel, out: Out, back: Back, contexts: &mut Contexts<u32>, layer: Layer) -> bool {
+    let stopped = stopped_for(out.permit(), back);
+    let thread = out.permit().thread();
+    let ran = match out {
+        Out::Permit(permit) if layer == Layer::Raw => return give_back(k, permit, back),
+        Out::Permit(permit) => match run_permit(k, permit, &mut Fixed(stopped), contexts) {
+            Ok(ran) => ran,
+            Err(refused) if refused.error() == Error::Refused(Refusal::NotInterrupted) => return false,
+            Err(refused) => panic!("実行権で一度に実行するのが {:?} で失敗した", refused.error()),
+        },
+        Out::Started(run) => match finish_run(k, run, stopped, contexts) {
+            Ok(ran) => ran,
+            Err(refused) if refused.error() == Error::Refused(Refusal::NotInterrupted) => {
+                // 受理せずに実行権を返している (文脈は置き場へ戻り、スレッドはサービス中) ので、取り戻す実行は無い。
+                assert!(refused.into_run().is_none(), "拒んだ実行を取り戻せるのに、実行権を返していた");
+                return false;
+            }
+            Err(refused) => panic!("始めた実行を終えるのが {:?} で失敗した", refused.error()),
+        },
+    };
+    assert_eq!((ran.thread(), ran.stopped().stop(), ran.stopped().consumed()), (thread, stopped.stop(), stopped.consumed()));
+    let state = k.threads.get(thread).map(|entry| &entry.run);
+    let fits = match ran.fate() {
+        ThreadFate::Ready => matches!(state, Some(Run::Ready)),
+        ThreadFate::Servicing => matches!(state, Some(Run::Servicing)),
+        ThreadFate::Exited(_) => state.is_none(),
+    };
+    assert!(fits, "返した実行の行き先 {:?} が、スレッドの状態と合わない", ran.fate());
+    true
 }
 
 /// tla/RunPermits.tla の状態と遷移は、`Kernel` の実行権の貸し出しと返却の動きそのものである。

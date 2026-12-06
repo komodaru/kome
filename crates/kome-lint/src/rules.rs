@@ -837,6 +837,8 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit("crates/kome/src/conform.rs", |text| text.replacen("    conform::<Mappings>();", "", 1)),
             // 行を消す (覆った項目が減る)。
             |repo| repo.edit(crate::formal::FORMAL_TSV, |text| { let mut lines: Vec<&str> = text.lines().collect(); let at = lines.iter().rposition(|line| !line.starts_with('#')).unwrap_or(0); lines.remove(at); lines.join("\n") + "\n" }),
+            // 同じ名前のメソッドが他の型にもあるのに、型を書かずに `.error(` だけで覆ったことにする。
+            |repo| repo.edit(crate::formal::FORMAL_TSV, |text| text.replace("crates/kome/src/sched.rs#NotRelinquished::into_permit\tnone\t-", "crates/kome/src/sched.rs#NotRelinquished::into_permit\ttla\tRunPermits")),
             // 篩型の仕様の無い項目を flux で覆ったことにする。
             |repo| repo.append(crate::formal::FORMAL_TSV, "crates/kome/src/kernel.rs#Kernel::census\tflux\tspec\n"),
         ],
