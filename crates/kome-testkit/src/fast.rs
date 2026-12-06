@@ -443,7 +443,7 @@ mod tests {
     }
 
     fn world() -> (World, ProcessId) {
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let (mut kernel, _) = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
         // 最初のプロセスが作る実体の ID を、World の初期値にも使う (すぐ置き換える)。
         let (seed, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(PAGE).unwrap()).unwrap();
         let backing = kernel.create_backing(seed, PAGE).unwrap();

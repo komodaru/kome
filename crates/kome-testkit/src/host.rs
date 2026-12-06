@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn a_rejected_second_alloc_leaves_the_contents_alone() {
         // 再現例 (レビュー 4.5): 二度目の確保は拒否されたが、その前に既存の内容を置き換えていた。
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let (mut kernel, _) = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
         let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
         let backing = kernel.create_backing(process, 4096).unwrap();
         let mut host = FakeHost::new(Behavior::default());

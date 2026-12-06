@@ -22,7 +22,7 @@ pub(crate) use std::thread::panicking;
 // Loom は原子変数の一つ一つを進み方の分かれ目として全て試すので、錠を取るたびに三つ増えると、筋書きの
 // 進み方が試し切れない数になる (2026-12-04、Loom のジョブが 1 分から 30 分の上限へ)。Loom の下では標準の
 // 原子変数にして分かれ目にしない。譲る順番は Shuttle (種から決まる進み方) と実スレッドの試験
-// (settling_in_turns_lets_another_entry_take_the_lock_between_batches) が確かめる。
+// (an_entry_between_batches_acts_only_after_every_due_deadline) が確かめる。
 #[cfg(loom)]
 pub(crate) use std::sync::atomic::AtomicU64 as TurnAtomic;
 #[cfg(shuttle)]

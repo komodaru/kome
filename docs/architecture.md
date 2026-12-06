@@ -19,6 +19,26 @@ kome は、複数の OS Personality に共通する状態管理だけを持つ�
 - 試験基盤 (`kome-testkit`)、規則の検査 (`kome-lint`)、参照ホスト (`kome-host-std`) は `std` を使う。
   kome はどれにも依存しない。
 
+## 不正な操作を記述できない API
+
+原則: 誤った使い方は、実行時に拒むより先に、書けない形にする。型・所有・可視性で書けなくできるものはそれで防ぎ、
+書けてしまう残りだけを実行時に拒み (`Error`)、その形を lint と compile_fail 試験で守る。Rust はデータ競合を
+防ぐが、競合状態 (操作の順序や、途中の状態を誰が見るかで結果が変わる誤り) は、状態の段階と、その段階で
+できる操作を型で分けないと防げない。
+
+| 誤り | 書けなくする形 | 検査 |
+|---|---|---|
+| `Kernel` を借りただけの者 (Personality、サービス) が時刻を進める。区切りの途中の状態で外の出来事を入れる | 時刻を進める口は権利 `Timekeeper` にだけある。`Kernel::new` と `Snapshot::restore` が `Kernel` と一緒に一つだけ渡し、複製も外での作成もできない。別の `Kernel` の権利は `Foreign` | compile_fail (`timer.rs`)、試験 `only_the_keeper_of_a_kernel_moves_its_time`、lint `keeper-only` |
+| 参照ホストの入口・Personality が、期限を一部だけ処理した途中の状態に触れる | 錠の中身 `Behind` は状態と権利を非公開の欄に持ち、書き換えられる参照は追いついた錠 `Caught` だけが渡す。`Caught` を作るのは `Host::catch_up` が残りの無いことを見た一か所だけ (参照ホストの節) | 試験 `an_entry_between_batches_acts_only_after_every_due_deadline`、lint `host-turns` |
+| 実行権を二度返す、別の実行の文脈で終える、実行していないスレッドの文脈を取り出す | `RunPermit` と `StartedRun` は複製できず、値で消費する。文脈は `start_run` だけが取り出す | compile_fail (`exec.rs`、`sched.rs`)、lint `host-single-writer` |
+| 錠を、入口を数えずに取る (区切りで錠を譲る相手から見えない) | 錠を取る口は `Arrived` の印を値で受け取り、結果は `Waited` に包んで `admit` だけが開ける | compile_fail (`kome-host-std` の `lib.rs`)、lint `host-turns` |
+| 種類の違う識別・単位・幅を取り違える | 識別・時刻・周期・アドレスは newtype で、0 や範囲外を表せない | compile_fail (`id.rs`、`time.rs`、`addr.rs`) |
+
+ロックの順序: 参照ホストの錠は一つ (`Mutex<Behind>`) だけで、錠の中から別の錠を取らない (割り込みの置き場は
+原子変数)。順序を取り違える相手が無いので、lock_ordering のような順序の型は持たない。二つ目の錠を足すと
+lint `host-single-writer` が止める。kome 自身は static と内側の可変性を持たず (`no-globals`)、`Kernel` は一つの値を
+`&mut` で変えるので、別名と書き換えを分ける型 (GhostCell など) も要らない。
+
 ## kome が所有するもの
 
 機構ごとに、所有するもの、満たす契約 (台帳 `docs/invariants.toml` の識別子)、置き場所を並べる。
@@ -221,16 +241,25 @@ Personality) を一つの錠の中に置き、worker は次の順で動く。
 上限は保証しない。厳密な上限が要るなら、期限と仕事に共通の予算と、どこから続けるかの定義が要り、それでも
 callback の時間は別の契約になる (レビュー 3c0c986 §1)。
 
-錠の中で見える状態は、二つの時点で違う。
+錠の中の状態は、二つの時点で違う。途中の状態に触れられるのは期限を処理する本人だけで、それを型で守る。
 
-- 処理を終えて戻る時点 (`settle_in_turns` が返り、入口が錠を放す時点。最後の `settle` の `more` が偽): 今の時刻
-  までの期限は残っていない。今の時刻に設定したタイマも処理し終えている。Shuttle の筋書き (今の時刻にタイマを
-  設定する台本を含む) は、錠を取ったときに期限が残っていないことを毎回確かめる。ただし筋書きの目安は既定の
-  4096 で、区切りは起きない。
-- 続けるために錠を譲る途中 (`more` が真で `hand_over` した間): 錠を取った別の入口は、今の時刻までの期限の
-  一部だけを処理した状態を見る。追いつき全体は一つの不可分な処理ではない (試験
-  `settling_in_turns_lets_another_entry_take_the_lock_between_batches`: 三つの期限の一つ目だけを処理した所で
-  別の入口が入る)。
+- 処理を終えて戻る時点 (`Host::catch_up` が追いついた錠 `Caught` を返す時点。最後の `settle` の `more` が偽): 今の
+  時刻までの期限は残っていない (`more` が偽なので)。今の時刻に設定したタイマも処理し終えている。入口の `act`・`done`、
+  Personality の呼び口、worker が実行権を受け取る `grant` は、この時点の状態にだけ触れる。Shuttle の筋書き (今の時刻に
+  タイマを設定する台本を含む) は、錠を取ったときに `more` が偽で期限が残っていないことを毎回確かめる。
+- 続けるために錠を譲る途中 (`more` が真で `hand_over` した間): 錠の中は、今の時刻までの期限の一部だけを処理した
+  状態である (`more` が真なので期限が残っている)。この間に錠を取った別の入口と worker も、状態に触れる前に
+  `catch_up` で続きの期限を自分で処理し終えるので、途中の状態を読む者も書き換える者もいない (試験
+  `an_entry_between_batches_acts_only_after_every_due_deadline`: 三つの期限の一つ目だけを処理した所で別の入口が
+  錠を取り、その `act` は三つとも処理した状態を見る)。以前は、入った入口が途中の状態でシグナルなどを入れ、既に
+  過ぎた期限より先に通知が入った (sake のレビュー ada52fb7 §1 P1 と同じ形の競合)。
+
+型での守り方 (`crates/kome-host-std/src/caught.rs`): 錠の中身 `Behind` は状態と時刻を進める権利 (`kome::Timekeeper`)
+を非公開の欄に持ち、状態への書き換えられる参照 (`&mut State`) は `Caught` だけが渡す。`Caught` の欄も非公開で、作るのは
+`catch_up` が `more` の偽を見た一か所だけである (規則 host-turns)。`Timekeeper` は `Behind` の中にしか無いので、
+`State` を借りた入口の `act` と Personality は時刻を進められない (kome の `Kernel::advance` は権利の持ち主だけが呼べる。
+`docs/compile-fail.tsv`)。追いつく前の錠で行えるのは、段階を閉じる・失敗に確定する、眠る者と待つ者を数える、
+起こす理由を読む、戻ってきた実行の実行権を返す (止まった理由は kome が確かめ、Personality は呼ばない) ことだけである。
 
 貸せるスレッドが無ければ、錠を放すのと待ち始めるのを一つの操作で行い、最も近い期限 (`next_deadline`)
 が来るか、起こされるまで眠る。眠っている worker と、状態の変化を待つ者 (`wait_until`) は錠の中で数え、

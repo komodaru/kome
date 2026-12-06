@@ -12,7 +12,7 @@ use std::time::{Duration, Instant as StdInstant};
 use kome::{
     AddrWidth, BackingOffset, Contents, Contexts, Deadline, Effect, Error, Executor, ExitCode, InstanceId, Instant,
     Interruptible, Kernel, Limits, ObjectId, PageSize, ProcessId, Ran, RunPermit, SignalMode, SignalSpec, Start, Stop, Stopped,
-    ThreadFate, ThreadId, ThreadPhase, WaitMode, WorkerId,
+    ThreadFate, ThreadId, ThreadPhase, Timekeeper, WaitMode, WorkerId,
 };
 use kome_host_std::{Clock, FlatStore, Host, HostFault, Interrupt, Personality, Phase, fault};
 
@@ -110,10 +110,10 @@ fn an_idle_worker_wakes_for_the_next_deadline() {
 
 #[test]
 fn the_host_closes_itself_when_the_personality_is_finished() {
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(3)).unwrap();
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(3)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let threads: Vec<_> = (0..5).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
-    let host: Host<support::Guest, support::UntilExit> = Host::new(kernel, support::UntilExit::default(), clock());
+    let host: Host<support::Guest, support::UntilExit> = Host::new(kernel, keeper, support::UntilExit::default(), clock());
     host.with(|state| {
         for thread in &threads {
             state.contexts.insert(&state.kernel, *thread, support::Guest { left: 40, steps: 0 }).unwrap();
@@ -243,12 +243,12 @@ impl Personality<Role> for Nap {
 /// スレッドが止まるまで起きない。
 #[test]
 fn a_deadline_set_by_a_returning_worker_wakes_a_sleeping_one() {
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let never = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
     let (napper, _) = kernel.create_thread(process, Start::Suspended).unwrap();
     let (spinner, _) = kernel.create_thread(process, Start::Suspended).unwrap();
-    let host = Host::new(kernel, Nap { never, spinner, exited: Vec::new() }, clock());
+    let host = Host::new(kernel, keeper, Nap { never, spinner, exited: Vec::new() }, clock());
     host.with(|state| {
         state.contexts.insert(&state.kernel, napper, Role::Napper { called: false }).unwrap();
         state.contexts.insert(&state.kernel, spinner, Role::Spinner).unwrap();
@@ -351,9 +351,9 @@ fn a_failing_callback_closes_the_host_through_every_entry() {
     // 外からの操作 (with) の中で Personality が失敗しても、worker の経路と同じくホストは閉じる
     // (Personality の契約: ホストは失敗を返して閉じる)。閉じたホストでは worker は何も実行せずに戻り、
     // 待つ者も待たずに戻る。
-    let (kernel, made) = support::one_worker_kernel(2);
+    let (kernel, keeper, made) = support::one_worker_kernel(2);
     let (doomed, other) = (made[0], made[1]);
-    let host = Host::new(kernel, RefuseExits, clock());
+    let host = Host::new(kernel, keeper, RefuseExits, clock());
     host.with(|state| state.contexts.insert(&state.kernel, other, support::Guest { left: 0, steps: 0 }).unwrap()).unwrap();
     let failed = host.with(|state| state.kernel.terminate_thread(doomed, ExitCode::new(7)).unwrap());
     assert_eq!(failed, Err(HostFault::Kernel(Error::Refused(kome::Refusal::NoContext))));
@@ -458,11 +458,11 @@ fn the_flat_store_keeps_contents_within_each_backing() {
 fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {
     let at = Instant::from_nanos(10);
     let limits = Limits::DEFAULT.with_workers(1).with_advance_batch(std::num::NonZeroU32::MIN);
-    let mut kernel = Kernel::new(InstanceId::new(1), limits).unwrap();
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), limits).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
-    let host: Host<support::Guest, support::Watch> = Host::new(kernel, support::Watch::default(), Clock::manual(at));
-    // 一度錠を取ると、kome の時刻が時計の 10 に揃う。
-    host.with(|state| assert_eq!(state.kernel.now(), Instant::ZERO)).unwrap();
+    let host: Host<support::Guest, support::Watch> = Host::new(kernel, keeper, support::Watch::default(), Clock::manual(at));
+    // 錠を取った入口は、`act` の前に kome の時刻を時計の 10 に揃える (追いついた状態しか `act` に渡さない)。
+    host.with(|state| assert_eq!(state.kernel.now(), at)).unwrap();
     let object = host
         .with(|state| {
             assert_eq!(state.kernel.now(), at);
@@ -486,23 +486,23 @@ fn a_deadline_at_the_current_time_fires_once_without_the_clock_moving() {
 }
 
 /// 1 時間動いた Kernel の写しを、別の実行インスタンスとして復元する。タイマを一つ持つ。タイマ、それを作ったプロセス、通知先の資源を返す。
-fn restored_after_an_hour() -> Result<(Kernel, kome::TimerId, ProcessId, ObjectId), Error> {
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1))?;
+fn restored_after_an_hour() -> Result<(Kernel, Timekeeper, kome::TimerId, ProcessId, ObjectId), Error> {
+    let (mut kernel, mut keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1))?;
     let page = PageSize::new(4096).ok_or(Error::Refused(kome::Refusal::Misaligned))?;
     let (process, _) = kernel.create_process(AddrWidth::Bits32, page)?;
     let object = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1))?;
     let timer = kernel.create_timer(process, object)?;
-    while kernel.advance(Instant::from_nanos(3_600_000_000_000))?.more() {}
-    let restored = kernel.snapshot()?.restore(InstanceId::new(2))?;
-    Ok((restored, timer, process, object))
+    while keeper.advance(&mut kernel, Instant::from_nanos(3_600_000_000_000))?.more() {}
+    let (restored, keeper) = kernel.snapshot()?.restore(InstanceId::new(2))?;
+    Ok((restored, keeper, timer, process, object))
 }
 
 /// 自前レビュー 538391c H1 の再現例: 実時間の時計は 0 から始まるので、1 時間動いた Kernel の写しを載せると、
 /// 時計が 1 時間たって追いつくまで期限が一つも来なかった。時計は Kernel の時刻まで追いついてから進む。
 #[test]
 fn a_restored_kernel_keeps_its_deadlines_under_the_real_clock() {
-    let (restored, timer, process, object) = restored_after_an_hour().unwrap();
-    let host: Host<support::Guest, support::Watch> = Host::new(restored, support::Watch::default(), Clock::elapsed());
+    let (restored, keeper, timer, process, object) = restored_after_an_hour().unwrap();
+    let host: Host<support::Guest, support::Watch> = Host::new(restored, keeper, support::Watch::default(), Clock::elapsed());
     let armed = host
         .with(|state| {
             let now = state.kernel.now();
@@ -527,9 +527,9 @@ fn a_restored_kernel_keeps_its_deadlines_under_the_real_clock() {
 /// 手で進める時計も同じく、Kernel の時刻より遅れていれば追いつく。
 #[test]
 fn a_restored_kernel_keeps_its_deadlines_under_a_manual_clock() {
-    let (restored, timer, process, object) = restored_after_an_hour().unwrap();
+    let (restored, keeper, timer, process, object) = restored_after_an_hour().unwrap();
     let hour = Instant::from_nanos(3_600_000_000_000);
-    let host: Host<support::Guest, support::Watch> = Host::new(restored, support::Watch::default(), Clock::manual(Instant::ZERO));
+    let host: Host<support::Guest, support::Watch> = Host::new(restored, keeper, support::Watch::default(), Clock::manual(Instant::ZERO));
     host.with(|state| {
         assert_eq!(state.kernel.now(), hour);
         state.kernel.arm_timer(timer, Instant::from_nanos(hour.nanos() + 10), None).unwrap();
@@ -577,7 +577,7 @@ struct Left {
 
 fn arm_from_effects(exits: usize, now: usize, page: PageSize) -> Result<Left, HostFault> {
     let at = Instant::from_nanos(0);
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1))?;
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1))?;
     let (process, _) = kernel.create_process(AddrWidth::Bits32, page)?;
     let object = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 64))?;
     let timers = (0..exits).map(|_| kernel.create_timer(process, object)).collect::<Result<Vec<_>, _>>()?;
@@ -585,7 +585,7 @@ fn arm_from_effects(exits: usize, now: usize, page: PageSize) -> Result<Left, Ho
     // 最後のスレッドが終わるとプロセスも終わり、タイマが無くなる。終わらせないスレッドを一本残す。
     kernel.create_thread(process, Start::Ready)?;
     let personality = ArmOnExit { timers, later_from: exits.saturating_sub(now) };
-    let host: Host<support::Guest, ArmOnExit> = Host::new(kernel, personality, Clock::manual(at));
+    let host: Host<support::Guest, ArmOnExit> = Host::new(kernel, keeper, personality, Clock::manual(at));
     host.with(|state| threads.iter().try_for_each(|thread| state.kernel.terminate_thread(*thread, kome::ExitCode::new(1))))??;
     host.with(|state| Left { next: state.kernel.next_deadline(), count: state.kernel.signal_count(process, object), now: state.kernel.now() })
 }
@@ -665,8 +665,8 @@ fn a_panicking_executor_fails_the_host_and_gives_the_run_back() {
 /// (レビュー e1a4c2c §2.3、再現 R2)。
 #[test]
 fn a_worker_number_works_once_at_a_time() {
-    let (kernel, made) = support::workers_kernel(2, 1);
-    let host = Host::new(kernel, support::UntilExit::default(), clock());
+    let (kernel, keeper, made) = support::workers_kernel(2, 1);
+    let host = Host::new(kernel, keeper, support::UntilExit::default(), clock());
     host.with(|state| state.contexts.insert(&state.kernel, made[0], support::Guest { left: 0, steps: 0 }).map(|_| ())).unwrap().unwrap();
     let (entered, inside) = std::sync::mpsc::channel();
     let (release, gate) = std::sync::mpsc::channel::<()>();
@@ -692,8 +692,8 @@ fn a_worker_number_works_once_at_a_time() {
 fn the_host_has_as_many_workers_as_the_kernel_allows() {
     for workers in 1..=3u32 {
         let threads = usize::try_from(workers).unwrap();
-        let (kernel, made) = support::workers_kernel(workers, threads);
-        let host = Host::new(kernel, support::UntilExit::default(), clock());
+        let (kernel, keeper, made) = support::workers_kernel(workers, threads);
+        let host = Host::new(kernel, keeper, support::UntilExit::default(), clock());
         assert_eq!(host.workers(), threads);
         host.with(|state| {
             for thread in &made {
@@ -752,10 +752,10 @@ impl Personality<Role> for Doze {
 /// 実時間の時計は手で進められない (ホストは閉じない)。
 #[test]
 fn advancing_a_manual_clock_wakes_the_worker_sleeping_until_then() {
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).unwrap();
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let (napper, _) = kernel.create_thread(process, Start::Ready).unwrap();
-    let host = Host::new(kernel, Doze::default(), Clock::manual(Instant::from_nanos(0)));
+    let host = Host::new(kernel, keeper, Doze::default(), Clock::manual(Instant::from_nanos(0)));
     host.with(|state| state.contexts.insert(&state.kernel, napper, Role::Napper { called: false })).unwrap().unwrap();
     thread::scope(|scope| {
         let running = {
@@ -796,4 +796,15 @@ fn advancing_a_manual_clock_wakes_the_worker_sleeping_until_then() {
     let (real, _, _) = support::host(1, 0, 0, Clock::elapsed());
     assert_eq!(real.advance_clock(Instant::from_nanos(AN_HOUR)), Err(HostFault::RealTimeClock));
     assert_eq!(real.with(|state| state.phase()).unwrap(), Phase::Open);
+}
+
+/// 時刻を進める権利は、その `Kernel` と一緒に渡されたものだけが使える。別の `Kernel` の権利を持つホストは、最初に
+/// 期限を処理するところで `Kernel(Foreign)` の失敗に確定し、その後は Personality を呼ばない。
+#[test]
+fn a_host_with_another_kernels_keeper_fails_at_its_first_deadline() {
+    let (kernel, _own, _) = support::one_worker_kernel(0);
+    let (_other, others) = Kernel::new(InstanceId::new(9), Limits::DEFAULT).unwrap();
+    let host: Host<support::Guest, support::Watch> = Host::new(kernel, others, support::Watch::default(), Clock::manual(Instant::ZERO));
+    assert_eq!(host.with(|_| ()), Err(HostFault::Kernel(Error::Foreign)));
+    assert_eq!(host.with(|state| state.phase()), Ok(Phase::Failed(HostFault::Kernel(Error::Foreign))));
 }

@@ -9,7 +9,7 @@ use kome::{
     Access, AccessError, AddrWidth, BackingId, BackingOffset, Budget, CancelReply, ChannelId, ChannelSpec, Completion, CompletionKind,
     Deadline, Duration, Effect, End, Error, ExitCode, GuestAddr, GuestRange, HostError, InstanceId, Instant, Interruptible, IoId, IoLinks,
     IoOutcome, IoPhase, Kernel, Limits, MapSource, MemFault, MemFaultKind, NotRelinquished, ObjectId, PageSize, Parcel, Period, Priority, ProcessId, ProcessPhase, Prot, Quota,
-    Received, Refusal, Resource, RunPermit, Sent, SignalMode, SignalOp, SignalSpec, Start, Stop, Tag, ThreadId, ThreadPhase, ThreadFate, TimerId, WaitMode, WaitOutcome,
+    Received, Refusal, Resource, RunPermit, Sent, SignalMode, SignalOp, SignalSpec, Start, Stop, Tag, ThreadId, ThreadPhase, ThreadFate, Timekeeper, TimerId, WaitMode, WaitOutcome,
     WaitStart, WorkerId, guest_read, guest_write_watched, map_observed, protect_observed, unmap_observed,
 };
 use kome_host_std::InterruptSlot;
@@ -214,6 +214,8 @@ enum Admit {
 
 struct Sim {
     k: Kernel,
+    /// `k` の時刻を進める権利。`quiet` の中で `k` と一緒に借りるために、借りる間だけ外へ出す。
+    keeper: Option<Timekeeper>,
     probe: Probe,
     processes: Vec<ProcessId>,
     threads: Vec<ThreadId>,
@@ -344,11 +346,12 @@ impl Sim {
     }
 
     fn new(probe: Probe) -> Result<Sim, String> {
-        let mut k = Kernel::new(InstanceId::new(1), limits()).map_err(|error| format!("{error:?}"))?;
+        let (mut k, keeper) = Kernel::new(InstanceId::new(1), limits()).map_err(|error| format!("{error:?}"))?;
         let granule = PageSize::new(PAGE).ok_or("頁の大きさ")?;
         let fast = Fast::new(PAGE, k.code_pages(granule).map_err(|error| format!("{error:?}"))?)?;
         Ok(Sim {
             k,
+            keeper: Some(keeper),
             probe,
             processes: Vec::new(),
             threads: Vec::new(),
@@ -839,7 +842,7 @@ impl Sim {
                     return Ok(());
                 }
                 let snapshot = self.k.snapshot().map_err(|error| format!("写しを取れない: {error:?}"))?;
-                let mut copy = snapshot.restore(InstanceId::new(u64::MAX)).map_err(|error| format!("写しを復元できない: {error:?}"))?;
+                let (mut copy, _) = snapshot.restore(InstanceId::new(u64::MAX)).map_err(|error| format!("写しを復元できない: {error:?}"))?;
                 let open = copy.quota(process).map_err(|error| format!("{error:?}"))?.with_mappings(u32::MAX);
                 copy.set_quota(process, open).map_err(|error| format!("{error:?}"))?;
                 match redo(&mut copy) {
@@ -1484,7 +1487,7 @@ impl Sim {
                 };
                 // 届け先を間違えても実行権は失われない: 別の実行インスタンスは、実行を始める前に
                 // 受け取らずに返す。返すときも同じ。
-                let mut stranger = Kernel::new(InstanceId::new(u64::MAX), Limits::DEFAULT.with_effects(1))
+                let (mut stranger, _) = Kernel::new(InstanceId::new(u64::MAX), Limits::DEFAULT.with_effects(1))
                     .map_err(|error| format!("別の実行インスタンスを作れない: {error:?}"))?;
                 let mut strangers = kome::Contexts::<()>::new(&stranger);
                 let permit = match kome::start_run(&mut stranger, held.permit, &mut strangers) {
@@ -1667,7 +1670,10 @@ impl Sim {
                 // 区切りごとに、時刻が戻らず、渡した時刻を越えず、仕事が進んでいることを確かめる。
                 loop {
                     let before = self.k.now();
-                    let advanced = match self.quiet("advance", |k| k.advance(to)) {
+                    let mut keeper = self.keeper.take().ok_or("時刻を進める権利が戻っていない")?;
+                    let advanced = self.quiet("advance", |k| keeper.advance(k, to));
+                    self.keeper = Some(keeper);
+                    let advanced = match advanced {
                         Ok(advanced) => advanced,
                         Err(error) => break done(Err(error)),
                     };
@@ -1991,11 +1997,12 @@ impl Sim {
                 let quiet = self.held.is_empty() && self.in_flight.is_empty();
                 let next = InstanceId::new(self.restores.saturating_add(100));
                 match snapshot.restore(next) {
-                    Ok(restored) if quiet => {
-                        if restored.instance() != next || restored.census() != self.k.census() {
+                    Ok((restored, keeper)) if quiet => {
+                        if keeper.instance() != next || restored.instance() != next || restored.census() != self.k.census() {
                             return Err("復元した状態が写しと違う".to_owned());
                         }
                         self.k = restored;
+                        self.keeper = Some(keeper);
                         self.fast.restored();
                         self.restores = self.restores.saturating_add(1);
                         Outcome::Accepted

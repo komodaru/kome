@@ -7,7 +7,7 @@
 //!
 //! - **単一 writer**: 一つの [`Kernel`] は一つの実行主体が `&mut` で更新する。
 //!   更新に入る情報は、メソッドの引数 ([`Input`])、ホストからの [`Completion`]、
-//!   [`Kernel::advance`] に渡す仮想時刻だけである。時計・乱数・ファイルは読まない。
+//!   [`Timekeeper::advance`] に渡す仮想時刻だけである。時計・乱数・ファイルは読まない。
 //! - **外部処理は [`Effect`]**: 受理した操作が必要とする `Effect` の席は受理前に
 //!   予約する。キューが満杯なら受理前に [`Error::Exhausted`] を返し、受理済みの
 //!   操作の `Effect` は失わない。
@@ -97,5 +97,5 @@ pub use process::{ExitCode, ProcessCreated, ProcessPhase, Quota};
 pub use sched::{NotRelinquished, Budget, Priority, RunGen, RunPermit, Stop, ThreadFate, WorkerId};
 pub use thread::{Start, ThreadCreated, ThreadPhase};
 pub use time::{Deadline, Duration, Instant, Period};
-pub use timer::Advanced;
+pub use timer::{Advanced, Timekeeper};
 pub use wait::{Interruptible, WaitMode, WaitOutcome, WaitStart};

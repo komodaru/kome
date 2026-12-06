@@ -8,7 +8,7 @@
 //!   集合として等しい。
 //! - 欄の名前が `Kernel::changed_fields` の挙げる欄である。
 //! - `FRAMES` の各操作を、シミュレーションが `quiet("op", |k| k.op(` か `loud("op", |k| k.op(` で
-//!   呼ぶ。名前と呼ぶ操作が食い違う呼び方は無い。
+//!   呼ぶ (時刻を進める権利を通す操作は `|k| keeper.op(k, `)。名前と呼ぶ操作が食い違う呼び方は無い。
 //!
 //! 照合した操作の名前 ([`framed_ops`]) が、契約の証拠 @frame を付けてよい操作になる。
 
@@ -48,24 +48,37 @@ fn kernel_fields(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// kome の `Kernel` の操作 `op` (`    pub fn op(`) の契約の「変える」の `self.` の欄。見つからなければ `None`。
+/// kome の公開の操作 `op` (`    pub fn op(`) の契約の「変える」の `Kernel` の欄。`Kernel` の操作なら `self.` の、
+/// 権利 (`Timekeeper` など) が `kernel: &mut Kernel` を受け取る操作なら `kernel.` の欄。見つからなければ `None`。
 fn contract_changes(repo: &Repo, op: &str) -> Option<BTreeSet<String>> {
     let head = format!("    pub fn {op}(");
     for (_, text) in repo.under(KOME_SRC, ".rs") {
         let lines: Vec<&str> = text.lines().collect();
         let Some(at) = lines.iter().position(|line| line.starts_with(&head)) else { continue };
+        let owner = if lines.get(at).is_some_and(|line| line.contains("kernel: &mut Kernel")) { "kernel." } else { "self." };
         let doc = lines.get(..at)?.iter().rev().take_while(|line| line.trim_start().starts_with("///") || line.trim_start().starts_with("#["));
         let changes = doc.filter_map(|line| line.trim_start().strip_prefix("/// - 変える:")).next()?;
         return Some(
             changes
                 .split(',')
                 .filter_map(|place| place.split_whitespace().find(|word| !word.starts_with('@')))
-                .filter_map(|place| place.strip_prefix("self."))
+                .filter_map(|place| place.strip_prefix(owner))
                 .map(|field| field.split(['[', '.']).next().unwrap_or(field).to_owned())
                 .collect(),
         );
     }
     None
+}
+
+/// 照合つきの呼び出しの名前の後 (`, |k| k.op(` か、時刻を進める権利を通す `, |k| keeper.op(k, `) から、
+/// 呼ぶ操作の名前を読む。どちらの形でもなければ `None`。
+pub(crate) fn called_op(after: &str) -> Option<&str> {
+    if let Some(rest) = after.strip_prefix(", |k| k.") {
+        return rest.split_once('(').map(|(called, _)| called);
+    }
+    let rest = after.strip_prefix(", |k| keeper.")?;
+    let (called, args) = rest.split_once('(')?;
+    args.starts_with("k, ").then_some(called)
 }
 
 /// シミュレーションが照合つきで呼ぶ操作 (`quiet("op", |k| k.op(` か `loud(...)`)。名前と呼ぶ操作が
@@ -78,8 +91,8 @@ fn calls(text: &str, report: &mut Report) -> BTreeSet<String> {
             while let Some(found) = rest.find(head) {
                 rest = rest.get(found.saturating_add(head.len())..).unwrap_or("");
                 let Some((name, after)) = rest.split_once('"') else { break };
-                let Some(called) = after.strip_prefix(", |k| k.").and_then(|after| after.split_once('(')).map(|(called, _)| called) else {
-                    report.add(SIM_RS, at.saturating_add(1), format!("`{head}{name}\"` の後が `, |k| k.{name}(` でない"));
+                let Some(called) = called_op(after) else {
+                    report.add(SIM_RS, at.saturating_add(1), format!("`{head}{name}\"` の後が `, |k| k.{name}(` か `, |k| keeper.{name}(k, ` でない"));
                     continue;
                 };
                 if called == name {

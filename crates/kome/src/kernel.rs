@@ -10,6 +10,7 @@ use crate::mem::Backing;
 use crate::object::Object;
 use crate::process::Process;
 use crate::runq::Waiting;
+use crate::timer::Timekeeper;
 use crate::sched::WorkerId;
 use crate::store::{List, TryClone, plain_try_clone};
 use crate::thread::Thread;
@@ -197,15 +198,15 @@ impl Kernel {
     /// # 契約
     /// - 前: なし
     /// - 拒む: `limits` の時間片が 0 なら `Refused(BadLimits)`。実行権の表か `Effect` のキューを上限ぶん確保できなければ `Exhausted(HostMemory)` @test(limits_are_refusals)
-    /// - 後: 資源も貸し出しも無く、時刻 0 で、実行インスタンスが `instance` の状態 @test(the_census_counts_every_kind_of_resource)
+    /// - 後: 資源も貸し出しも無く、時刻 0 で、実行インスタンスが `instance` の状態と、その時刻を進める唯一の権利 @test(the_census_counts_every_kind_of_resource) @test(only_the_keeper_of_a_kernel_moves_its_time)
     /// - 順序: なし
-    pub fn new(instance: InstanceId, limits: Limits) -> Result<Kernel, Error> {
+    pub fn new(instance: InstanceId, limits: Limits) -> Result<(Kernel, Timekeeper), Error> {
         if limits.quantum().get() == 0 {
             return Err(Error::Refused(Refusal::BadLimits));
         }
         let mut running = List::new();
         running.reserve_total(usize::try_from(limits.workers()).unwrap_or(usize::MAX))?;
-        Ok(Kernel {
+        let kernel = Kernel {
             lineage: Lineage::new(instance),
             limits,
             now: Instant::ZERO,
@@ -224,7 +225,8 @@ impl Kernel {
             backing_bytes: 0,
             channel_bytes: 0,
             code_sets: 0,
-        })
+        };
+        Ok((kernel, Timekeeper::new(instance)))
     }
 
     /// この状態の実行インスタンス。
@@ -481,8 +483,8 @@ impl Snapshot {
     /// # 契約
     /// - 前: なし
     /// - 拒む: `instance` が写しか祖先と同じなら `Refused(SameInstance)`、実行権を貸していれば `Refused(PermitsLent)`、応答待ちの I/O があれば `Refused(IoInFlight)`、確保に失敗すれば `Exhausted(HostMemory)` @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)
-    /// - 後: 写しと同じ資源・時刻・取り出していない `Effect` を持ち、実行インスタンスが `instance` の状態 @test(a_restored_state_behaves_like_the_original)
-    pub fn restore(&self, instance: InstanceId) -> Result<Kernel, Error> {
+    /// - 後: 写しと同じ資源・時刻・取り出していない `Effect` を持ち、実行インスタンスが `instance` の状態と、その時刻を進める唯一の権利 (写しの元の権利では進められない) @test(a_restored_state_behaves_like_the_original) @test(only_the_keeper_of_a_kernel_moves_its_time)
+    pub fn restore(&self, instance: InstanceId) -> Result<(Kernel, Timekeeper), Error> {
         // 祖先の識別も使えない。祖先が発行した ID と、これから発行する ID の見分けが付かなくなる。
         if self.state.lineage.includes(instance) {
             return Err(Error::Refused(Refusal::SameInstance));
@@ -493,7 +495,8 @@ impl Snapshot {
         if self.state.ios.iter().any(|(_, io)| io.state.awaits_host()) {
             return Err(Error::Refused(Refusal::IoInFlight));
         }
-        self.state.duplicate(self.state.lineage.succeeded_by(instance)?)
+        let kernel = self.state.duplicate(self.state.lineage.succeeded_by(instance)?)?;
+        Ok((kernel, Timekeeper::new(instance)))
     }
 }
 

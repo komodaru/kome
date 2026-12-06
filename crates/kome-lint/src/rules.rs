@@ -14,6 +14,12 @@ const KOME_SRC: &str = "crates/kome/src/";
 const KOME_MANIFEST: &str = "crates/kome/Cargo.toml";
 const KERNEL_RS: &str = "crates/kome/src/kernel.rs";
 const TIMER_RS: &str = "crates/kome/src/timer.rs";
+/// 時刻を進める中身は crate の中だけに開く (規則 keeper-only)。
+const KEEPER_ADVANCE: &str = "    pub(crate) fn advance(&mut self, to: Instant) -> Result<Advanced, Error> {";
+/// 時刻を進める権利は複製できない (規則 keeper-only)。
+const KEEPER_DERIVE: &str = "#[derive(Debug, PartialEq, Eq)]\npub struct Timekeeper {";
+/// 時刻を進める権利は crate の中だけが作る (規則 keeper-only)。
+const KEEPER_NEW: &str = "    pub(crate) const fn new(instance: InstanceId) -> Timekeeper {";
 const SIM_RS: &str = "crates/kome-testkit/src/sim.rs";
 const MEMORY_MD: &str = "docs/memory.md";
 const ARCHITECTURE_MD: &str = "docs/architecture.md";
@@ -37,6 +43,7 @@ const WAIT_RS: &str = "crates/kome/src/wait.rs";
 const BACKEND_RS: &str = "crates/kome/src/backend.rs";
 const HOST_RS: &str = "crates/kome-host-std/src/lib.rs";
 const STAGE_RS: &str = "crates/kome-host-std/src/stage.rs";
+const CAUGHT_RS: &str = "crates/kome-host-std/src/caught.rs";
 const LOOM_RS: &str = "crates/kome-host-std/tests/loom.rs";
 const LOOM_SH: &str = "scripts/ci/loom.sh";
 const SHUTTLE_RS: &str = "crates/kome-host-std/tests/shuttle.rs";
@@ -315,6 +322,23 @@ pub const RULES: &[Rule] = &[
             |repo| repo.append("scripts/ci/tla.sh", &format!("# {}", first_word().to_uppercase())),
             |repo| repo.append("tla/WaitRace.tla", &format!("\\* {}", first_word())),
             |repo| repo.append(KERNEL_RS, &format!("{} 期限は{}ませる。\nfn unused() {{}}", "/".repeat(3), native_word())),
+        ],
+    },
+    Rule {
+        id: "keeper-only",
+        about: "時刻を進める口は、Kernel と一緒に一つだけ渡す権利 (Timekeeper) にだけある。Kernel::advance は crate の外へ開けず、権利は複製も外での作成もできない。不正な操作は実行時に拒むより先に書けなくする (原則「不正な操作を記述できない API」)",
+        check: keeper_only,
+        keeps: &[
+            Keep { path: ARCHITECTURE_MD, needle: "## 不正な操作を記述できない API\n", why: "設計の原則として、誤った使い方を書けない形にすることを書く", broken: "## 使い方\n" },
+            Keep { path: TIMER_RS, needle: "/// ```compile_fail,E0599\n/// // `Kernel` を借りただけでは時刻を進められない", why: "Kernel を借りただけで時刻を進める書き方が、コンパイルできないことを確かめる", broken: "/// ```\n/// // `Kernel` を借りただけでは時刻を進められない" },
+            Keep { path: TIMER_RS, needle: "/// ```compile_fail,E0599\n/// // 権利は複製できない。", why: "権利を複製する書き方が、コンパイルできないことを確かめる", broken: "/// ```ignore\n/// // 権利は複製できない。" },
+            Keep { path: TESTS_RS, needle: "fn only_the_keeper_of_a_kernel_moves_its_time() {", why: "別の Kernel の権利と、復元した写しの権利を、Foreign で拒む試験", broken: "fn keeper() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(TIMER_RS, |text| text.replacen(KEEPER_ADVANCE, "    pub fn advance(&mut self, to: Instant) -> Result<Advanced, Error> {", 1)),
+            |repo| repo.edit(TIMER_RS, |text| text.replacen(KEEPER_DERIVE, "#[derive(Clone, Debug, PartialEq, Eq)]\npub struct Timekeeper {", 1)),
+            |repo| repo.edit(TIMER_RS, |text| text.replacen(KEEPER_NEW, "    pub const fn new(instance: InstanceId) -> Timekeeper {", 1)),
+            |repo| repo.append(TIMER_RS, "impl Kernel {\n    pub fn tick(&mut self, to: Instant) -> Result<Advanced, Error> { self.advance(to) }\n}\n"),
         ],
     },
     Rule {
@@ -730,12 +754,12 @@ pub const RULES: &[Rule] = &[
         check: clock_follows_kernel,
         keeps: &[
             Keep { path: HOST_RS, needle: "        self.with(|_| {\n            nanos.fetch_max(to.nanos(), Ordering::SeqCst);\n        })", why: "手で時計を進めるのは錠の中で、起こすのは Host::with の wake に任せる (進めた時刻までの期限を処理し、変わったときだけ眠っている worker を起こす。自前レビュー 282563c §R4-1)", broken: "        nanos.fetch_max(to.nanos(), Ordering::SeqCst);\n        self.with(|_| {\n        })" },
-            Keep { path: HOST_RS, needle: "        let now = self.inner.clock.at_least(state.kernel.now());", why: "期限を処理する時刻は、時計を Kernel の時刻まで追いつかせてから読む", broken: "        let now = self.inner.clock.now();" },
+            Keep { path: CAUGHT_RS, needle: "        let now = self.inner.clock.at_least(behind.state.kernel.now());", why: "期限を処理する時刻は、時計を Kernel の時刻まで追いつかせてから読む", broken: "        let now = self.inner.clock.now();" },
             Keep { path: HOST_TESTS_RS, needle: "fn a_restored_kernel_keeps_its_deadlines_under_the_real_clock() {", why: "1 時間動いた Kernel の写しを実時間の時計で動かしても、10 ms のタイマが来る", broken: "fn restored_real() {" },
             Keep { path: HOST_TESTS_RS, needle: "fn a_restored_kernel_keeps_its_deadlines_under_a_manual_clock() {", why: "手で進める時計でも同じ", broken: "fn restored_manual() {" },
         ],
         breaks: &[
-            |repo| repo.edit(HOST_RS, |text| text.replace("        let advanced = state.kernel.advance(now)?;\n", "        if now < state.kernel.now() { return Ok(Fired { fired: false, more: false }); }\n        let advanced = state.kernel.advance(now)?;\n")),
+            |repo| repo.edit(CAUGHT_RS, |text| text.replace("        let advanced = behind.keeper.advance(&mut behind.state.kernel, now)?;\n", "        if now < behind.state.kernel.now() { return Ok(Fired { fired: false, more: false }); }\n        let advanced = behind.keeper.advance(&mut behind.state.kernel, now)?;\n")),
         ],
     },
     Rule {
@@ -759,17 +783,21 @@ pub const RULES: &[Rule] = &[
         about: "参照ホストの期限の処理は kome の advance を一度ずつ呼び、kome が区切って返ったら (more が真)、錠を譲って取り直してから続ける。錠を取る所は全て入口を数える (レビュー 3d324ba §4。目安は上限ではない: 規則 claims-match)",
         check: host_turns,
         keeps: &[
-            Keep { path: HOST_RS, needle: "                return Ok(Settled { changed, more: true });", why: "settle は区切って返った期限が残れば、錠の中で続けずに返る", broken: "                continue;" },
+            Keep { path: CAUGHT_RS, needle: "                return Ok(Settled { changed, more: true });", why: "settle は区切って返った期限が残れば、錠の中で続けずに返る", broken: "                continue;" },
+            Keep { path: CAUGHT_RS, needle: "                    if !more {\n                        return Ok(Turned::Caught(Caught { guard }, changed));\n                    }", why: "追いついた錠 (Caught) を渡すのは、今の時刻までの期限が残っていないときだけ (区切りの途中の状態を、入口の act・done と Personality が書き換えない。sake のレビュー ada52fb7 §1 P1 と同じ形の競合)", broken: "                    if true {\n                        return Ok(Turned::Caught(Caught { guard }, changed));\n                    }" },
             Keep { path: HOST_RS, needle: "        while self.queued.load(Ordering::SeqCst) != 0 && self.entries.load(Ordering::SeqCst) == seen {", why: "錠を放したとき待っていた者がいれば、誰かが取るまで取り直さない (標準の錠は順番を守らないので、すぐ取り直すと待っている者が入れない)", broken: "        while false {" },
             Keep { path: HOST_RS, needle: "    queued: TurnAtomic,\n    /// 錠を取った回数。\n    entries: TurnAtomic,", why: "錠の入口の数えは、Loom の下で分かれ目にならない原子変数で持つ (Loom の原子変数にすると筋書きが試し切れず、Loom のジョブが上限を超える)", broken: "    queued: AtomicU64,\n    /// 錠を取った回数。\n    entries: AtomicU64," },
             Keep { path: "crates/kome-host-std/src/sync.rs", needle: "#[cfg(loom)]\npub(crate) use std::sync::atomic::AtomicU64 as TurnAtomic;", why: "Loom の下の入口の数えは標準の原子変数", broken: "#[cfg(loom)]\npub(crate) use loom::sync::atomic::AtomicU64 as TurnAtomic;" },
             Keep { path: HOST_TESTS_RS_INNER, needle: "fn one_settle_fires_at_most_one_batch_of_deadlines() {", why: "一度の settle が目安の分だけを処理する", broken: "fn one_settle() {" },
-            Keep { path: HOST_TESTS_RS_INNER, needle: "fn settling_in_turns_lets_another_entry_take_the_lock_between_batches() {", why: "区切りの間に、待っている別の入口が錠を取れる", broken: "fn turns() {" },
+            Keep { path: HOST_TESTS_RS_INNER, needle: "fn an_entry_between_batches_acts_only_after_every_due_deadline() {", why: "区切りの間に別の入口が錠を取れ、その入口は今の時刻までの期限を全て処理した後の状態にだけ触れる", broken: "fn turns() {" },
         ],
         breaks: &[
-            |repo| repo.edit(HOST_RS, |text| text.replace("        let advanced = state.kernel.advance(now)?;\n        Ok(Fired {", "        let mut advanced = state.kernel.advance(now)?;\n        while advanced.more() { advanced = state.kernel.advance(now)?; }\n        Ok(Fired {")),
-            |repo| repo.edit(HOST_RS, |text| text.replace("            guard = self.hand_over(guard)?;\n        }\n    }", "            drop(guard);\n            guard = self.admit(self.lock(self.arrive()))?;\n        }\n    }")),
-            |repo| repo.edit(HOST_RS, |text| text.replace("                guard = self.hand_over(guard)?;\n                continue;", "                drop(guard);\n                guard = self.admit(self.lock(self.arrive()))?;\n                continue;")),
+            |repo| repo.edit(CAUGHT_RS, |text| text.replace("        let advanced = behind.keeper.advance(&mut behind.state.kernel, now)?;\n        Ok(Fired {", "        let mut advanced = behind.keeper.advance(&mut behind.state.kernel, now)?;\n        while advanced.more() { advanced = behind.keeper.advance(&mut behind.state.kernel, now)?; }\n        Ok(Fired {")),
+            |repo| repo.edit(CAUGHT_RS, |text| text.replace("            guard = self.hand_over(guard)?;\n        }\n    }", "            drop(guard);\n            guard = self.admit(self.lock(self.arrive()))?;\n        }\n    }")),
+            // 追いついた錠を、catch_up の外で作る。
+            |repo| repo.append(CAUGHT_RS, "impl<'a, C, P> Caught<'a, C, P> {\n    pub(crate) fn assume(guard: Guard<'a, C, P>) -> Caught<'a, C, P> { Caught { guard } }\n}"),
+            // 入口が追いつかずに settle を一度だけ呼んで、途中の状態に触れる。
+            |repo| repo.edit(HOST_RS, |text| text.replacen("        let before = guard.next_deadline();\n        // 区切りの途中で錠を取ったなら", "        let mut guard = guard;\n        let _ = self.settle(&mut guard);\n        let before = guard.next_deadline();\n        // 区切りの途中で錠を取ったなら", 1)),
             |repo| repo.edit(HOST_RS, |text| text.replacen("let mut guard = self.admit(self.lock(self.arrive()))?;", "let mut guard = self.lock(self.arrive())?;", 1)),
             // 巻き戻しの見張りが、入口を数えずに錠を待つ (レビュー 3c0c986 §4)。
             |repo| repo.edit(HOST_RS, |text| text.replacen("if let Ok(mut guard) = self.host.admit(self.host.lock(self.host.arrive())) {", "if let Ok(mut guard) = self.host.inner.state.lock() {", 1)),
@@ -787,7 +815,7 @@ pub const RULES: &[Rule] = &[
         ],
         breaks: &[
             // 以前の Host::settle の説明 (錠を持つ時間が期限の数によらない)。
-            |repo| repo.edit(HOST_RS, |text| text.replacen("錠を持つ時間の上限は保証しない", "錠を持つ時間は期限の数や過ぎた周期の数によらない", 1)),
+            |repo| repo.edit(CAUGHT_RS, |text| text.replacen("錠を持つ時間の上限は保証しない", "錠を持つ時間は期限の数や過ぎた周期の数によらない", 1)),
             // 行をまたいだ文も見る。
             |repo| repo.append(HOST_RS, "/// 一度に錠を持つ時間は\n/// 目安の分の仕事で抑えられる。\nfn held() {}"),
             |repo| repo.append(BENCH_MD, "参照ホストが錠を持つ時間は、\n目安の分の仕事で抑えられる。"),
@@ -1110,7 +1138,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: TESTS_RS, needle: "fn contexts_accept_only_live_threads_of_their_own_kernel() {", why: "別の Kernel と終わったスレッドの文脈を拒む試験", broken: "fn contexts_accept() {" },
         ],
         breaks: &[
-            |repo| repo.edit(HOST_RS, |text| text.replacen("    pub fn new(kernel: Kernel, personality: P, clock: Clock) -> Host<C, P> {", "    pub fn new(kernel: Kernel, personality: P, workers: u32, clock: Clock) -> Host<C, P> {", 1)),
+            |repo| repo.edit(HOST_RS, |text| text.replacen("    pub fn new(kernel: Kernel, keeper: kome::Timekeeper, personality: P, clock: Clock) -> Host<C, P> {", "    pub fn new(kernel: Kernel, keeper: kome::Timekeeper, personality: P, workers: u32, clock: Clock) -> Host<C, P> {", 1)),
             |repo| repo.edit(EXEC_RS, |text| text.replacen("    pub fn insert(&mut self, kernel: &Kernel, thread: ThreadId, context: C)", "    pub fn insert(&mut self, thread: ThreadId, context: C)", 1)),
             |repo| repo.edit(HOST_RS, |text| text.replacen("        let _seat = self.take_seat(worker)?;\n", "        self.seat(worker)?;\n", 1)),
         ],
@@ -1173,16 +1201,19 @@ pub const RULES: &[Rule] = &[
             Keep { path: LOOM_SH, needle: "if RUSTFLAGS=\"--cfg loom --cfg host_fail_late\" cargo test -p kome-host-std --test loom --release --locked a_failed_personality_is_never_called_again_by_another_worker >\"$log\" 2>&1; then\n", why: "Loom が、失敗を錠を放した後に確定する誤りを見つけることを確かめる", broken: "if false; then\n" },
             Keep { path: SHUTTLE_RS, needle: "fn a_failed_personality_is_never_called_again_in_any_schedule() {", why: "Shuttle: 種から決まる回で失敗する Personality を、どの進み方でも呼び直さない", broken: "fn a_failed_personality() {" },
             Keep { path: SHUTTLE_SH, needle: "if RUSTFLAGS=\"--cfg shuttle --cfg host_fail_late\" \"${broken[@]}\" a_failed_personality_is_never_called_again_in_any_schedule >\"$log\" 2>&1; then\n", why: "Shuttle が、失敗を錠を放した後に確定する誤りを見つけることを確かめる", broken: "if false; then\n" },
+            Keep { path: CAUGHT_RS, needle: "        let finished = finish_run(&mut state.kernel, run, stopped, &mut state.contexts);\n        state.checked(finished)\n", why: "実行権を返す失敗は、同じ錠の中で確定してから返す (worker の一周が `back.finish(..)?` で抜けてよいのはこのため)", broken: "        finish_run(&mut state.kernel, run, stopped, &mut state.contexts).map_err(HostFault::Kernel)\n" },
+            Keep { path: CAUGHT_RS, needle: "                Err(fault) => return Ok(Turned::Failed(guard, fault)),\n", why: "追いつく途中の settle の失敗は Turned::Failed で返す (settle が確定済み。worker の一周が `self.catch_up(..)?` で抜けるのは錠が壊れたときだけ)", broken: "                Err(fault) => return Err(fault),\n" },
+            Keep { path: CAUGHT_RS, needle: "        let settled = self.settle_phase(behind);\n        behind.state.checked(settled)\n", why: "settle の失敗は、返す前に同じ錠の中で確定する", broken: "        self.settle_phase(behind)\n" },
         ],
         breaks: &[
             |repo| repo.edit(HOST_RS, |text| text.replacen("                None => Ok(()),\n            };\n            state.checked(told)?;", "                None => state.personality.stopped(&mut state.kernel, &mut state.contexts, &ran),\n            };\n            state.checked(told)?;", 1)),
-            |repo| repo.edit(HOST_RS, |text| text.replacen("            let permit = guard.checked(granted)?;", "            let permit = granted?;", 1)),
+            |repo| repo.edit(HOST_RS, |text| text.replacen("            let permit = state.checked(granted)?;", "            let permit = granted?;", 1)),
             |repo| repo.edit(STAGE_RS, |text| text.replacen("    phase: Phase,\n", "    phase: Phase,\n    closed: bool,\n", 1)),
             |repo| repo.append(HOST_RS, "fn told<C, P: Personality<C>>(state: &mut State<C, P>, effect: Effect) -> Result<(), Error> { Personality::effect(&mut state.personality, &mut state.kernel, effect) }"),
             // 型の引数の関連関数の形 (`<P as Personality<C>>::effect`) で、Live を通さずに呼ぶ。
             |repo| repo.append(HOST_RS, "fn hand<C, P: Personality<C>>(p: &mut P, kernel: &mut Kernel, effect: Effect) -> Result<(), Error> { <P as Personality<C>>::effect(p, kernel, effect) }"),
             // 読むだけの口 (`personality()`) から、段階を確かめずに呼ぶ。
-            |repo| repo.edit(HOST_RS, |text| text.replacen("            let finished = finish_run(", "            let _ = state.personality().finished();\n            let finished = finish_run(", 1)),
+            |repo| repo.edit(CAUGHT_RS, |text| text.replacen("        let finished = finish_run(", "        let _ = state.personality().finished();\n        let finished = finish_run(", 1)),
             // `stage.live()` を呼び口を作る関数の外で使う。
             |repo| repo.append(HOST_RS, "impl<C, P> State<C, P> {\n    fn bypass(&mut self) -> bool { self.stage.live().is_some() }\n}"),
             // Live を State::live の外で作る。
@@ -1195,7 +1226,7 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(STAGE_RS, |text| text.replacen("    /// 終わるよう求める。", "    /// 書き換える。\n    pub(crate) fn personality_mut(&mut self) -> &mut P {\n        &mut self.personality\n    }\n\n    /// 終わるよう求める。", 1)),
             // 状態に終わりの真偽値を足す。
             |repo| repo.edit(HOST_RS, |text| text.replacen("    idle: u32,\n", "    idle: u32,\n    done: bool,\n", 1)),
-            |repo| repo.edit(HOST_RS, |text| text.replacen("            let finished = finish_run(", "            state.personality.finished();\n            let finished = finish_run(", 1)),
+            |repo| repo.edit(CAUGHT_RS, |text| text.replacen("        let finished = finish_run(", "        state.personality.finished();\n        let finished = finish_run(", 1)),
         ],
     },
     Rule {
@@ -1210,6 +1241,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: SHUTTLE_SH, needle: "scripts/ci/tests-ran.sh crates/kome-host-std/tests/shuttle.rs \"$log\"\n", why: "Shuttle の検査が全て走ったことを照合する", broken: "" },
             Keep { path: SHUTTLE_SH, needle: "if RUSTFLAGS=\"--cfg shuttle --cfg loom_broken\" \"${broken[@]}\" any_schedule >\"$log\" 2>&1; then\n", why: "Shuttle が、知らせない誤りを見つけることを確かめる", broken: "if false; then\n" },
             Keep { path: SHUTTLE_SH, needle: "if KOME_SHUTTLE_SEED=\"$seed\" RUSTFLAGS=\"--cfg shuttle --cfg loom_broken\" \"${broken[@]}\" a_failing_seed_replays >\"$log\" 2>&1; then\n", why: "落ちた回を、種から再現できることを確かめる", broken: "if false; then\n" },
+            Keep { path: HOST_RS, needle: "                    if changed {\n                        self.wake(state.behind(), before);\n                    }\n", why: "wait_until は、追いつく間に何か変わったときだけ起こす (何も変えずに起こすと、他の入口の知らせ忘れを代わりに知らせ、Shuttle の loom_broken が行き詰まらなくなる)", broken: "                    self.wake(state.behind(), before);\n" },
             Keep { path: SHUTTLE_RS, needle: "const SCHEDULES: usize = 50_000;\n", why: "試す進み方の数", broken: "const SCHEDULES: usize = 50;\n" },
             Keep { path: SHUTTLE_RS, needle: "        assert_eq!(first, again, \"種 {seed} の二度の実行で、記録が違う\");\n", why: "同じ種が同じ進み方を選ぶことを確かめる", broken: "" },
             Keep { path: SHUTTLE_RS, needle: "    assert_eq!(seen.into_iter().collect::<Vec<_>>(), all);\n", why: "筋書きが、確かめたい出来事の全てを通ることを確かめる", broken: "" },
@@ -1222,8 +1254,10 @@ pub const RULES: &[Rule] = &[
             Keep { path: SHUTTLE_RS, needle: "        \"call:ring\",\n", why: "Shuttle: 今の時刻のタイマを設定する出来事を通る", broken: "" },
         ],
         breaks: &[
-            |repo| repo.edit(HOST_RS, |text| text.replace("            drop(guard);\n            let lent = run.permit().run();\n", "            let lent = run.permit().run();\n")),
+            |repo| repo.edit(HOST_RS, |text| text.replace("            drop(state);\n            let lent = run.permit().run();\n", "            let lent = run.permit().run();\n")),
             |repo| repo.append(HOST_RS, "fn other() -> std::sync::Mutex<u8> { std::sync::Mutex::new(0) }"),
+            // 同期の部品を通した、二つ目の錠。
+            |repo| repo.append(CAUGHT_RS, "pub(crate) struct Second { lock: crate::sync::Mutex<u8> }"),
             |repo| repo.append("crates/kome-host-std/src/store.rs", "use std::sync::atomic::AtomicBool;"),
             |repo| repo.append(HOST_RS, "fn back(kernel: &mut Kernel, permit: RunPermit) { let _ = kernel.relinquish(permit, kome::Stop::Trap, kome::Budget::new(0)); }"),
             |repo| repo.edit(LOOM_RS, |text| text.replace("    explore(2, 2, 0, Some(7));", "    explore(1, 2, 0, Some(7));")),
@@ -1501,7 +1535,7 @@ pub const RULES: &[Rule] = &[
         breaks: &[
             |repo| repo.edit(TIMER_RS, |text| text.replace("if taken >= batch && last != Some(entry.at) {", "if false {")),
             |repo| repo.edit(TIMER_RS, |text| text.replace("if taken >= batch && last != Some(entry.at) {", "if taken >= batch {")),
-            |repo| repo.edit("crates/kome-testkit/tests/headless.rs", |text| text.replace("while self.k.advance(to).unwrap().more() {}", "let _ = self.k.advance(to).unwrap();")),
+            |repo| repo.edit("crates/kome-testkit/tests/headless.rs", |text| text.replace("while self.keeper.advance(&mut self.k, to).unwrap().more() {}", "let _ = self.keeper.advance(&mut self.k, to).unwrap();")),
             |repo| repo.edit(SIM_RS, |text| text.replace("if !advanced.more() {", "if true {")),
         ],
     },
@@ -1779,7 +1813,7 @@ pub(crate) fn contract_files(repo: &Repo) -> Vec<(&str, &str)> {
 fn contracts(repo: &Repo, report: &mut Report) {
     let demands = contract::Demands { invariant_owners: &["Kernel"], ordered_owners: &["Kernel"] };
     let frames = crate::frames::framed_ops(repo);
-    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, demands, frames: contract::Frames { owner: "Kernel", methods: &frames }, library: &[] };
+    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, demands, frames: contract::Frames { owners: &["Kernel", "Timekeeper"], methods: &frames }, library: &[] };
     contract::check_all(repo, &contract_files(repo), &setting, report);
 }
 
@@ -2132,10 +2166,27 @@ fn host_fn<'a>(text: &'a str, name: &str) -> &'a str {
 
 fn host_turns(repo: &Repo, report: &mut Report) {
     let text = repo.text(HOST_RS);
+    let caught = repo.text(CAUGHT_RS);
     // 期限の処理は kome の advance を一度だけ呼ぶ。繰り返すと、錠を持つ時間が期限の数に比例する。
-    let fire = host_fn(text, "fn fire_due(");
+    let fire = host_fn(caught, "fn fire_due(");
     if fire.matches(".advance(").count() != 1 || fire.contains("loop {") || fire.contains("while ") {
-        report.add_at(repo, HOST_RS, "fn fire_due(", "fire_due は kome の advance を一度だけ呼ぶ (錠の中で繰り返すと、錠を持つ時間が期限の数に比例する)");
+        report.add_at(repo, CAUGHT_RS, "fn fire_due(", "fire_due は kome の advance を一度だけ呼ぶ (錠の中で繰り返すと、錠を持つ時間が期限の数に比例する)");
+    }
+    // 追いついた錠 (Caught) を作るのは catch_up の一か所だけ。他で作ると、区切りの途中の状態を入口と Personality が
+    // 書き換えられる (欄は非公開なので caught.rs の外では作れない)。
+    let up = host_fn(caught, "fn catch_up<");
+    if caught.matches("Caught { guard }").count() != 1 || !up.contains("Caught { guard }") {
+        report.add_at(repo, CAUGHT_RS, "Caught { guard }", "追いついた錠 (Caught) を catch_up の外で作っている (区切りの途中の状態を書き換えられる)");
+    }
+    // 期限を区切って処理する settle を呼ぶのは catch_up だけ (と、一度の settle の量を確かめる試験)。入口が settle を
+    // 直に呼ぶと、区切りの途中の状態で錠を持つ。
+    for (path, body) in repo.under("crates/kome-host-std/src/", ".rs") {
+        if path == CAUGHT_RS || path == HOST_TESTS_RS_INNER {
+            continue;
+        }
+        if body.contains("self.settle(") || body.contains(".settle(&mut") {
+            report.add_at(repo, path, ".settle(", "settle を catch_up の外で呼んでいる (区切りの途中の状態に触れる)。self.catch_up(..) を通す");
+        }
     }
     // 錠を取る所は全て、入口の数えを前後で進める (`self.admit(self.lock(self.arrive()))`)。数えない入口は、
     // 譲る側から見えず、いつまでも入れない。
@@ -2154,20 +2205,17 @@ fn host_turns(repo: &Repo, report: &mut Report) {
         }
     }
     // 錠を区切る所 (settle を続きから呼ぶ所) は、放して取り直すのではなく譲る。
-    for name in ["fn settle_in_turns<", "fn work_until_closed<"] {
-        let body = host_fn(text, name);
-        if body.contains("drop(guard);\n") && body.contains("more") && !body.contains("self.hand_over(guard)?") {
-            report.add_at(repo, HOST_RS, name, "期限を区切って処理する所が、錠を譲らずに取り直している (待っている者が入れない)");
-        }
+    if !up.contains("guard = self.hand_over(guard)?;") {
+        report.add_at(repo, CAUGHT_RS, "fn catch_up<", "期限を区切って処理する所が、錠を譲らずに取り直している (待っている者が入れない)");
     }
 }
 
 fn clock_follows_kernel(repo: &Repo, report: &mut Report) {
     // 時計が Kernel より遅れていたら何もしない、という分岐は、復元した Kernel の期限を止める。
-    let text = repo.text(HOST_RS);
+    let text = repo.text(CAUGHT_RS);
     let fire = host_fn(text, "fn fire_due(");
     if fire.contains("state.kernel.now()") {
-        report.add_at(repo, HOST_RS, "fn fire_due(", "期限の処理は、時計が Kernel より遅れているかで分けない (時計は Clock::at_least で追いついている)");
+        report.add_at(repo, CAUGHT_RS, "fn fire_due(", "期限の処理は、時計が Kernel より遅れているかで分けない (時計は Clock::at_least で追いついている)");
     }
 }
 
@@ -2710,6 +2758,40 @@ fn escape_comments(repo: &Repo, report: &mut Report) {
                 }
             }
         }
+    }
+}
+
+/// 規則 keeper-only。時刻を進める口を公開で持つのは `Timekeeper` だけで、権利は crate の中でしか作れず、複製できない。
+fn keeper_only(repo: &Repo, report: &mut Report) {
+    // `Kernel` の公開のメソッドは、`advance` (時刻を進める中身) を呼ばない。呼べば、Kernel を借りただけの者が
+    // その口から時刻を進められる。
+    for (path, text) in kernel_files(repo) {
+        let Ok(file) = syn::parse_file(text) else { continue };
+        for item in &file.items {
+            let syn::Item::Impl(block) = item else { continue };
+            let kernel = matches!(&*block.self_ty, syn::Type::Path(ty) if ty.path.is_ident("Kernel"));
+            if !kernel || block.trait_.is_some() {
+                continue;
+            }
+            for item in &block.items {
+                let syn::ImplItem::Fn(method) = item else { continue };
+                let public = matches!(method.vis, syn::Visibility::Public(_));
+                let body = quote::ToTokens::to_token_stream(&method.block).to_string();
+                if public && (method.sig.ident == "advance" || body.contains(". advance (")) {
+                    report.add(path, method.sig.ident.span().start().line, format!("Kernel::{} は公開の口から時刻を進める。時刻を進めるのは Timekeeper::advance だけ (Kernel を借りただけの者に進めさせない)", method.sig.ident));
+                }
+            }
+        }
+    }
+    let timer = repo.text(TIMER_RS);
+    if !timer.contains(KEEPER_ADVANCE) {
+        report.add(TIMER_RS, 1, "Kernel::advance は crate の外へ開けない (時刻を進めるのは Timekeeper::advance だけ)");
+    }
+    if !timer.contains(KEEPER_DERIVE) {
+        report.add(TIMER_RS, 1, "Timekeeper の derive は Debug, PartialEq, Eq だけ (複製できる権利は、二人が時刻を進められる)");
+    }
+    if !timer.contains(KEEPER_NEW) {
+        report.add(TIMER_RS, 1, "Timekeeper を作るのは crate の中 (Kernel::new と Snapshot::restore) だけ");
     }
 }
 
@@ -3505,6 +3587,16 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
             }
         }
     }
+    // 錠は一つだけ (錠の中から別の錠を取らないので、錠の順序を取り違える相手が無い。docs/architecture.md の
+    // 「不正な操作を記述できない API」)。二つ目の錠を足すなら、順序を型で決めてから。
+    let locks: usize = repo
+        .under("crates/kome-host-std/src/", ".rs")
+        .filter(|(path, _)| *path != sync_rs && *path != real_threads)
+        .map(|(_, text)| text.lines().filter(|line| !line.trim_start().starts_with("//")).map(|line| line.matches("Mutex<").count() + line.matches("RwLock<").count()).sum::<usize>())
+        .sum();
+    if locks != 1 {
+        report.add(HOST_RS, 1, format!("参照ホストの錠が {locks} 個ある。錠は一つ (Mutex<Behind>) だけにする (二つあると取る順序の取り違えで行き詰まる)"));
+    }
     let sync = repo.text(sync_rs);
     for needed in [
         "#[cfg(loom)]\npub(crate) use loom::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicBool, atomic::AtomicU64, atomic::Ordering};",
@@ -3516,13 +3608,13 @@ fn host_single_writer(repo: &Repo, report: &mut Report) {
         }
     }
     let kept = [
-        ("            drop(guard);\n            let lent = run.permit().run();\n            let (permit, context) = run.parts();\n            let stopped = match catch_unwind(AssertUnwindSafe(|| executor.run(permit, context))) {\n                Ok(stopped) => stopped,\n                Err(_panic) => return Err(self.give_up(worker, lent, run)),\n            };\n            guard = self.admit(self.lock(self.arrive()))?;\n", "ゲストは錠を放してから実行し、戻ったら取り直す。実行器の panic は捕まえて、実行を kome から取り戻す"),
-        ("            let started = start_run(&mut state.kernel, permit, &mut state.contexts);\n            let mut run = state.checked(started)?;", "文脈は start_run で取り出す"),
-        ("            let finished = finish_run(&mut state.kernel, run, stopped, &mut state.contexts);\n            let ran = state.checked(finished)?;", "実行権は finish_run で返す"),
+        (HOST_RS, "            drop(state);\n            let lent = run.permit().run();\n            let (permit, context) = run.parts();\n            let stopped = match catch_unwind(AssertUnwindSafe(|| executor.run(permit, context))) {\n                Ok(stopped) => stopped,\n                Err(_panic) => return Err(self.give_up(worker, lent, run)),\n            };\n            let mut back = self.admit(self.lock(self.arrive()))?;\n", "ゲストは錠を放してから実行し、戻ったら取り直す。実行器の panic は捕まえて、実行を kome から取り戻す"),
+        (HOST_RS, "                start_run(&mut inner.kernel, permit, &mut inner.contexts)\n            };\n            let mut run = state.checked(started)?;", "文脈は start_run で取り出す"),
+        (CAUGHT_RS, "        let finished = finish_run(&mut state.kernel, run, stopped, &mut state.contexts);\n        state.checked(finished)", "実行権は finish_run で返す"),
     ];
-    for (needed, what) in kept {
-        if !host.contains(needed) {
-            report.add(HOST_RS, 1, format!("参照ホストの約束が崩れている: {what}"));
+    for (path, needed, what) in kept {
+        if !repo.text(path).contains(needed) {
+            report.add(path, 1, format!("参照ホストの約束が崩れている: {what}"));
         }
     }
     if host.matches("executor.run(").count() != 1 {
@@ -3583,8 +3675,9 @@ fn lost_runs(repo: &Repo, report: &mut Report) {
     }
     // 実行を取り戻すのは、panic を捕まえて実行器が二度と動かないと分かった一か所だけ。動いている実行器の
     // 実行を取り戻すと、古い世代の保留が外れて使用中の実体を回収しうる (レビュー 38ccff8 §A1)。
-    if host.matches("abandon_run(").count() != 1 {
-        report.add_at(repo, HOST_RS, "abandon_run(", "実行の取り戻し (abandon_run) は、panic を捕まえた後の一か所だけで呼ぶ");
+    let abandons: usize = repo.under("crates/kome-host-std/src/", ".rs").filter(|(path, _)| *path != HOST_TESTS_RS_INNER).map(|(_, text)| text.matches("abandon_run(").count()).sum();
+    if abandons != 1 || !host_fn(host, "fn give_up(").contains(".abandon(worker, lent)") {
+        report.add_at(repo, HOST_RS, "fn give_up(", "実行の取り戻し (abandon_run) は、panic を捕まえた後の一か所 (give_up から Behind::abandon) だけで呼ぶ");
     }
 }
 
@@ -4514,7 +4607,7 @@ fn quiet_operations(repo: &Repo, report: &mut Report) {
         if !home.contains(&quoted) || other.contains(&quoted) {
             report.add(MEMORY_MD, 1, format!("操作 {name} は「{kind}操作」の表にだけ載せる"));
         }
-        let marked = sim.contains(&format!("self.quiet(\"{name}\", |k| k.{name}("));
+        let marked = sim.contains(&format!("self.quiet(\"{name}\", |k| k.{name}(")) || sim.contains(&format!("self.quiet(\"{name}\", |k| keeper.{name}(k, "));
         let bare = sim.contains(&format!("self.k.{name}("));
         if quiet && (!marked || bare) {
             report.add(SIM_RS, 1, format!("確保しない操作 {name} は self.quiet で挟んで呼ぶ (確保を数える印が付く)"));

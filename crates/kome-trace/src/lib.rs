@@ -37,7 +37,7 @@ use std::fmt::Write as _;
 
 use kome::{
     BackingId, ChannelId, Error, Input, InstanceId, IoId, Kernel, Limits, ObjectId, ProcessId, Received, Reply, RunGen,
-    RunPermit, ThreadId, TimerId, WorkerId,
+    RunPermit, ThreadId, Timekeeper, TimerId, WorkerId,
 };
 
 /// 形式の版を表す最初の行。
@@ -308,14 +308,14 @@ impl Recording {
     /// # 契約
     /// - 前: なし
     /// - 拒む: `Kernel::new` と同じ条件で、同じ失敗 @test(a_recording_replays_to_the_same_replies_and_state)
-    /// - 後: 空の状態と、版、実行インスタンス、上限の三行だけの記録 @test(the_saved_recording_still_replays)
-    pub fn new(instance: InstanceId, limits: Limits) -> Result<Recording, Error> {
-        let kernel = Kernel::new(instance, limits)?;
+    /// - 後: 空の状態と、版、実行インスタンス、上限の三行だけの記録と、その状態の時刻を進める権利 (`Input::Advance` で渡す) @test(the_saved_recording_still_replays)
+    pub fn new(instance: InstanceId, limits: Limits) -> Result<(Recording, Timekeeper), Error> {
+        let (kernel, keeper) = Kernel::new(instance, limits)?;
         let mut out = Sealer::default();
         out.line(MAGIC);
         out.line(&format!("instance {}", instance.get()));
         out.line(&words::limits_line(&limits));
-        Ok(Recording { kernel, tables: Tables::new(), out })
+        Ok((Recording { kernel, tables: Tables::new(), out }, keeper))
     }
 
     /// 状態を読む。
@@ -372,6 +372,8 @@ impl Recording {
 pub struct Replayed {
     /// 記録の入力を全て適用した後の状態。
     pub kernel: Kernel,
+    /// その状態の時刻を進める権利。
+    pub keeper: Timekeeper,
     /// 適用した入力の数。
     pub steps: u64,
     /// 記録が返答の無い入力で終わっていたとき、その入力を適用した結果の行。
@@ -423,7 +425,7 @@ pub fn replay(text: &str) -> Result<Replayed, Stopped> {
     let instance = lines.next()?.and_then(|line| line.strip_prefix("instance ")).and_then(|word| word.parse().ok());
     let instance = InstanceId::new(instance.ok_or_else(|| malformed(2, "実行インスタンスの識別の行が無い"))?);
     let limits = lines.next()?.and_then(words::read_limits).ok_or_else(|| malformed(3, "上限の行が読めない"))?;
-    let mut kernel = Kernel::new(instance, limits).map_err(|error| malformed(3, &format!("上限で状態を作れない: {error:?}")))?;
+    let (mut kernel, mut keeper) = Kernel::new(instance, limits).map_err(|error| malformed(3, &format!("上限で状態を作れない: {error:?}")))?;
     let mut tables = Tables::new();
     let mut held: Vec<Option<RunPermit>> = Vec::new();
     let mut steps = 0u64;
@@ -433,7 +435,7 @@ pub fn replay(text: &str) -> Result<Replayed, Stopped> {
             return Err(Stopped::NotReplayable { line: at, input: input.to_owned() });
         }
         let input = line.strip_prefix("> ").ok_or_else(|| malformed(at, "入力の行ではない"))?;
-        let (result, data) = words::apply_input(&mut kernel, &tables, &mut held, input)
+        let (result, data) = words::apply_input(&mut kernel, &mut keeper, &tables, &mut held, input)
             .map_err(|why| Stopped::Malformed { line: at, why })?;
         steps = steps.saturating_add(1);
         let replayed = answer(&kernel, &result, data.as_deref());
@@ -442,13 +444,13 @@ pub fn replay(text: &str) -> Result<Replayed, Stopped> {
             keep(&tables, &mut held, reply);
         }
         let Some(recorded) = lines.next()? else {
-            return Ok(Replayed { kernel, steps, unanswered: Some(replayed) });
+            return Ok(Replayed { kernel, keeper, steps, unanswered: Some(replayed) });
         };
         if recorded != replayed {
             return Err(Stopped::Mismatch { line: lines.at, recorded: recorded.to_owned(), replayed });
         }
     }
-    Ok(Replayed { kernel, steps, unanswered: None })
+    Ok(Replayed { kernel, keeper, steps, unanswered: None })
 }
 
 /// 返答が貸した実行権 (と、受理されずに戻ってきた実行権) を、番号の位置に持っておく。

@@ -627,8 +627,8 @@ pub const KOME_LIBRARY: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/ko
 /// 操作ごとの変える範囲の検査 (`@frame`) が見る型と、そのメソッド。
 #[derive(Debug, Clone, Copy)]
 pub struct Frames<'a> {
-    /// メソッドを持つ型 (kome の `Kernel`)。
-    pub owner: &'a str,
+    /// メソッドを持つ型 (kome の `Kernel` と、それを進める権利 `Timekeeper`)。
+    pub owners: &'a [&'a str],
     /// 検査が実際に呼んで照らすメソッドの名前。
     pub methods: &'a BTreeSet<String>,
 }

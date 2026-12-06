@@ -85,7 +85,7 @@ fn findings_with_k_owning_invariants(source: String) -> Vec<String> {
         ledger: "",
         verus: "",
         demands: Demands { invariant_owners: &["K"], ordered_owners: &[] },
-        frames: Frames { owner: "K", methods: &methods },
+        frames: Frames { owners: &["K"], methods: &methods },
         library: &[],
     };
     let mut found = Collect(Vec::new());
@@ -249,9 +249,30 @@ fn a_struct_wrapping_a_guard_lends_what_the_guard_lends() {
     assert_eq!(facts.len(), 1, "{facts:?}");
     assert!(facts[0].contains(" 変える=[self.state] "), "{}", facts[0]);
     let file = syn::parse_file(source).unwrap();
-    let guards = read::lending_aliases(&file);
+    let guards = read::lending_aliases_of(&[&file]);
     assert!(guards.contains("Waited") && guards.contains("Guard"), "{guards:?}");
     // 二つの値を包む構造体や、guard を持たない包みは数えない。
     let others = syn::parse_file("struct Two<'a>(MutexGuard<'a, u32>, u32);\nstruct Plain(u32);\n").unwrap();
-    assert_eq!(read::lending_aliases(&others), BTreeSet::new());
+    assert_eq!(read::lending_aliases_of(&[&others]), BTreeSet::new());
+}
+
+/// guard の別名を別のファイルで定義しても、同じ crate の中では guard として読む (参照ホストの `Guard` は caught.rs に、
+/// それを包む `Waited` と錠を取る `lock` は lib.rs にある)。読まなければ、`lock` の「変える」が空に読める。
+#[test]
+fn a_guard_alias_from_another_file_of_the_crate_still_lends() {
+    let alias = "use std::sync::MutexGuard;\npub(crate) type Guard<'a> = MutexGuard<'a, u32>;\n";
+    let user = "use std::sync::Mutex;\n\
+        struct Waited<'a>(Result<Guard<'a>, ()>);\n\
+        pub struct S { state: Mutex<u32> }\n\
+        impl S {\n\
+        \x20   fn lock(&self) -> Waited<'_> {\n\
+        \x20       Waited(self.state.lock().map_err(|_| ()))\n\
+        \x20   }\n\
+        }\n";
+    let together = facts(&[("crates/h/src/guard.rs", alias), ("crates/h/src/lib.rs", user)], "crates/h/src/lib.rs");
+    assert_eq!(together.len(), 1, "{together:?}");
+    assert!(together[0].contains(" 変える=[self.state] "), "{}", together[0]);
+    // 別の crate の別名は使わない。
+    let apart = facts(&[("crates/g/src/guard.rs", alias), ("crates/h/src/lib.rs", user)], "crates/h/src/lib.rs");
+    assert!(!apart[0].contains(" 変える=[self.state] "), "{}", apart[0]);
 }

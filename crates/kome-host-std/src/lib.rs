@@ -33,6 +33,7 @@
 //! [`State::unhandled`] に残る。外の I/O を始めた者や実体の中身を持つ者 (ホストの持ち主) は、
 //! [`Host::take_unhandled`] で取り出して自分の資源を片付ける。最初の失敗は [`Phase::Failed`] に残る。
 
+mod caught;
 mod stage;
 mod store;
 mod sync;
@@ -40,12 +41,13 @@ mod sync;
 use std::time::Duration;
 
 use kome::{
-    Contexts, Effect, Error, Executor, Instant, Kernel, Ran, Refusal, RunGen, RunPermit, ThreadFate, WorkerId, finish_run, start_run,
+    Contexts, Effect, Error, Executor, Instant, Kernel, Ran, RunGen, RunPermit, WorkerId, start_run,
 };
 
+use caught::{Behind, Guard, Turned};
 use stage::Stage;
 pub use store::{FlatStore, fault};
-use sync::{Arc, AssertUnwindSafe, AtomicBool, AtomicU64, Condvar, Mutex, MutexGuard, Ordering, catch_unwind, panicking, yield_now, TurnAtomic};
+use sync::{Arc, AssertUnwindSafe, AtomicBool, AtomicU64, Condvar, Mutex, Ordering, catch_unwind, panicking, yield_now, TurnAtomic};
 
 /// ゲスト OS の側。呼ばれるのは常に錠の中で、`Kernel` を変えられるのはその間だけである。
 pub trait Personality<C> {
@@ -475,7 +477,7 @@ impl Drop for Taken<'_> {
 }
 
 struct Inner<C, P> {
-    state: Mutex<State<C, P>>,
+    state: Mutex<Behind<C, P>>,
     /// 眠っている worker を起こす。
     work: Condvar,
     /// [`Host::wait_until`] で待っている者を起こす。
@@ -501,7 +503,7 @@ impl Turnstile {
     ///
     /// # 契約
     /// - 前: 錠を取る直前に呼ぶ @caller
-    /// - 後: 待っている数が一つ増えた @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
+    /// - 後: 待っている数が一つ増えた @test(an_entry_between_batches_acts_only_after_every_due_deadline)
     /// - 変える: self.queued
     /// - 失敗: 何も変えない
     fn arrive(&self) {
@@ -512,7 +514,7 @@ impl Turnstile {
     ///
     /// # 契約
     /// - 前: `arrive` の後、錠を取ったところで呼ぶ @caller
-    /// - 後: 待っている数が一つ減り、取った回数が一つ増えた @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
+    /// - 後: 待っている数が一つ減り、取った回数が一つ増えた @test(an_entry_between_batches_acts_only_after_every_due_deadline)
     /// - 変える: self.queued, self.entries
     /// - 失敗: 何も変えない
     fn entered(&self) {
@@ -524,7 +526,7 @@ impl Turnstile {
     ///
     /// # 契約
     /// - 前: `seen` は錠を放す前に読んだ取った回数で、錠は放してある @caller
-    /// - 後: 待っている者がいないか、`seen` の後に誰かが錠を取った @test(yielding_waits_until_the_queued_entry_has_taken_the_lock) @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
+    /// - 後: 待っている者がいないか、`seen` の後に誰かが錠を取った @test(yielding_waits_until_the_queued_entry_has_taken_the_lock) @test(an_entry_between_batches_acts_only_after_every_due_deadline)
     fn yield_to_queued(&self, seen: u64) {
         while self.queued.load(Ordering::SeqCst) != 0 && self.entries.load(Ordering::SeqCst) == seen {
             yield_now();
@@ -543,11 +545,6 @@ impl<C, P> Clone for Host<C, P> {
     }
 }
 
-type Guard<'a, C, P> = MutexGuard<'a, State<C, P>>;
-
-/// [`Host::settle_in_turns`] の結果: 取り直した錠と、settle の結果。
-type Turns<'a, C, P> = (Guard<'a, C, P>, Result<bool, HostFault>);
-
 /// [`Host::lock`] の結果。中の錠は [`Host::admit`] だけが取り出すので、入口の数えを終えずに錠を使うことはできない
 /// (レビュー 3c0c986 §4 の arrive → lock → admit)。
 #[must_use = "Host::admit へ渡す。渡さないと、錠を待っている数が戻らない"]
@@ -556,25 +553,6 @@ struct Waited<'a, C, P>(Result<Guard<'a, C, P>, HostFault>);
 /// 錠を待ち始めたことを数えた印 ([`Host::arrive`] だけが作る)。
 #[must_use = "Host::lock へ渡す。捨てると、待っている数が戻らない"]
 struct Arrived(());
-
-/// [`Host::fire_due`] の結果。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Fired {
-    /// 期限が来たか。
-    fired: bool,
-    /// 今の時刻までの期限がまだ残っているか (kome の advance が区切って返った)。
-    more: bool,
-}
-
-/// [`Host::settle`] の結果。
-#[must_use = "more が真なら期限が残っている。錠を取り直して settle をもう一度呼ぶ"]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Settled {
-    /// 期限が来たか、頼まれた仕事があったか、閉じたか。
-    changed: bool,
-    /// 今の時刻までの期限がまだ残っているか。
-    more: bool,
-}
 
 /// 外のコード (呼び出し側の関数、Personality、実行器) を動かす入口が、巻き戻し (panic) で抜ける
 /// ときに、ホストを閉じ、眠っている worker と待っている者を全て起こす。
@@ -610,15 +588,19 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// worker の数を別に受け取らないので、ホストの worker が `Kernel` の上限より多くなることは無い
     /// (多いと、worker が重なった瞬間に `grant` が `Exhausted(Workers)` で失敗する。レビュー e1a4c2c §2.2)。
     ///
+    /// 時刻を進めるのはホストだけである: `keeper` (`kernel` と一緒に渡された権利) はホストの錠の中身に入り、
+    /// 呼び出し側の `act` や Personality が借りる [`State`] には入らない。別の `Kernel` の権利を渡すと、最初に
+    /// 期限を処理するところで `Kernel(Foreign)` で失敗に確定する。
+    ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 閉じていない、`kernel.limits().workers()` 個の worker の席を持つホスト @test(workers_run_every_thread_to_its_end) @test(the_host_has_as_many_workers_as_the_kernel_allows)
-    pub fn new(kernel: Kernel, personality: P, clock: Clock) -> Host<C, P> {
+    /// - 後: 閉じていない、`kernel.limits().workers()` 個の worker の席を持ち、`keeper` で時刻を進めるホスト @test(workers_run_every_thread_to_its_end) @test(the_host_has_as_many_workers_as_the_kernel_allows) @test(a_host_with_another_kernels_keeper_fails_at_its_first_deadline)
+    pub fn new(kernel: Kernel, keeper: kome::Timekeeper, personality: P, clock: Clock) -> Host<C, P> {
         let workers = kernel.limits().workers();
         let contexts = Contexts::new(&kernel);
         let state = State { kernel, contexts, stage: Stage::new(personality), unhandled: Vec::new(), idle: 0, watchers: 0 };
         let seats = (0..workers).map(|_| Seat { interrupt: InterruptSlot::new(), taken: AtomicBool::new(false) }).collect();
-        Host { inner: Arc::new(Inner { state: Mutex::new(state), work: Condvar::new(), watch: Condvar::new(), seats, clock, turnstile: Turnstile::default() }) }
+        Host { inner: Arc::new(Inner { state: Mutex::new(Behind::new(state, keeper)), work: Condvar::new(), watch: Condvar::new(), seats, clock, turnstile: Turnstile::default() }) }
     }
 
     /// worker の数 (`Kernel` の worker の上限と同じ)。
@@ -637,7 +619,7 @@ impl<C, P: Personality<C>> Host<C, P> {
     ///
     /// # 契約
     /// - 前: 錠を持っていない @caller
-    /// - 後: 錠を待っている数が一つ増え、錠を取る印を返す @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
+    /// - 後: 錠を待っている数が一つ増え、錠を取る印を返す @test(an_entry_between_batches_acts_only_after_every_due_deadline)
     /// - 変える: self.inner
     /// - 失敗: 何も変えない
     fn arrive(&self) -> Arrived {
@@ -663,7 +645,7 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// # 契約
     /// - 前: `waited` は [`Host::lock`] の結果 @caller
     /// - 拒む: 錠が壊れていれば `Poisoned` (数えはしてある)
-    /// - 後: 錠を待っている数が一つ減り、取った回数が一つ増え、錠を返す @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
+    /// - 後: 錠を待っている数が一つ減り、取った回数が一つ増え、錠を返す @test(an_entry_between_batches_acts_only_after_every_due_deadline)
     /// - 変える: self.inner
     /// - 失敗: 変えうる self.inner — 錠が壊れていても数えは進める (進めないと、譲る側が待ち続ける)
     fn admit<'h>(&'h self, waited: Waited<'h, C, P>) -> Result<Guard<'h, C, P>, HostFault> {
@@ -679,7 +661,7 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// # 契約
     /// - 前: `guard` はこのホストの錠 @caller
     /// - 拒む: 取り直した錠が壊れていれば `Poisoned`
-    /// - 後: 放したときに待っていた者がいれば、そのうちの誰かが錠を取った後で、取り直した錠を返す @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
+    /// - 後: 放したときに待っていた者がいれば、そのうちの誰かが錠を取った後で、取り直した錠を返す @test(an_entry_between_batches_acts_only_after_every_due_deadline)
     /// - 変える: guard, self.inner
     /// - 失敗: 変えうる guard, self.inner — 錠は放してあり、取り直せなかった
     fn hand_over<'h>(&'h self, guard: Guard<'h, C, P>) -> Result<Guard<'h, C, P>, HostFault> {
@@ -724,156 +706,6 @@ impl<C, P: Personality<C>> Host<C, P> {
         Ok(Taken { seat })
     }
 
-    /// 時刻を進め、kome が外へ頼んだ仕事を処理する。錠の中で、状態を変えた後に必ず呼ぶ。
-    /// 期限が来たか、頼まれた仕事があったか (あれば、待っている者を起こす) と、期限がまだ残っているかを返す。
-    ///
-    /// kome の目安 ([`kome::Limits::advance_batch`]) は期限の処理を区切る目安で、一度の呼び出しの処理量の上限ではない。
-    /// 同じ時刻に並ぶ期限 (kome は分けない)、周期タイマのまとめ処理 (一回で O(D + T log T)。D は期限の列の長さ、
-    /// T は進めるタイマの数)、頼まれた仕事の処理が足した期限と仕事 (kome の `advance` が残りなしで返っても、仕事を
-    /// 処理した周はもう一度回る) によって、一度の呼び出しの処理量は目安を超えうる。Personality の処理の時間を含め、
-    /// 錠を持つ時間の上限は保証しない。保証するのは、kome が期限を区切って返した (`more` が真の) ときに、そこで返る
-    /// ことだけである。そのとき呼んだ側は錠を譲ってから続ける ([`Host::settle_in_turns`]、worker の一周。
-    /// レビュー 3d324ba §4、レビュー 3c0c986 §1)。
-    ///
-    /// 失敗は、返す前に同じ錠の中で `Failed` に確定する。段階が `Failed` なら、時計を進めず、
-    /// Personality も呼ばず、ホストの内側の後始末 (割り込みを届ける、終了したスレッドの文脈を捨てる)
-    /// だけをして、残りの頼まれた仕事を [`State::unhandled`] へ移す。
-    ///
-    /// # 契約
-    /// - 前: 錠の中で呼ぶ @caller
-    /// - 拒む: kome か Personality の失敗は `Kernel`。名指しの worker が無ければ `NoWorker`。どれも返す前に `Failed` に確定する @test(a_failing_callback_closes_the_host_through_every_entry) @test(a_failed_personality_is_never_called_again)
-    /// - 後: 段階が `Failed` でなく期限が残っていなければ (`more` が偽)、kome の時刻が時計に追いつき、今の時刻までの期限も頼まれた仕事も (仕事の処理が足した期限と仕事も含めて) 残っておらず、Personality が終わったなら `Closing`。期限が残っていれば `more` が真で、kome が区切って返るまでの期限 (目安を超えうる) と、それまでに頼まれた仕事を処理した。`Failed` なら時刻は変えず、頼まれた仕事は残っておらず (割り込みは届け、終了したスレッドの文脈は捨て、他は `unhandled` へ)、`more` は偽。期限が来たか仕事があったか閉じたとき `changed` が真 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(a_deadline_set_by_an_effect_at_the_current_time_fires_before_the_host_returns) @test(a_thread_ended_while_not_running_leaves_no_context_behind) @test(a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts) @test(one_settle_fires_at_most_one_batch_of_deadlines) @test(one_settle_fires_every_deadline_of_one_instant_past_the_batch) @test(effects_that_set_deadlines_keep_one_settle_going_past_the_batch)
-    /// - 変える: state.kernel, state.contexts, state.stage, state.unhandled
-    /// - 失敗: 変えうる state.kernel, state.contexts, state.stage, state.unhandled — 仕事を途中まで処理した後に失敗しうる。段階は `Failed` に確定している @test(a_failing_worker_closes_the_host_for_the_others)
-    fn settle(&self, state: &mut State<C, P>) -> Result<Settled, HostFault> {
-        let settled = self.settle_phase(state);
-        state.checked(settled)
-    }
-
-    /// 期限が残らなくなるまで [`Host::settle`] を繰り返す。settle が `more` を真で返すたびに、起きる理由のある者を
-    /// 起こしてから錠を譲って ([`Host::hand_over`]) 取り直すので、区切りの間に他の入口と worker が錠を取れる。
-    /// 区切りの間に錠を取った者は、今の時刻までの期限が一部だけ処理された途中の状態を見る。一度の settle の処理量と
-    /// 錠を持つ時間は [`Host::settle`] のとおり目安を超えうるので、錠を持つ時間の上限は保証しない。
-    /// `before` は、呼んだ側が状態を変える前の最も近い期限。
-    ///
-    /// # 契約
-    /// - 前: `guard` はこのホストの錠 @caller
-    /// - 拒む: 取り直した錠が壊れていれば `Poisoned`。settle の失敗は二つ目の値に入り、同じ錠の中で `Failed` に確定している
-    /// - 後: 取り直した錠と、settle の結果 (期限が来たか仕事があったか閉じたとき真) を返す。成功なら最後の settle の `more` が偽で、返した時点で今の時刻までの期限が残っていない @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
-    /// - 順序: 一度ごとに錠を放す前に、待っている者と、起きる理由のある worker を起こす @test(settling_in_turns_lets_another_entry_take_the_lock_between_batches)
-    /// - 変える: guard, self.inner
-    /// - 失敗: 変えうる guard, self.inner — 途中まで処理した期限と仕事は残る
-    fn settle_in_turns<'h>(&'h self, mut guard: Guard<'h, C, P>, before: Option<Instant>) -> Result<Turns<'h, C, P>, HostFault> {
-        let mut changed = false;
-        loop {
-            match self.settle(&mut guard) {
-                Ok(Settled { changed: now, more }) => {
-                    changed |= now;
-                    if !more {
-                        return Ok((guard, Ok(changed)));
-                    }
-                }
-                Err(fault) => return Ok((guard, Err(fault))),
-            }
-            self.wake(&guard, before);
-            guard = self.hand_over(guard)?;
-        }
-    }
-
-    /// [`Host::settle`] の中身。段階ごとの処理を選ぶ。失敗の確定は呼んだ側が行う。
-    ///
-    /// # 契約
-    /// - 前: 錠の中で呼ぶ @caller
-    /// - 拒む: kome か Personality の失敗は `Kernel`。名指しの worker が無ければ `NoWorker`
-    /// - 後: [`Host::settle`] の「後」と同じ @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts)
-    /// - 変える: state.kernel, state.contexts, state.stage, state.unhandled
-    /// - 失敗: 変えうる state.kernel, state.contexts, state.stage, state.unhandled — 仕事を途中まで処理した後に失敗しうる
-    fn settle_phase(&self, state: &mut State<C, P>) -> Result<Settled, HostFault> {
-        match state.phase() {
-            Phase::Failed(_) => return Ok(Settled { changed: self.drain_effects(state)?, more: false }),
-            Phase::Open | Phase::Closing => {}
-        }
-        let now = self.inner.clock.at_least(state.kernel.now());
-        let mut changed = false;
-        // Personality の effect も Kernel を変える (今の時刻の期限を設定しうる) ので、期限の処理と
-        // 頼まれた仕事の処理を、同じ時刻でどちらにも残りが無くなるまで繰り返す。仕事を一つも処理
-        // しなかった周では、期限を処理した後に誰も Kernel を変えていないので、ここで終わる。
-        loop {
-            let fired = self.fire_due(state, now)?;
-            changed |= fired.fired;
-            let drained = self.drain_effects(state)?;
-            changed |= drained;
-            if fired.more {
-                // kome が区切って返ったので、ここで返る。残りは呼んだ側が錠を譲って取り直してから続ける。
-                return Ok(Settled { changed, more: true });
-            }
-            if !drained {
-                break;
-            }
-        }
-        let finished = match state.phase() {
-            Phase::Open => state.live().is_some_and(|live| live.finished()),
-            Phase::Closing | Phase::Failed(_) => false,
-        };
-        if finished {
-            state.close();
-            changed = true;
-        }
-        Ok(Settled { changed, more: false })
-    }
-
-    /// 時刻を `now` へ向けて、kome の目安 ([`kome::Limits::advance_batch`]) で区切って進める。期限が来たか、
-    /// まだ残っているかを返す。
-    ///
-    /// 一度の呼び出しは [`Kernel::advance`] を一度だけ呼ぶ。その処理量は kome の契約のとおり目安を超えうる (同じ時刻に
-    /// 並ぶ期限は分けず、周期タイマのまとめ処理は一回で O(D + T log T)) ので、錠を持つ時間の上限は保証しない
-    /// (レビュー 3c0c986 §1)。残りは、呼んだ側が錠を譲って取り直してから同じ時刻で続ける ([`Host::settle_in_turns`]、
-    /// worker の一周。レビュー 3d324ba §4)。
-    /// `now` は [`Clock::at_least`] で kome の時刻以上にしてある。
-    ///
-    /// # 契約
-    /// - 前: 錠の中で呼ぶ。`now` は kome の時刻以上 @caller
-    /// - 拒む: kome の失敗は `Kernel` (`now` が kome の時刻より前なら `Kernel(Refused(TimeReversed))`)
-    /// - 後: kome の `advance` を一度だけ呼んだ。残っていなければ kome の時刻が `now` で、`now` までの期限が残っていない。期限が来たか、残っているかを返す @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(a_restored_kernel_keeps_its_deadlines_under_the_real_clock) @test(one_settle_fires_at_most_one_batch_of_deadlines)
-    /// - 変える: state.kernel
-    /// - 失敗: 何も変えない
-    fn fire_due(&self, state: &mut State<C, P>, now: Instant) -> Result<Fired, HostFault> {
-        let advanced = state.kernel.advance(now)?;
-        Ok(Fired { fired: advanced.fired() != 0, more: advanced.more() })
-    }
-
-    /// kome が外へ頼んだ仕事を、残りが無くなるまで処理する。一つでも処理したとき真。
-    ///
-    /// # 契約
-    /// - 前: 錠の中で呼ぶ @caller
-    /// - 拒む: kome か Personality の失敗は `Kernel`。名指しの worker が無ければ `NoWorker`
-    /// - 後: 頼まれた仕事が残っていない。割り込みは名指しの worker の置き場へ渡し、終了したスレッドの文脈は捨て、他は段階が `Failed` でなければ Personality へ、`Failed` なら `unhandled` へ渡した。一つでも処理したとき真 @test(a_deadline_set_by_an_effect_at_the_current_time_fires_before_the_host_returns) @test(a_thread_ended_while_not_running_leaves_no_context_behind) @test(a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts)
-    /// - 変える: state.kernel, state.contexts, state.stage, state.unhandled
-    /// - 失敗: 変えうる state.kernel, state.contexts, state.stage, state.unhandled — 仕事を途中まで処理した後に失敗しうる。呼んだ側が同じ錠の中で `Failed` に確定する
-    fn drain_effects(&self, state: &mut State<C, P>) -> Result<bool, HostFault> {
-        let mut drained = false;
-        while let Some(effect) = state.kernel.poll_effect() {
-            drained = true;
-            if let Effect::Interrupt { worker, run, .. } = effect {
-                self.seat(worker)?.interrupt.ask(run);
-                continue;
-            }
-            if let Effect::ThreadExited { thread, .. } = effect {
-                // 実行していない間に終了したスレッドの文脈を捨てる。実行して終了したものは
-                // finish_run が既に取り除いているので、無いのは誤りではない。
-                match state.contexts.remove(thread) {
-                    Ok(_) | Err(Error::Refused(Refusal::NoContext)) => {}
-                    Err(error) => return Err(HostFault::Kernel(error)),
-                }
-            }
-            match state.live() {
-                Some(mut live) => live.effect(effect)?,
-                None => state.unhandled.push(effect),
-            }
-        }
-        Ok(drained)
-    }
-
     /// 状態を変えた後に、起きる理由のある者だけを起こす。`before` は変える前の最も近い期限。
     ///
     /// 眠っている worker が起きる理由は三つある: 閉じた、貸せるスレッドがあるかもしれない、
@@ -882,12 +714,12 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// # 契約
     /// - 前: 錠の中で呼び、`before` は変える前の最も近い期限 @caller
     /// - 後: 待っている者がいれば起こし、眠っている worker は閉じたか貸せるスレッドがあるか期限が変わったときだけ起こす @test(one_worker_and_the_waiter_never_miss_each_other) @test(an_idle_worker_is_woken_for_new_work)
-    fn wake(&self, state: &State<C, P>, before: Option<Instant>) {
-        if state.watchers != 0 {
+    fn wake(&self, behind: &Behind<C, P>, before: Option<Instant>) {
+        let (watchers, workers) = behind.wake_reasons(before);
+        if watchers {
             self.inner.watch.notify_all();
         }
-        let reason = state.phase() != Phase::Open || state.kernel.ready_count() != 0 || state.kernel.next_deadline() != before;
-        if state.idle != 0 && reason {
+        if workers {
             self.inner.work.notify_all();
         }
     }
@@ -908,14 +740,27 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 失敗: 変えうる self.inner — `act` の変化と途中まで処理した仕事は残り、段階は `Failed` に確定している。錠が壊れていれば何も変えない @test(a_failing_callback_closes_the_host_through_every_entry)
     pub fn with<R>(&self, act: impl FnOnce(&mut State<C, P>) -> R) -> Result<R, HostFault> {
         let _waker = WakeOnUnwind { host: self };
-        let mut guard = self.admit(self.lock(self.arrive()))?;
-        let before = guard.kernel.next_deadline();
-        let result = act(&mut guard);
-        // 失敗なら settle が同じ錠の中で `Failed` に確定しているので、眠っている worker と待っている者は wake が起こす。
-        let (guard, settled) = self.settle_in_turns(guard, before)?;
-        self.wake(&guard, before);
-        drop(guard);
-        settled.map(|_| result)
+        let guard = self.admit(self.lock(self.arrive()))?;
+        let before = guard.next_deadline();
+        // 区切りの途中で錠を取ったなら、残りの期限を処理し終えてから `act` を呼ぶ (途中の状態に外の操作を入れない)。
+        let mut state = match self.catch_up(guard, before)? {
+            Turned::Caught(state, _) => state,
+            Turned::Failed(guard, fault) => {
+                self.wake(&guard, before);
+                return Err(fault);
+            }
+        };
+        // 起こす理由は、入口に入る前の期限と比べる (追いつく間に期限が変わったことも、act が変えたことも含める)。
+        let result = act(&mut state);
+        // 失敗なら catch_up が同じ錠の中で `Failed` に確定しているので、眠っている worker と待っている者は wake が起こす。
+        match self.catch_up(state.release(), before)? {
+            Turned::Caught(state, _) => self.wake(state.behind(), before),
+            Turned::Failed(guard, fault) => {
+                self.wake(&guard, before);
+                return Err(fault);
+            }
+        }
+        Ok(result)
     }
 
     /// `Failed` の後に Personality に渡さなかった頼まれた仕事を、出た順に取り出す。外の I/O を始めた者や実体の
@@ -937,15 +782,18 @@ impl<C, P: Personality<C>> Host<C, P> {
     pub fn take_unhandled(&self) -> Result<Vec<Effect>, HostFault> {
         let _waker = WakeOnUnwind { host: self };
         let guard = self.admit(self.lock(self.arrive()))?;
-        let before = guard.kernel.next_deadline();
-        let (mut guard, settled) = self.settle_in_turns(guard, before)?;
-        let taken = match settled {
-            Ok(_) => Ok(guard.take_unhandled()),
-            Err(fault) => Err(fault),
-        };
-        self.wake(&guard, before);
-        drop(guard);
-        taken
+        let before = guard.next_deadline();
+        match self.catch_up(guard, before)? {
+            Turned::Caught(mut state, _) => {
+                let taken = state.take_unhandled();
+                self.wake(state.behind(), before);
+                Ok(taken)
+            }
+            Turned::Failed(guard, fault) => {
+                self.wake(&guard, before);
+                Err(fault)
+            }
+        }
     }
 
     /// `done` が真を返すまで待つ。`done` は錠の中で、状態が変わるたびに呼ばれる。
@@ -960,12 +808,34 @@ impl<C, P: Personality<C>> Host<C, P> {
     pub fn wait_until(&self, mut done: impl FnMut(&State<C, P>) -> bool) -> Result<(), HostFault> {
         let _waker = WakeOnUnwind { host: self };
         let mut guard = self.admit(self.lock(self.arrive()))?;
-        while !done(&guard) && guard.phase() == Phase::Open {
-            guard.watchers = guard.watchers.saturating_add(1);
-            guard = self.inner.watch.wait(guard).map_err(|_| HostFault::Poisoned)?;
-            guard.watchers = guard.watchers.saturating_sub(1);
+        loop {
+            // `done` が見るのも追いついた状態だけである (区切りの途中なら、残りの期限を処理し終えてから見る)。
+            let before = guard.next_deadline();
+            let state = match self.catch_up(guard, before)? {
+                Turned::Caught(state, changed) => {
+                    // 追いつく間に期限が来たか仕事を処理したときだけ知らせる。何も変えずに起こすと、他の者が
+                    // 知らせ忘れた変化をここが代わりに知らせてしまい、知らせ忘れの誤りが検査に掛からない
+                    // (`loom_broken` を Shuttle が見つけなくなった)。
+                    if changed {
+                        self.wake(state.behind(), before);
+                    }
+                    state
+                }
+                Turned::Failed(guard, _) => {
+                    // 失敗は段階 (`Failed`) に確定している。段階が `Open` でなくなったので戻る。
+                    self.wake(&guard, before);
+                    return Ok(());
+                }
+            };
+            if done(&state) || state.phase() != Phase::Open {
+                return Ok(());
+            }
+            let mut waiting = state.release();
+            waiting.watch(true);
+            waiting = self.inner.watch.wait(waiting).map_err(|_| HostFault::Poisoned)?;
+            waiting.watch(false);
+            guard = waiting;
         }
-        Ok(())
     }
 
     /// 全ての worker に終わるよう伝える。実行中のゲストは、止まったところで終わる。段階が `Open` なら
@@ -984,7 +854,7 @@ impl<C, P: Personality<C>> Host<C, P> {
     pub fn close(&self) -> Result<(), HostFault> {
         match self.admit(self.lock(self.arrive())) {
             Ok(mut guard) => {
-                State::close(&mut guard);
+                guard.close();
                 drop(guard);
                 self.wake_everyone();
                 Ok(())
@@ -1038,11 +908,11 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 変える: guard
     /// - 失敗: 変えうる guard — 眠っている間に錠が壊れたら、眠っている数は戻らない (壊れた錠の中身は誰も使わない)
     fn sleep<'a>(&self, mut guard: Guard<'a, C, P>) -> Result<Guard<'a, C, P>, HostFault> {
-        guard.idle = guard.idle.saturating_add(1);
+        guard.idle(true);
         // 手で進める時計の時刻は `advance_clock` だけが進め、進めたら眠っている worker を起こすので、
         // 期限までの時間を実時間で待たない (仮想の 1 時間を実時間で 1 時間眠らない。レビュー e1a4c2c §2.6)。
         let deadline = match self.inner.clock.source {
-            Source::Elapsed { .. } => guard.kernel.next_deadline(),
+            Source::Elapsed { .. } => guard.next_deadline(),
             Source::Manual(_) => None,
         };
         let woken = match deadline {
@@ -1054,7 +924,7 @@ impl<C, P: Personality<C>> Host<C, P> {
             None => self.inner.work.wait(guard).map_err(|_| HostFault::Poisoned),
         };
         let mut guard = woken?;
-        guard.idle = guard.idle.saturating_sub(1);
+        guard.idle(false);
         Ok(guard)
     }
 
@@ -1096,18 +966,17 @@ impl<C, P: Personality<C>> Host<C, P> {
     fn give_up(&self, worker: WorkerId, lent: RunGen, run: kome::StartedRun<C>) -> HostFault {
         drop(run);
         let Ok(mut guard) = self.admit(self.lock(self.arrive())) else { return HostFault::Poisoned };
-        let state = &mut *guard;
-        // `host_keep_lost_run` は、実行を取り戻さない誤り (レビュー e1a4c2c §2.1 の前の形) を Loom が
-        // 見つけることを確かめるためだけにある (`scripts/ci/loom.sh`)。
-        let abandoned = if cfg!(host_keep_lost_run) { Ok(ThreadFate::Servicing) } else { state.kernel.abandon_run(worker, lent) };
-        let fault = match abandoned {
-            Ok(_) => HostFault::ExecutorPanicked,
+        let fault = match guard.abandon(worker, lent) {
+            Ok(()) => HostFault::ExecutorPanicked,
             Err(error) => HostFault::Kernel(error),
         };
-        state.fail(fault);
-        // 段階は `Failed` なので、settle は Personality を呼ばずにホストの内側の後始末だけをする。settle の
-        // 失敗も settle 自身が確定するが、最初の失敗 (`fault`) は変わらないので、ここで扱うものは無い。
-        let _settled = self.settle(state);
+        guard.fail(fault);
+        // 段階は `Failed` なので、catch_up は Personality を呼ばずにホストの内側の後始末だけをする。その失敗も
+        // catch_up 自身が確定するが、最初の失敗 (`fault`) は変わらないので、ここで扱うものは無い。
+        let before = guard.next_deadline();
+        if let Ok(Turned::Caught(state, _)) = self.catch_up(guard, before) {
+            drop(state);
+        }
         fault
     }
 
@@ -1124,49 +993,58 @@ impl<C, P: Personality<C>> Host<C, P> {
         let mut returned: Option<Option<Instant>> = None;
         loop {
             let news = returned.is_some();
-            let before = returned.take().unwrap_or_else(|| guard.kernel.next_deadline());
-            let Settled { changed: settled, more } = self.settle(&mut guard)?;
-            if more {
-                // kome が期限を区切って返った。待っている者が区切りの間に入れるよう、知らせてから錠を譲って続ける。
-                self.wake(&guard, before);
-                guard = self.hand_over(guard)?;
-                continue;
-            }
+            let before = returned.take().unwrap_or_else(|| guard.next_deadline());
+            // kome が期限を区切って返ったら、catch_up が待っている者に知らせてから錠を譲って続ける。
+            let (mut state, settled) = match self.catch_up(guard, before)? {
+                Turned::Caught(state, settled) => (state, settled),
+                Turned::Failed(guard, fault) => {
+                    self.wake(&guard, before);
+                    return Err(fault);
+                }
+            };
             // 仕事が全て終わったことは settle が見つける。眠る前に確かめないと、起こす者のいない
             // 眠りに入る (最初から終わっているホスト、最後の仕事を自分で片付けた worker)。
-            if guard.phase() != Phase::Open {
-                self.wake(&guard, before);
+            if state.phase() != Phase::Open {
+                self.wake(state.behind(), before);
                 return Ok(());
             }
-            let granted = guard.kernel.grant(worker);
-            let permit = guard.checked(granted)?;
+            let granted = state.kernel.grant(worker);
+            let permit = state.checked(granted)?;
             // 実行中になったことも状態の変化なので、待っている者に知らせる。
             // `loom_broken` は、実行権を返したことと、頼まれた仕事を処理したことを知らせない誤りを、
             // Loom と Shuttle が行き詰まりとして見つけることを確かめるためだけにある
             // (`scripts/ci/loom.sh`、`scripts/ci/shuttle.sh`)。
             let told = if cfg!(loom_broken) { permit.is_some() } else { news || settled || permit.is_some() };
             if told {
-                self.wake(&guard, before);
+                self.wake(state.behind(), before);
             }
             let Some(permit) = permit else {
-                guard = self.sleep(guard)?;
+                guard = self.sleep(state.release())?;
                 continue;
             };
-            let state = &mut *guard;
-            let started = start_run(&mut state.kernel, permit, &mut state.contexts);
+            let started = {
+                let inner = &mut *state;
+                start_run(&mut inner.kernel, permit, &mut inner.contexts)
+            };
             let mut run = state.checked(started)?;
-            drop(guard);
+            drop(state);
             let lent = run.permit().run();
             let (permit, context) = run.parts();
             let stopped = match catch_unwind(AssertUnwindSafe(|| executor.run(permit, context))) {
                 Ok(stopped) => stopped,
                 Err(_panic) => return Err(self.give_up(worker, lent, run)),
             };
-            guard = self.admit(self.lock(self.arrive()))?;
-            let before = guard.kernel.next_deadline();
-            let state = &mut *guard;
-            let finished = finish_run(&mut state.kernel, run, stopped, &mut state.contexts);
-            let ran = state.checked(finished)?;
+            let mut back = self.admit(self.lock(self.arrive()))?;
+            let before = back.next_deadline();
+            // 実行権は追いつく前に返す (追いつく途中の失敗で実行権と文脈を失わない)。Personality は追いついてから呼ぶ。
+            let ran = back.finish(run, stopped)?;
+            let mut state = match self.catch_up(back, before)? {
+                Turned::Caught(state, _) => state,
+                Turned::Failed(guard, fault) => {
+                    self.wake(&guard, before);
+                    return Err(fault);
+                }
+            };
             // `Failed` の後に戻ってきた実行は、実行権を返すだけで Personality に渡さない。
             let told = match state.live() {
                 Some(mut live) => live.stopped(&ran),
@@ -1174,6 +1052,7 @@ impl<C, P: Personality<C>> Host<C, P> {
             };
             state.checked(told)?;
             returned = Some(before);
+            guard = state.release();
         }
     }
 }

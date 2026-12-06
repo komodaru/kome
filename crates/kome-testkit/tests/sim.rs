@@ -287,7 +287,7 @@ fn the_frame_check_rejects_a_field_outside_the_contract() {
     use kome::{AddrWidth, Kernel, PageSize};
     use kome_testkit::frame::{FRAMES, check};
 
-    let mut k = Kernel::new(kome::InstanceId::new(1), kome_testkit::sim::limits()).unwrap();
+    let (mut k, _) = Kernel::new(kome::InstanceId::new(1), kome_testkit::sim::limits()).unwrap();
     let before = k.snapshot().unwrap();
     k.create_process(AddrWidth::Bits32, PageSize::new(0x1000).unwrap()).unwrap();
     assert_eq!(check("create_process", false, &before, &k), Ok(()));

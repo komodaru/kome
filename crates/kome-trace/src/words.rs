@@ -11,7 +11,7 @@ use kome::{
     Access, AddrWidth, BackingOffset, Budget, ChannelSpec, Completion, CompletionKind, Deadline, Duration, End, Error, ExitCode,
     Framing, GuestAddr, GuestRange, HostError, Input, InstanceId, Instant, Interruptible, IoLinks, IoOutcome, Kernel, Limits,
     MapSource, MemFault, MemFaultKind, ObjectId, PageSize, Parcel, Period, Priority, Prot, Quota, Reply, RunPermit,
-    SignalMode, SignalOp, SignalSpec, Start, Stop, WaitMode, WorkerId,
+    SignalMode, SignalOp, SignalSpec, Start, Stop, Timekeeper, WaitMode, WorkerId,
 };
 
 use crate::{Names, Tables, permit_key};
@@ -313,7 +313,7 @@ pub(crate) fn write_input(tables: &Tables, input: &Input<'_>) -> Option<String> 
         }
         Input::DisarmTimer(target) => format!("DisarmTimer {}", timer(*target)?),
         Input::DropTimer(target) => format!("DropTimer {}", timer(*target)?),
-        Input::Advance(to) => format!("Advance {}", to.nanos()),
+        Input::Advance(_, to) => format!("Advance {}", to.nanos()),
         Input::PrepareIo(owner, links) => {
             format!("PrepareIo {} {} {}", process(*owner)?, optional(tables, links.target())?, optional(tables, links.notify())?)
         }
@@ -571,10 +571,11 @@ type Applied = (Result<Reply, Error>, Option<Vec<u8>>);
 /// - 前: `tables` と `held` は、この `kernel` の返答から作った @caller
 /// - 拒む: 行が読めないか、表に無い番号か、手元に無い実行権を含めば、その理由 @test(any_damage_to_the_text_stops_the_replay) @test(replay_never_panics_on_arbitrary_lines)
 /// - 後: `write_input` がこの行に書いた入力を `Kernel::apply` した結果と、受信したバイト列 @test(every_operation_is_recorded_and_replayed) @test(a_recording_replays_to_the_same_replies_and_state)
-/// - 変える: held, kernel
+/// - 変える: held, kernel, keeper
 /// - 失敗: 何も変えない
 pub(crate) fn apply_input(
     kernel: &mut Kernel,
+    keeper: &mut Timekeeper,
     tables: &Tables,
     held: &mut [Option<RunPermit>],
     line: &str,
@@ -776,9 +777,9 @@ pub(crate) fn apply_input(
             kernel.apply(input)
         }
         "Advance" => {
-            let input = Input::Advance(w.instant()?);
+            let to = w.instant()?;
             w.end()?;
-            kernel.apply(input)
+            kernel.apply(Input::Advance(keeper, to))
         }
         "PrepareIo" => {
             let process = w.named('p', &tables.processes)?;
@@ -930,7 +931,7 @@ mod tests {
 
     #[test]
     fn a_missing_permit_leaves_the_held_permits_as_they_were() {
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let (mut kernel, _) = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
         let page = PageSize::new(4096).unwrap();
         let Ok(Reply::Process(process, _)) = kernel.apply(Input::CreateProcess(AddrWidth::Bits64, page)) else { panic!("プロセスを作れない") };
         kernel.apply(Input::CreateThread(process, Start::Ready)).unwrap();

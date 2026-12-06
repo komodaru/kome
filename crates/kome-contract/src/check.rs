@@ -64,7 +64,7 @@ impl Evidence {
             "inv" => arg.split(',').map(str::trim).try_for_each(|id| if self.invariants.contains(id) { Ok(()) } else { Err(format!("台帳の不変条件 `{id}` が無い")) }),
             "flux" if func.flux.is_some() => Ok(()),
             "flux" => Err("篩型の仕様 (flux::spec) が無いのに @flux としている".to_owned()),
-            "frame" if frames.methods.contains(&func.name) && func.type_name() == Some(frames.owner) => Ok(()),
+            "frame" if frames.methods.contains(&func.name) && func.type_name().is_some_and(|owner| frames.owners.contains(&owner)) => Ok(()),
             "frame" => Err("操作ごとの変える範囲の検査 (Operation::frame) に無いのに @frame としている".to_owned()),
             "rollback" if matches!(key, Key::Fail | Key::Refuse) => self.test(arg),
             "rollback" => Err("@rollback は「失敗」か「拒む」(書き込みを戻すことを確かめる試験) にだけ使う".to_owned()),

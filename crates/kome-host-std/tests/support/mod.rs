@@ -3,7 +3,7 @@
 
 use kome::{
     AddrWidth, Contexts, Effect, Error, Executor, ExitCode, Kernel, Limits, PageSize, ProcessId, Ran,
-    RunPermit, Start, Stop, Stopped, ThreadFate, ThreadId, InstanceId,
+    RunPermit, Start, Stop, Stopped, ThreadFate, ThreadId, InstanceId, Timekeeper,
 };
 use kome_host_std::{Clock, Host, Interrupt, Personality};
 
@@ -68,14 +68,14 @@ pub fn host(
     yields: u64,
     clock: Clock,
 ) -> (Host<Guest, Watch>, ProcessId, Vec<ThreadId>) {
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let mut made = Vec::new();
     for _ in 0..threads {
         let (thread, _) = kernel.create_thread(process, Start::Ready).unwrap();
         made.push(thread);
     }
-    let host = Host::new(kernel, Watch::default(), clock);
+    let host = Host::new(kernel, keeper, Watch::default(), clock);
     host.with(|state| {
         for thread in &made {
             state.contexts.insert(&state.kernel, *thread, Guest { left: yields, steps: 0 }).unwrap();
@@ -123,9 +123,9 @@ impl Personality<Guest> for UntilExit {
 
 /// 仕事が最初から終わっているホスト (スレッドもプロセスも無い)。誰も閉じない。
 pub fn finished_host(workers: u32, clock: Clock) -> Host<Guest, UntilExit> {
-    let kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
+    let (kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
     let personality = UntilExit { watch: Watch { process_exited: true, ..Watch::default() } };
-    Host::new(kernel, personality, clock)
+    Host::new(kernel, keeper, personality, clock)
 }
 
 /// 中断を求められるまでゲストを実行し続ける実行器。
@@ -262,22 +262,22 @@ impl Executor for Boom {
 
 /// スレッドを一本持ち、`at` で panic するホスト。
 pub fn panicky_host(at: PanicAt) -> (Host<Guest, Panicky>, ThreadId) {
-    let (kernel, made) = one_worker_kernel(1);
+    let (kernel, keeper, made) = one_worker_kernel(1);
     let thread = made[0];
-    let host = Host::new(kernel, Panicky { at, watch: Watch::default() }, Clock::elapsed());
+    let host = Host::new(kernel, keeper, Panicky { at, watch: Watch::default() }, Clock::elapsed());
     host.with(|state| state.contexts.insert(&state.kernel, thread, Guest { left: 0, steps: 0 }).unwrap()).unwrap();
     (host, thread)
 }
 
-/// worker が一つの Kernel と、一つのプロセスの中の `threads` 本の実行待ちのスレッド。
-pub fn one_worker_kernel(threads: usize) -> (Kernel, Vec<ThreadId>) {
+/// worker が一つの Kernel と、その時刻を進める権利と、一つのプロセスの中の `threads` 本の実行待ちのスレッド。
+pub fn one_worker_kernel(threads: usize) -> (Kernel, Timekeeper, Vec<ThreadId>) {
     workers_kernel(1, threads)
 }
 
-/// worker が `workers` 個の Kernel と、一つのプロセスの中の `threads` 本の実行待ちのスレッド。
-pub fn workers_kernel(workers: u32, threads: usize) -> (Kernel, Vec<ThreadId>) {
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
+/// worker が `workers` 個の Kernel と、その時刻を進める権利と、一つのプロセスの中の `threads` 本の実行待ちのスレッド。
+pub fn workers_kernel(workers: u32, threads: usize) -> (Kernel, Timekeeper, Vec<ThreadId>) {
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let made = (0..threads).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
-    (kernel, made)
+    (kernel, keeper, made)
 }

@@ -75,7 +75,7 @@ fn pages(first: u64, count: u64) -> GuestRange {
 
 impl World {
     fn new() -> World {
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let (mut kernel, _) = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
         // 実体は、終了しないプロセスが作って持ち続ける。
         let (keeper, _) = kernel.create_process(AddrWidth::Bits32, page_size()).unwrap();
         let backing = kernel.create_backing(keeper, SPOTS * PAGE).unwrap();

@@ -9,7 +9,7 @@
 use kome::{
     Access, AddrWidth, BackingId, BackingOffset, Budget, CancelReply, Census, Completion, CompletionKind, Deadline,
     Duration, Effect, Error, ExitCode, GuestAddr, GuestRange, HostError, InstanceId, Instant, Interruptible, IoId,
-    IoLinks, IoOutcome, IoSettled, Kernel, Limits, MapSource, ObjectId, PageSize, ProcessId, Prot, Refusal, Resource,
+    IoLinks, IoOutcome, IoSettled, Kernel, Timekeeper, Limits, MapSource, ObjectId, PageSize, ProcessId, Prot, Refusal, Resource,
     SignalMode, SignalSpec, Start, Stop, Tag, ThreadFate, ThreadId, WaitMode, WaitOutcome, WaitStart, WorkerId,
 };
 use kome_testkit::host::{Arrived, Behavior, CancelPolicy, FakeHost, FileId};
@@ -22,6 +22,8 @@ const WORKER: WorkerId = WorkerId::new(0);
 
 struct Runtime {
     k: Kernel,
+    /// `k` の時刻を進める権利 (この実行統括だけが持つ)。
+    keeper: Timekeeper,
     host: FakeHost,
     process: ProcessId,
     thread: ThreadId,
@@ -35,7 +37,7 @@ struct Runtime {
 impl Runtime {
     fn new(limits: Limits, behavior: Behavior) -> Runtime {
         let host = FakeHost::new(behavior);
-        let mut k = Kernel::new(InstanceId::new(7), limits).unwrap();
+        let (mut k, keeper) = Kernel::new(InstanceId::new(7), limits).unwrap();
         let (process, _) = k.create_process(AddrWidth::Bits32, PageSize::new(PAGE).unwrap()).unwrap();
         let (thread, _) = k.create_thread(process, Start::Ready).unwrap();
         // ゲストのメモリを確保する (Personality にとっての VirtualAlloc)。
@@ -44,7 +46,7 @@ impl Runtime {
         k.map(process, range, MapSource::Backing { backing: buffer, offset: BackingOffset::new(0) }, Prot::READ_WRITE)
             .unwrap();
         let done = k.create_object(process, SignalSpec::new(SignalMode::Consume, 1)).unwrap();
-        let mut runtime = Runtime { k, host, process, thread, buffer, done, effects: Vec::new(), published: 0 };
+        let mut runtime = Runtime { k, keeper, host, process, thread, buffer, done, effects: Vec::new(), published: 0 };
         runtime.host.alloc(buffer, PAGE).unwrap();
         runtime.host.add_file(FILE, CONTENTS);
         runtime.pump();
@@ -98,7 +100,7 @@ impl Runtime {
         let next = [self.host.next_completion(), self.k.next_deadline()].into_iter().flatten().min();
         let to = next.expect("待つものがある");
         let to = to.max(self.k.now());
-        while self.k.advance(to).unwrap().more() {}
+        while self.keeper.advance(&mut self.k, to).unwrap().more() {}
         self.pump();
         let arrived = self.host.arrivals(self.k.now());
         for arrival in &arrived {

@@ -14,7 +14,7 @@ const W1: WorkerId = WorkerId::new(1);
 const PAGE: u64 = 0x1000;
 
 fn kernel_with(limits: Limits) -> Kernel {
-    Kernel::new(InstanceId::new(1), limits).unwrap()
+    Kernel::new(InstanceId::new(1), limits).unwrap().0
 }
 
 fn kernel() -> Kernel {
@@ -412,7 +412,7 @@ fn a_stale_or_foreign_permit_changes_nothing() {
         ok!(late, late.grant(W1)).unwrap()
     };
     rejected(&mut k, other_worker, &before, Error::Refused(Refusal::StalePermit));
-    let mut other = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap();
+    let mut other = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap().0;
     let (op, _) = process(&mut other);
     let _ = thread(&mut other, op);
     let foreign = other.grant(W0).unwrap().unwrap();
@@ -432,7 +432,7 @@ fn a_snapshot_is_restored_only_as_another_instance_with_nothing_lent() {
     let lent = k.snapshot().unwrap();
     assert_eq!(lent.restore(InstanceId::new(7)).err(), Some(Error::Refused(Refusal::PermitsLent)));
     // 復元した状態は、元の実行インスタンスの実行権を受け取らない。
-    let mut restored = quiet.restore(InstanceId::new(7)).unwrap();
+    let mut restored = quiet.restore(InstanceId::new(7)).unwrap().0;
     assert_eq!(restored.instance(), InstanceId::new(7));
     let before = restored.snapshot().unwrap();
     rejected(&mut restored, permit, &before, Error::Foreign);
@@ -452,7 +452,7 @@ fn a_snapshot_is_restored_only_as_another_instance_with_nothing_lent() {
     let done = Completion::new(restored.instance(), CompletionKind::Io { io, outcome: IoOutcome::Cancelled { transferred: 0 } });
     ok!(restored, restored.complete(done));
     let settled = restored.snapshot().unwrap();
-    let mut third = settled.restore(InstanceId::new(8)).unwrap();
+    let mut third = settled.restore(InstanceId::new(8)).unwrap().0;
     assert_eq!(third.complete(done), Err(Error::Foreign));
     assert!(third.audit().is_ok());
 }
@@ -466,7 +466,7 @@ fn a_restored_state_behaves_like_the_original() {
     let (_t, _) = thread(&mut k, p);
     let object = ok!(k, k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
     let snapshot = k.snapshot().unwrap();
-    let mut restored = snapshot.restore(InstanceId::new(9)).unwrap();
+    let mut restored = snapshot.restore(InstanceId::new(9)).unwrap().0;
     for kernel in [&mut k, &mut restored] {
         let permit = kernel.grant(W0).unwrap().unwrap();
         assert_eq!(kernel.relinquish(permit, Stop::Trap, Budget::new(5)).ok(), Some(ThreadFate::Servicing));
@@ -491,7 +491,7 @@ fn a_restored_state_behaves_like_the_original() {
     // 祖先の識別へは戻せない (祖先が発行した ID と見分けが付かなくなる)。
     let again = restored.snapshot().unwrap();
     assert_eq!(again.restore(k.instance()).err(), Some(Error::Refused(Refusal::SameInstance)));
-    assert_eq!(again.restore(InstanceId::new(10)).map(|third| third.census()), Ok(restored.census()));
+    assert_eq!(again.restore(InstanceId::new(10)).map(|(third, _)| third.census()), Ok(restored.census()));
 }
 
 #[test]
@@ -915,6 +915,29 @@ fn spec_must_be_consistent() {
 }
 
 // ---- 時刻とタイマ ----
+
+/// 時刻を進めるのは、その `Kernel` と一緒に渡された権利だけである。別の `Kernel` の権利と、写しの元の権利は
+/// `Foreign` で拒まれ、何も変えない (`Kernel` を借りただけの者が進められないことは、型が拒む: `Timekeeper` の
+/// compile_fail 試験)。
+#[test]
+fn only_the_keeper_of_a_kernel_moves_its_time() {
+    let (mut k, mut keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+    let (mut other, mut others) = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap();
+    assert_eq!(keeper.instance(), k.instance());
+    assert_eq!(others.advance(&mut k, at(5)), Err(Error::Foreign));
+    assert_eq!(keeper.advance(&mut other, at(5)), Err(Error::Foreign));
+    assert_eq!((k.now(), other.now()), (at(0), at(0)));
+    assert!(!keeper.advance(&mut k, at(5)).unwrap().more());
+    assert_eq!(k.now(), at(5));
+    let (mut copy, mut copied) = k.snapshot().unwrap().restore(InstanceId::new(3)).unwrap();
+    assert_eq!(copied.instance(), copy.instance());
+    assert_eq!(keeper.advance(&mut copy, at(6)), Err(Error::Foreign));
+    assert_eq!(copy.now(), at(5));
+    assert!(!copied.advance(&mut copy, at(6)).unwrap().more());
+    assert_eq!(copy.now(), at(6));
+    k.audit().unwrap();
+    copy.audit().unwrap();
+}
 
 #[test]
 fn a_wait_times_out_exactly_once_at_its_deadline() {
@@ -1442,7 +1465,7 @@ fn limits_are_refusals() {
 
 #[test]
 fn apply_is_the_same_as_calling_the_method() {
-    let mut by_input = kernel();
+    let (mut by_input, mut keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
     let mut by_call = kernel();
     let page = PageSize::new(PAGE).unwrap();
     let Reply::Process(p, _) = by_input.apply(Input::CreateProcess(AddrWidth::Bits32, page)).unwrap() else {
@@ -1461,7 +1484,7 @@ fn apply_is_the_same_as_calling_the_method() {
     by_call.wait(t, &[], WaitMode::Any, Deadline::At(at(9)), Interruptible::No).unwrap();
     let advanced = by_call.advance(at(9)).unwrap();
     assert_eq!((advanced.fired(), advanced.reached(), advanced.more()), (1, at(9), false));
-    assert_eq!(by_input.apply(Input::Advance(at(9))), Ok(Reply::Advanced(advanced)));
+    assert_eq!(by_input.apply(Input::Advance(&mut keeper, at(9))), Ok(Reply::Advanced(advanced)));
     assert_eq!(by_input, by_call);
     // Effect の取り出しも入力である。
     let polled = by_call.poll_effect();
@@ -2982,7 +3005,7 @@ fn a_lowered_quota_refuses_only_operations_that_grow_the_count() {
                     }
                     ok!(k, k.set_quota(p, Quota::UNLIMITED.with_holdings(used - 1)));
                     if restored {
-                        k = k.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
+                        k = k.snapshot().unwrap().restore(InstanceId::new(2)).unwrap().0;
                     }
                     let usage = |k: &Kernel| match what {
                         What::Object => k.processes.get(p).map(|entry| entry.objects.used()),
@@ -3189,7 +3212,7 @@ fn a_restored_state_carries_the_channel_content() {
     let c = pipe(&mut k, p).channel();
     let o = event(&mut k, p);
     assert_eq!(ok!(k, k.send(p, c, b"keep", Some(Parcel::Object(o)))), Sent::Accepted(4));
-    let mut copy = k.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
+    let mut copy = k.snapshot().unwrap().restore(InstanceId::new(2)).unwrap().0;
     copy.audit().unwrap();
     assert_eq!(take(&mut copy, p, c, 8), Ok((b"keep".to_vec(), Some(Parcel::Object(o)))));
     // 復元した状態でも、送信は確保済みの容量の中で進む。
@@ -3551,7 +3574,7 @@ fn finishing_a_process_with_threads_is_an_internal_fault() {
 
 /// 状態を写し、別の実行インスタンスとして復元する。復元した状態は検査を通る。
 fn restored(k: &Kernel) -> Kernel {
-    let copy = k.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
+    let copy = k.snapshot().unwrap().restore(InstanceId::new(2)).unwrap().0;
     copy.audit().unwrap();
     copy
 }
@@ -4434,7 +4457,7 @@ fn a_permit_given_to_the_wrong_kernel_comes_back() {
     let mut k = kernel();
     let (p, _) = process(&mut k);
     let (t, _) = thread(&mut k, p);
-    let mut other = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap();
+    let mut other = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap().0;
     let permit = ok!(k, k.grant(W0)).unwrap();
     let before = other.snapshot().unwrap();
     // 再現例: 別の実行インスタンスへ返すと、拒否はされるが実行権が消え、スレッドは実行中のまま残った。
@@ -4478,7 +4501,7 @@ struct Issued {
 }
 
 fn pair_member(instance: u64) -> Issued {
-    let mut k = Kernel::new(InstanceId::new(instance), Limits::DEFAULT.with_workers(2)).unwrap();
+    let mut k = Kernel::new(InstanceId::new(instance), Limits::DEFAULT.with_workers(2)).unwrap().0;
     let (p, _) = process(&mut k);
     let (t, _) = thread(&mut k, p);
     assert_eq!(trap(&mut k, W0), t);
@@ -4636,7 +4659,7 @@ fn a_foreign_id_is_refused_in_every_position() {
 fn a_restored_state_keeps_the_ids_issued_before_the_snapshot_only() {
     let mut original = pair_member(1);
     let snapshot = original.k.snapshot().unwrap();
-    let mut copy = snapshot.restore(InstanceId::new(2)).unwrap();
+    let mut copy = snapshot.restore(InstanceId::new(2)).unwrap().0;
     // 写しの時点までの ID は、復元した状態でもそのまま使える。
     assert_eq!(copy.observe().backing_len(original.b), Ok(2 * PAGE));
     assert_eq!(copy.thread_phase(original.t), Ok(ThreadPhase::Servicing));
@@ -4659,7 +4682,7 @@ fn a_restored_state_keeps_the_ids_issued_before_the_snapshot_only() {
     assert_eq!(reused.slot(), original.o.slot());
     assert_eq!(copy.observe().signal_count(original.o), Err(Error::Stale(Tag::Object)));
     // 孫の世代でも、祖先が発行した ID を引き継ぐ。
-    let grandchild = copy.snapshot().unwrap().restore(InstanceId::new(3)).unwrap();
+    let grandchild = copy.snapshot().unwrap().restore(InstanceId::new(3)).unwrap().0;
     assert_eq!(grandchild.observe().backing_len(original.b), Ok(2 * PAGE));
     assert_eq!(grandchild.observe().signal_count(fresh), Ok(0));
     assert_eq!(grandchild.observe().signal_count(late), Err(Error::Stale(Tag::Object)));
@@ -5069,7 +5092,7 @@ fn a_context_follows_its_thread_across_workers() {
 #[test]
 fn contexts_accept_only_live_threads_of_their_own_kernel() {
     let mut a = kernel();
-    let mut b = Kernel::new(InstanceId::new(2), Limits::DEFAULT.with_workers(2)).unwrap();
+    let mut b = Kernel::new(InstanceId::new(2), Limits::DEFAULT.with_workers(2)).unwrap().0;
     let (pa, _) = process(&mut a);
     let (pb, _) = process(&mut b);
     let (ta, _) = thread(&mut a, pa);
@@ -5571,7 +5594,7 @@ fn a_write_that_fails_partway_still_drops_the_code_it_may_have_changed() {
 fn a_permit_of_another_kernel_never_runs_and_comes_back_whole() {
     // 同じ形の Kernel を二つ作る。スロットも世代も同じなので、実行インスタンスだけが違う。
     let setup = |instance: u64| {
-        let mut k = Kernel::new(InstanceId::new(instance), Limits::DEFAULT.with_workers(2)).unwrap();
+        let mut k = Kernel::new(InstanceId::new(instance), Limits::DEFAULT.with_workers(2)).unwrap().0;
         let (p, _) = process(&mut k);
         let (t, _) = thread(&mut k, p);
         (k, t)
@@ -5630,7 +5653,7 @@ fn a_permit_of_another_kernel_never_runs_and_comes_back_whole() {
 /// start_run だけなので、別の実行の文脈で終えることは書けない (exec.rs の compile_fail 試験)。
 #[test]
 fn two_started_runs_finish_with_their_own_contexts() {
-    let mut k = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
+    let mut k = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap().0;
     let (p, _) = process(&mut k);
     let (a, _) = thread(&mut k, p);
     let (b, _) = thread(&mut k, p);
@@ -5812,7 +5835,7 @@ fn a_quota_bounds_one_process_and_leaves_the_others_alone() {
     let _ = ok!(small, small.create_object(only, spec));
     assert_eq!(small.create_object(only, spec), Err(Error::Exhausted(Resource::Holdings)));
     // 写しから復元した状態も、同じ割り当てを持つ。
-    let copy = k.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
+    let copy = k.snapshot().unwrap().restore(InstanceId::new(2)).unwrap().0;
     assert_eq!(copy.quota(p), Ok(quota.with_threads(1).with_mapped_bytes(0)));
 }
 

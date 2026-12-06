@@ -53,7 +53,7 @@ fn perm_of(prot: Prot) -> Perm {
 /// 四頁の空間を、`layout` のとおりにマッピングした kome。二つ目の値はプロセス、三つ目は二つの実体。
 fn mapped(layout: &Layout, base: u64) -> (Kernel, ProcessId, [BackingId; 2]) {
     let limits = Limits::DEFAULT.with_processes(1).with_backings(2).with_mappings(8).with_workers(1);
-    let mut k = Kernel::new(InstanceId::new(1), limits).unwrap();
+    let (mut k, _) = Kernel::new(InstanceId::new(1), limits).unwrap();
     let (p, _) = k.create_process(AddrWidth::Bits64, PageSize::new(PAGE).unwrap()).unwrap();
     let backings = [k.create_backing(p, 16 * PAGE).unwrap(), k.create_backing(p, 16 * PAGE).unwrap()];
     for (first, pages) in layout.pieces() {
@@ -153,7 +153,7 @@ fn carried_holds_match_a_model_that_tracks_them_apart() {
     for series in 0..24 {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (wide(series) + 1));
         let limits = Limits::DEFAULT.with_processes(3).with_objects(16).with_channels(1).with_workers(1);
-        let mut k = Kernel::new(InstanceId::new(1), limits).unwrap();
+        let (mut k, _) = Kernel::new(InstanceId::new(1), limits).unwrap();
         let p = [k.create_process(AddrWidth::Bits32, PageSize::new(PAGE).unwrap()).unwrap().0, k.create_process(AddrWidth::Bits32, PageSize::new(PAGE).unwrap()).unwrap().0];
         let channel = k.create_channel(p[0], ChannelSpec::messages(4).each_up_to(8)).unwrap().channel();
         k.retain_channel(p[1], channel, End::Receive).unwrap();
@@ -258,7 +258,7 @@ fn deadlines_match_a_model_that_fires_one_at_a_time() {
             .with_workers(1)
             .with_min_period(Period::MIN)
             .with_advance_batch(core::num::NonZeroU32::new(batch).unwrap());
-        let mut k = Kernel::new(InstanceId::new(1), limits).unwrap();
+        let (mut k, mut keeper) = Kernel::new(InstanceId::new(1), limits).unwrap();
         let (p, _) = k.create_process(AddrWidth::Bits32, PageSize::new(PAGE).unwrap()).unwrap();
         let modes = [SignalMode::Consume, SignalMode::Keep, SignalMode::Consume];
         let objects: Vec<ObjectId> = (0..OBJECTS).map(|at| k.create_object(p, SignalSpec::new(modes[at], 3)).unwrap()).collect();
@@ -268,7 +268,7 @@ fn deadlines_match_a_model_that_fires_one_at_a_time() {
             let permit = k.grant(WorkerId::new(0)).unwrap().unwrap();
             assert_eq!(k.relinquish(permit, Stop::Trap, Budget::new(1)).unwrap(), ThreadFate::Servicing);
         }
-        k.advance(Instant::from_nanos(origin)).unwrap().more().then(|| panic!("期限の無い列で残りがある"));
+        keeper.advance(&mut k, Instant::from_nanos(origin)).unwrap().more().then(|| panic!("期限の無い列で残りがある"));
         while k.poll_effect().is_some() {}
         let mut model = Timeline::new(origin, modes.map(|mode| mode == SignalMode::Keep).to_vec(), 3, TIMERS, THREADS);
         for step in 0..400 {
@@ -333,7 +333,7 @@ fn deadlines_match_a_model_that_fires_one_at_a_time() {
                     let to = now.saturating_add(rng.below(if far { 300 } else { 12 }));
                     stopped += model.advance(to);
                     let mut calls = 0u32;
-                    while k.advance(Instant::from_nanos(to)).unwrap().more() {
+                    while keeper.advance(&mut k, Instant::from_nanos(to)).unwrap().more() {
                         calls += 1;
                         assert!(calls < 100_000, "{shown}: advance が終わらない");
                     }

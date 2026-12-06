@@ -336,7 +336,7 @@ struct Told {
 /// 長さちょうどの回数だけ実行して終了し、検査を通る。
 fn storm() -> Told {
     let mut rng = thread_rng();
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(WORKERS)).unwrap();
+    let (mut kernel, mut keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(WORKERS)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let gate = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
     let never = kernel.create_object(process, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
@@ -378,7 +378,7 @@ fn storm() -> Told {
 
     let clock = Clock::manual(Instant::from_nanos(0));
     let town = Town { gate, never, bell, calls, exited: Vec::new(), process_exited: false, stops: BTreeMap::new(), trace: Vec::new(), seen: BTreeSet::new() };
-    let host = Host::new(kernel, town, clock);
+    let host = Host::new(kernel, keeper, town, clock);
     host.with(|state| {
         for (thread, script) in threads.iter().zip(&scripts) {
             state.contexts.insert(&state.kernel, *thread, Actor { script: script.clone(), at: 0, runs: 0 }).unwrap();
@@ -564,11 +564,11 @@ impl Executor for Countdown {
 /// (Host::take_unhandled) も割り込み、worker が全て戻った後の一度の取り出しで残りが全て出る (レビュー 40582d5 §5)。
 fn brittle() -> &'static str {
     let mut rng = thread_rng();
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(WORKERS)).unwrap();
+    let (mut kernel, mut keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(WORKERS)).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let threads: Vec<ThreadId> = (0..4).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
     let fail_at = rng.gen_range(1..=16u32);
-    let host = Host::new(kernel, Brittle { fail_at, calls: 0, failed: false, after: 0, process_exited: false }, Clock::manual(Instant::from_nanos(0)));
+    let host = Host::new(kernel, keeper, Brittle { fail_at, calls: 0, failed: false, after: 0, process_exited: false }, Clock::manual(Instant::from_nanos(0)));
     let lefts: Vec<u64> = threads.iter().map(|_| rng.gen_range(0..=2u64)).collect();
     host.with(|state| threads.iter().zip(&lefts).for_each(|(thread, left)| { state.contexts.insert(&state.kernel, *thread, *left).unwrap(); })).unwrap();
     let plan: Vec<(bool, usize)> = (0..3).map(|_| (rng.gen_bool(0.5), rng.gen_range(0..threads.len()))).collect();

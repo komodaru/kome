@@ -60,12 +60,12 @@ fn text(error: impl core::fmt::Debug) -> String {
 }
 
 fn world() -> Result<World, String> {
-    let mut a = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(3)).map_err(text)?;
+    let (mut a, _) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(3)).map_err(text)?;
     let page = PageSize::new(0x1000).ok_or("頁の大きさ")?;
     let (p, _) = a.create_process(AddrWidth::Bits32, page).map_err(text)?;
     let (t0, _) = a.create_thread(p, Start::Ready).map_err(text)?;
     let (t1, _) = a.create_thread(p, Start::Ready).map_err(text)?;
-    let b = a.snapshot().map_err(text)?.restore(InstanceId::new(2)).map_err(text)?;
+    let (b, _) = a.snapshot().map_err(text)?.restore(InstanceId::new(2)).map_err(text)?;
     let places = [(Contexts::new(&a), 0), (Contexts::new(&a), 0), (Contexts::new(&b), 1)];
     Ok(World { kernels: [a, b], places, threads: [t0, t1], seats: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()], runs: Vec::new(), names: 0, reached: BTreeSet::new() })
 }

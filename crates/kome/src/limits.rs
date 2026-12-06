@@ -148,7 +148,7 @@ limits! {
     quantum / with_quantum: Budget = Budget::new(100_000);
     /// 周期タイマの周期の下限。これより短い周期は拒否する。0 にはできない。
     min_period / with_min_period: Period = DEFAULT_MIN_PERIOD;
-    /// 一度の [`crate::Kernel::advance`] の仕事の量 ([`crate::Advanced::taken`]) の目安。これに達したら、同じ時刻の
+    /// 一度の [`crate::Timekeeper::advance`] の仕事の量 ([`crate::Advanced::taken`]) の目安。これに達したら、同じ時刻の
     /// 期限を処理し終えたところで返る。上限ではない: 同じ時刻に並ぶ期限と、周期タイマのまとめ処理一回
     /// (O(D + T log T)。D は期限の列の長さ、T は進めるタイマの数) の分だけ超えうる。0 にはできない。
     advance_batch / with_advance_batch: NonZeroU32 = DEFAULT_ADVANCE_BATCH;

@@ -201,7 +201,7 @@ const CODE: ExitCode = ExitCode::new(7);
 const DONE: IoOutcome = IoOutcome::Done { transferred: 12 };
 
 fn kernel(workers: u32) -> Kernel {
-    Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap()
+    Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap().0
 }
 
 fn process(k: &mut Kernel) -> ProcessId {
@@ -1382,7 +1382,7 @@ struct Timers;
 impl Timers {
     /// 仕事の目安が `batch` の `Kernel` で `path` を行う。`advance` は、残りがある間、同じ時刻で呼び直す。
     fn run_with(path: &[TimerOp], batch: core::num::NonZeroU32) -> Option<String> {
-        let mut k = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_advance_batch(batch)).unwrap();
+        let mut k = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_advance_batch(batch)).unwrap().0;
         let p = process(&mut k);
         let [waiter]: [ThreadId; 1] = threads(&mut k, p);
         assert_eq!(trap(&mut k), waiter);

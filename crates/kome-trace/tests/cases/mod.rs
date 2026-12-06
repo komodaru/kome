@@ -7,7 +7,7 @@
 
 use kome::{
     AddrWidth, BackingId, BackingOffset, Budget, ChannelId, ChannelSpec, Completion, CompletionKind, Deadline, Duration, End,
-    ExitCode, GuestAddr, GuestRange, HostError, Input, InstanceId, Interruptible, IoId, IoLinks, IoOutcome, Limits,
+    ExitCode, GuestAddr, GuestRange, HostError, Input, InstanceId, Interruptible, IoId, IoLinks, IoOutcome, Limits, Timekeeper,
     MapSource, MemFault, MemFaultKind, ObjectId, PageSize, Parcel, Period, Priority, ProcessId, Prot, Quota, Reply, RunPermit,
     SignalMode, SignalOp, SignalSpec, Start, Stop, ThreadId, TimerId, WaitMode, WorkerId,
 };
@@ -42,7 +42,7 @@ fn pick<T: Copy>(pool: &[T], seed: u64) -> Option<T> {
 }
 
 /// 一つの操作を作って適用する。引数が揃わなければ、何もせず `None`。
-fn step(r: &mut Recording, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u64)) -> Option<()> {
+fn step(r: &mut Recording, keeper: &mut Timekeeper, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u64)) -> Option<()> {
     let range = GuestRange::new(GuestAddr::new(PAGE * (1 + a % 6)), PAGE * (1 + b % 2)).unwrap();
     let prot = [Prot::NONE, Prot::READ, Prot::READ_WRITE, Prot::READ_EXECUTE][usize::try_from(c % 4).unwrap()];
     let code = ExitCode::new(c % 5);
@@ -110,7 +110,7 @@ fn step(r: &mut Recording, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u
         21 => Input::DisarmTimer(timer?),
         22 if c % 3 == 0 => Input::DropTimer(timer?),
         22 => return None,
-        23 => Input::Advance(later),
+        23 => Input::Advance(keeper, later),
         24 => {
             let mut links = IoLinks::NONE;
             if let (0, Some(target)) = (b % 2, object) {
@@ -197,12 +197,12 @@ fn step(r: &mut Recording, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u
 
 /// 操作の列を記録する。記録の文章と、記録した状態を返す。
 fn record(ops: &[(u64, u64, u64, u64)]) -> (String, Recording) {
-    let mut recording = Recording::new(INSTANCE, limits()).unwrap();
+    let (mut recording, mut keeper) = Recording::new(INSTANCE, limits()).unwrap();
     let mut pools = Pools::default();
     // 最初にプロセスとスレッドを作っておく (引数の無い列ばかりにならないように)。
     for op in [(0, 0, 0, 0), (3, 0, 0, 1), (3, 0, 0, 1), (30, 0, 0, 0), (36, 0, 0, 0), (13, 0, 1, 0)].iter().chain(ops) {
         // 引数が揃わない操作は飛ばす。
-        let _ = step(&mut recording, &mut pools, *op);
+        let _ = step(&mut recording, &mut keeper, &mut pools, *op);
     }
     (recording.take_text(), recording)
 }
@@ -413,7 +413,7 @@ fn every_operation_is_recorded_and_replayed() {
 
 #[test]
 fn received_bytes_and_parcels_are_part_of_the_record() {
-    let mut r = Recording::new(INSTANCE, limits()).unwrap();
+    let (mut r, _) = Recording::new(INSTANCE, limits()).unwrap();
     let Ok(Reply::Process(p, _)) = r.apply(Input::CreateProcess(AddrWidth::Bits64, PageSize::new(PAGE).unwrap())) else { panic!() };
     let Ok(Reply::Channel(made)) = r.apply(Input::CreateChannel(p, ChannelSpec::messages(2).each_up_to(16))) else { panic!() };
     let Ok(Reply::Object(carried)) = r.apply(Input::CreateObject(p, SignalSpec::new(SignalMode::Keep, 1))) else { panic!() };
@@ -451,11 +451,11 @@ fn a_different_implementation_stops_at_the_first_different_reply() {
 #[test]
 fn an_input_the_kernel_never_issued_is_recorded_but_not_replayed() {
     // 別の実行インスタンスの ID は、番号で書けない。記録には残り、再生はそこで止まる。
-    let mut other = Recording::new(InstanceId::new(9), limits()).unwrap();
+    let (mut other, _) = Recording::new(InstanceId::new(9), limits()).unwrap();
     let Ok(Reply::Process(foreign, _)) = other.apply(Input::CreateProcess(AddrWidth::Bits64, PageSize::new(PAGE).unwrap())) else { panic!() };
     let Ok(Reply::Thread(_, _)) = other.apply(Input::CreateThread(foreign, Start::Ready)) else { panic!() };
     let Ok(Reply::Permit(Some(permit))) = other.apply(Input::Grant(WorkerId::new(0))) else { panic!() };
-    let mut r = Recording::new(INSTANCE, limits()).unwrap();
+    let (mut r, _) = Recording::new(INSTANCE, limits()).unwrap();
     r.apply(Input::PollEffect).unwrap();
     assert_eq!(r.apply(Input::CreateThread(foreign, Start::Ready)), Err(kome::Error::Foreign));
     let text = r.take_text();

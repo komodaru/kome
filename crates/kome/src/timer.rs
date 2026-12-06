@@ -1,6 +1,6 @@
 //! 仮想時刻、期限、タイマ。
 //!
-//! kome は時計を読まない。[`Kernel::advance`] が渡された時刻まで、期限の来た待機と
+//! kome は時計を読まない。[`Timekeeper::advance`] が渡された時刻まで、期限の来た待機と
 //! タイマを (時刻, 登録順) の順に一つずつ処理する。ホストは [`Kernel::next_deadline`]
 //! を見て次に起こす時刻を決める。試験は実時間を待たず、次の期限へ時刻を進める。
 //!
@@ -21,20 +21,20 @@
 //! 一度の `advance` の仕事には目安 ([`crate::Limits::advance_batch`]) がある。`advance` は目安の量に達したら、
 //! 同じ時刻の期限を処理し終えたところで返り、どこまで進んだかと、まだ残っているかを返す ([`Advanced`])。呼び出し
 //! 側は、残っている間、同じ時刻でもう一度呼ぶ。目安は上限ではない: 同じ時刻に並ぶ期限と、まとめ処理一回の分だけ
-//! 超えうる ([`Kernel::advance`] の説明)。
+//! 超えうる ([`Timekeeper::advance`] の説明)。
 
 use core::cmp::Reverse;
 
 use crate::due::Booking;
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{Arena, ObjectId, ProcessId, TimerId, kind};
-use crate::kernel::{Due, DueEntry, Kernel};
+use crate::kernel::{Due, DueEntry, InstanceId, Kernel};
 use crate::process::Metered;
 use crate::store::plain_try_clone;
 use crate::time::{Duration, Instant, Period};
 use crate::wait::WaitOutcome;
 
-/// [`Kernel::advance`] の結果。
+/// [`Timekeeper::advance`] の結果。
 #[must_use = "more() が真なら、まだ期限が残っている。同じ時刻でもう一度 advance を呼ぶ"]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Advanced {
@@ -102,6 +102,83 @@ pub(crate) struct Timer {
     pub(crate) armed: Option<Armed>,
 }
 
+/// 仮想時刻を進める権利 (capability)。
+///
+/// [`Kernel::new`] と [`crate::Snapshot::restore`] が、作った `Kernel` と一緒に一つだけ渡す。複製できず、
+/// 作る口は他に無い。時刻を進めて期限を処理する ([`Timekeeper::advance`]) のは、これを持つ者 (ホスト・実行統括)
+/// だけである。`&mut Kernel` を借りただけの者 (Personality、互換層、サービス) は時刻を進められない。
+///
+/// 時刻を進めると、待機の時間切れとタイマの通知が起き、その後で外から入る出来事 (シグナル、I/O の完了、入力)
+/// との前後が決まる。進める途中 ([`Advanced::more`] が真) の状態で外の出来事を入れると、結果が区切り方で
+/// 変わる。進める者を一つの値に限ると、区切りの途中で誰が何をできるかを、その値を持つ者の中だけで決められる。
+///
+/// ```compile_fail,E0599
+/// // `Kernel` を借りただけでは時刻を進められない (進める口は Timekeeper にだけある)。
+/// fn service(kernel: &mut kome::Kernel) { let _ = kernel.advance(kome::Instant::ZERO); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// // 権利は複製できない。
+/// fn twice(keeper: &kome::Timekeeper) -> kome::Timekeeper { keeper.clone() }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct Timekeeper {
+    /// 進めてよい `Kernel` の実行インスタンス。
+    instance: InstanceId,
+}
+
+impl Timekeeper {
+    /// `instance` の `Kernel` の時刻を進める権利。`Kernel` を作る口だけが呼ぶ。
+    ///
+    /// # 契約
+    /// - 前: `instance` の `Kernel` を作った直後で、その `Kernel` の権利をまだ作っていない @caller
+    /// - 後: `instance` の `Kernel` だけを進められる権利 @test(only_the_keeper_of_a_kernel_moves_its_time)
+    pub(crate) const fn new(instance: InstanceId) -> Timekeeper {
+        Timekeeper { instance }
+    }
+
+    /// 進めてよい `Kernel` の実行インスタンス。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 作ったときの `Kernel` の実行インスタンス @test(only_the_keeper_of_a_kernel_moves_its_time)
+    #[must_use]
+    pub const fn instance(&self) -> InstanceId {
+        self.instance
+    }
+
+    /// `kernel` の仮想時刻を `to` へ進め、期限の来た待機とタイマを (時刻, 登録順) の順に処理する。
+    ///
+    /// どの待機も起こさないタイマが何周期も過ぎていれば、起きる待機のありうる最初の期限の手前まで、
+    /// まとめて処理する (結果は一つずつ処理したのと同じ。`Kernel::coast`)。
+    ///
+    /// 仕事の量 ([`Advanced::taken`]) が [`crate::Limits::advance_batch`] に達したら、同じ時刻の期限を処理し終えた
+    /// ところで返る。そのとき時刻は最後に処理した期限の時刻までしか進まず (過去の時刻に設定された
+    /// タイマの分を処理している間は現在のまま)、[`Advanced::more`] が
+    /// 真になる。残りは、同じ `to` でもう一度呼ぶと続きから処理する。
+    ///
+    /// 一度の呼び出しの仕事の量は、目安の数に、一つの時刻に並ぶ期限の数 (待機とタイマの数以下) と、まとめて進める
+    /// 一回分 (タイマの数 + 列の長さの 8 分の 1) を足した数を超えない。待機の期限一つの仕事は、起きる待機の数と
+    /// 列の長さの対数に比例する。まとめて進める一回の仕事は、先頭のタイマだけなら O(log D)、そうでなければ
+    /// O(D + T log T) (D は期限の列の長さ、T は進めるタイマの数。列を一度見て、進めるタイマを並べ替え、列を並べ直す。
+    /// `Kernel::coast_all`) で、過ぎた周期の数にはよらないがタイマの数にはよる。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 拒む: `kernel` がこの権利の実行インスタンスでなければ `Foreign` @test(only_the_keeper_of_a_kernel_moves_its_time)。`to` が現在より前なら `Refused(TimeReversed)` @test(a_wait_times_out_exactly_once_at_its_deadline)
+    /// - 後: `to` までの期限を (時刻, 登録順) の順に処理する。待機は時間切れで確定し、タイマは通知して周期があれば次回を登録する。仕事の量が目安に達したら同じ時刻を処理し終えて `more` を真で返し、そうでなければ時刻が `to` になる @test(splitting_an_advance_changes_no_outcome) @test(a_long_jump_returns_after_a_bounded_amount_of_work) @test(coasting_matches_one_deadline_at_a_time_in_any_small_world) @test(a_period_that_leaves_the_time_range_stops_the_timer)
+    /// - 変える: kernel.now, kernel.due, kernel.seq, kernel.timers, kernel.threads, kernel.objects, kernel.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
+    /// - 順序: 時刻は減らず、同じ時刻の期限は一度の呼び出しの中で全て処理する @test(deadlines_of_one_instant_are_never_split) @test(same_instant_deadlines_fire_in_registration_order)
+    /// - 不変: 期限の列は (時刻, 登録順) の順で、成立した待機を残さない @inv(TIME-1) @inv(WAIT-1) @inv(WAIT-2) @inv(FX-1)
+    pub fn advance(&mut self, kernel: &mut Kernel, to: Instant) -> Result<Advanced, Error> {
+        if kernel.instance() != self.instance {
+            return Err(Error::Foreign);
+        }
+        kernel.advance(to)
+    }
+}
+
 impl Kernel {
     /// `object` へ通知するタイマを、止まった状態で作る。
     ///
@@ -128,7 +205,7 @@ impl Kernel {
 
     /// タイマを `at` に設定する。`period` があれば、以後その間隔で繰り返す。
     /// 周期は 0 にできず ([`Period`])、[`crate::Limits::min_period`] より短ければ拒否する。
-    /// 設定済みなら置き換える。`at` が現在以前なら、次の [`Kernel::advance`] で通知する。
+    /// 設定済みなら置き換える。`at` が現在以前なら、次の [`Timekeeper::advance`] で通知する。
     ///
     /// # 契約
     /// - 前: なし
@@ -193,21 +270,7 @@ impl Kernel {
         self.unpin(entry.object)
     }
 
-    /// 仮想時刻を `to` へ進め、期限の来た待機とタイマを (時刻, 登録順) の順に処理する。
-    ///
-    /// どの待機も起こさないタイマが何周期も過ぎていれば、起きる待機のありうる最初の期限の手前まで、
-    /// まとめて処理する (結果は一つずつ処理したのと同じ。`Kernel::coast`)。
-    ///
-    /// 仕事の量 ([`Advanced::taken`]) が [`crate::Limits::advance_batch`] に達したら、同じ時刻の期限を処理し終えた
-    /// ところで返る。そのとき時刻は最後に処理した期限の時刻までしか進まず (過去の時刻に設定された
-    /// タイマの分を処理している間は現在のまま)、[`Advanced::more`] が
-    /// 真になる。残りは、同じ `to` でもう一度呼ぶと続きから処理する。
-    ///
-    /// 一度の呼び出しの仕事の量は、目安の数に、一つの時刻に並ぶ期限の数 (待機とタイマの数以下) と、まとめて進める
-    /// 一回分 (タイマの数 + 列の長さの 8 分の 1) を足した数を超えない。待機の期限一つの仕事は、起きる待機の数と
-    /// 列の長さの対数に比例する。まとめて進める一回の仕事は、先頭のタイマだけなら O(log D)、そうでなければ
-    /// O(D + T log T) (D は期限の列の長さ、T は進めるタイマの数。列を一度見て、進めるタイマを並べ替え、列を並べ直す。
-    /// `Kernel::coast_all`) で、過ぎた周期の数にはよらないがタイマの数にはよる。
+    /// [`Timekeeper::advance`] の中身 (権利の確かめを済ませた後)。
     ///
     /// # 契約
     /// - 前: なし
@@ -217,7 +280,7 @@ impl Kernel {
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 時刻は減らず、同じ時刻の期限は一度の呼び出しの中で全て処理する @test(deadlines_of_one_instant_are_never_split) @test(same_instant_deadlines_fire_in_registration_order)
     /// - 不変: 期限の列は (時刻, 登録順) の順で、成立した待機を残さない @inv(TIME-1) @inv(WAIT-1) @inv(WAIT-2) @inv(FX-1)
-    pub fn advance(&mut self, to: Instant) -> Result<Advanced, Error> {
+    pub(crate) fn advance(&mut self, to: Instant) -> Result<Advanced, Error> {
         if to < self.now {
             return Err(Error::Refused(Refusal::TimeReversed));
         }

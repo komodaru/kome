@@ -1203,7 +1203,7 @@ mod tests {
 
     /// プロセス一つと、線形領域に置いた 4 頁の実体一つ。
     fn world() -> (Kernel, ProcessId, BackingId, LinearLayout) {
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap().0;
         let (process, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
         let backing = kernel.create_backing(process, 4 * PAGE).unwrap();
         let mut layout = LinearLayout::new(16 * PAGE, page());
@@ -1220,7 +1220,7 @@ mod tests {
 
     #[test]
     fn the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap() {
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap().0;
         let (process, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
         let ids: Vec<BackingId> = (0..5).map(|_| kernel.create_backing(process, PAGE).unwrap()).collect();
         let mut layout = LinearLayout::new(8 * PAGE, page());
@@ -1250,7 +1250,7 @@ mod tests {
     /// 位置の順が食い違う並び (後で作った実体が前の空きへ入る) を含む。
     #[test]
     fn the_layout_finds_every_backing_by_its_id_after_any_order_of_changes() {
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap().0;
         let (process, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
         let ids: Vec<BackingId> = (0..48).map(|_| kernel.create_backing(process, PAGE).unwrap()).collect();
         let mut layout = LinearLayout::new(40 * PAGE, page());
@@ -1392,7 +1392,7 @@ mod tests {
         protect_observed(&mut kernel, &mut tlb, process, range(0x9000, PAGE), Prot::READ_WRITE).unwrap();
         assert_eq!(tlb.probe(addr, Access::Read), position);
         // 写しから復元した状態は、世代が同じでも別の実行インスタンスなので、合わせると空になる。
-        let restored = kernel.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
+        let restored = kernel.snapshot().unwrap().restore(InstanceId::new(2)).unwrap().0;
         assert_eq!(restored.map_generation(process), kernel.map_generation(process));
         assert!(tlb.sync(&restored, &code));
         assert_eq!(tlb.probe(addr, Access::Read), None);
@@ -1424,7 +1424,7 @@ mod tests {
         fn published(addr: u64, page: u64, entries: u64) -> u64 {
             (addr / page) & (entries - 1)
         }
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap().0;
         let (process, _) = kernel.create_process(AddrWidth::Bits64, page()).unwrap();
         let backing = kernel.create_backing(process, 8 * PAGE).unwrap();
         let mut layout = LinearLayout::new(16 * PAGE, page());
@@ -1671,7 +1671,7 @@ mod tests {
     }
 
     fn aliased(workers: u32) -> Aliased {
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap();
+        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(workers)).unwrap().0;
         let (process, _) = kernel.create_process(AddrWidth::Bits32, page()).unwrap();
         let backing = kernel.create_backing(process, 2 * PAGE).unwrap();
         let mut layout = LinearLayout::new(8 * PAGE, page());
@@ -1753,7 +1753,7 @@ mod tests {
         assert_eq!(refused(&mut tlb, &mut code, &kernel, Translator::Run(&theirs)), Err(NotFast::Kernel(Error::Refused(Refusal::RunOfAnotherProcess))));
         // 返した実行権、別の実行インスタンスの実行権を示しても拒む。
         assert_eq!(refused(&mut tlb, &mut code, &kernel, Translator::Run(&mine)), Err(NotFast::Kernel(Error::Refused(Refusal::StalePermit))));
-        let mut foreign = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap();
+        let mut foreign = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap().0;
         let (elsewhere, _) = foreign.create_process(AddrWidth::Bits32, page()).unwrap();
         foreign.create_thread(elsewhere, Start::Ready).unwrap();
         let stranger = foreign.grant(WorkerId::new(0)).unwrap().unwrap();
@@ -1885,7 +1885,7 @@ mod tests {
         assert_eq!(kernel.code_sets, u64::MAX);
         // 写しから復元した状態が発行する集まりは、元の状態が同じ番号で発行したものと識別が違う。
         let (mut kernel, ..) = setup();
-        let mut restored = kernel.snapshot().unwrap().restore(InstanceId::new(2)).unwrap();
+        let mut restored = kernel.snapshot().unwrap().restore(InstanceId::new(2)).unwrap().0;
         let (mine, theirs) = (kernel.code_pages(page()).unwrap(), restored.code_pages(page()).unwrap());
         assert_eq!((mine.set.serial, theirs.set.serial), (2, 2));
         assert_ne!(mine.set, theirs.set);

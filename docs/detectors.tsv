@@ -20,7 +20,7 @@
 まとめて進めたタイマの次回の期限が、同じ時刻で、最後の周期を処理した順と違う順に並ぶ	model	test:coasted_timers_meet_at_an_instant_in_the_order_of_their_last_periods	四つのタイマの他の並び (上の行が受け持つ)
 待機を起こしうるタイマをまとめて進める・境界の時刻の周期まで足す・列を書き換えた後で並べ直さない	lint	lint:due-heap	同じ意味の別の書き方 (model が受け持つ)
 参照ホストが期限を全て処理し終えるまで錠を持ち続ける	model	test:one_settle_fires_at_most_one_batch_of_deadlines	錠を放した後に取り直す順序 (次の行が受け持つ)
-錠を放してすぐ取り直し、待っている入口が区切りの間に入れない	model	test:settling_in_turns_lets_another_entry_take_the_lock_between_batches	入口を数えない錠の取り方 (lint が受け持つ)
+錠を放してすぐ取り直し、待っている入口が区切りの間に入れない	model	test:an_entry_between_batches_acts_only_after_every_due_deadline	入口を数えない錠の取り方 (lint が受け持つ)
 fire_due が advance を繰り返す・錠を譲らずに取り直す・入口を数えずに錠を取る	lint	lint:host-turns	並行の進み方の全体 (Shuttle と Loom が受け持つ)
 他の実行がある間に、実行の外や別のプロセスの実行から、コードのページを守る (自前レビュー 282563c §N1)	model	test:code_is_protected_only_from_inside_the_one_run_of_its_process	決定的シミュレーションが生成しない取り合わせ (lint が受け持つ)
 CodePages::protect を crate の外から呼べる・protect_code が自分の実行を確かめない	lint	lint:code-changes	同じ意味の別の書き方 (model が受け持つ)

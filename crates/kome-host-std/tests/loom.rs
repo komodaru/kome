@@ -129,8 +129,8 @@ fn a_failed_personality_is_never_called_again_by_another_worker() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
     builder.check(|| {
-        let (kernel, made) = support::workers_kernel(2, 2);
-        let host = Host::new(kernel, FailFirstStop::default(), Clock::manual(Instant::from_nanos(0)));
+        let (kernel, keeper, made) = support::workers_kernel(2, 2);
+        let host = Host::new(kernel, keeper, FailFirstStop::default(), Clock::manual(Instant::from_nanos(0)));
         host.with(|state| made.iter().for_each(|thread| { state.contexts.insert(&state.kernel, *thread, support::Guest { left: 0, steps: 0 }).unwrap(); })).unwrap();
         let running: Vec<_> = (0..2)
             .map(|worker| {
@@ -158,8 +158,8 @@ fn a_panicking_executor_fails_the_host_and_gives_the_run_back() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
     builder.check(|| {
-        let (kernel, made) = support::workers_kernel(2, 2);
-        let host = Host::new(kernel, support::UntilExit::default(), Clock::manual(Instant::from_nanos(0)));
+        let (kernel, keeper, made) = support::workers_kernel(2, 2);
+        let host = Host::new(kernel, keeper, support::UntilExit::default(), Clock::manual(Instant::from_nanos(0)));
         host.with(|state| made.iter().for_each(|thread| { state.contexts.insert(&state.kernel, *thread, support::Guest { left: 0, steps: 0 }).unwrap(); })).unwrap();
         let boom = host.clone();
         let panicking = thread::spawn(move || boom.work(WorkerId::new(0), &mut support::Boom));

@@ -159,7 +159,7 @@ impl<'ast> Visit<'ast> for Scan {
         if self.skip_tests && test_only(&node.attrs) {
             return;
         }
-        let is_kernel = matches!(&*node.self_ty, syn::Type::Path(path) if path.path.is_ident("Kernel"));
+        let is_kernel = matches!(&*node.self_ty, syn::Type::Path(path) if path.path.is_ident("Kernel") || path.path.is_ident("Timekeeper"));
         if is_kernel && node.trait_.is_none() {
             for item in &node.items {
                 let syn::ImplItem::Fn(method) = item else { continue };

@@ -15,8 +15,10 @@ const GATE: &str = "Live";
 const MAKER: (&str, &str) = ("State", "live");
 /// worker の一周。中の `?` は、錠の中で得た失敗を確定する呼び出しにだけ付ける。
 const LOOP_FN: &str = "work_until_closed";
-/// worker の一周の中で `?` を付けてよい呼び出し (錠を取る、錠を譲って取り直す、眠る、仕事を処理する、確定する)。
-const LOOP_TRIES: [&str; 5] = ["admit", "hand_over", "sleep", "settle", "checked"];
+/// worker の一周の中で `?` を付けてよい呼び出し (錠を取る、眠る、確定する、確定してから返す)。`catch_up` は settle の
+/// 失敗を `Turned::Failed` で返し (`?` で抜けるのは錠が壊れたときだけ)、`finish` は失敗を `checked` で確定してから返す
+/// (どちらも規則 host-failed-final の keeps が形を守る)。
+const LOOP_TRIES: [&str; 5] = ["admit", "catch_up", "sleep", "finish", "checked"];
 
 /// `trait Personality` のメソッドの名前。
 fn personality_methods(file: &syn::File) -> Vec<String> {

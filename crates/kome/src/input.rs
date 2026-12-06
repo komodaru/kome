@@ -25,7 +25,7 @@ use crate::process::{ExitCode, Quota};
 use crate::sched::{Budget, NotRelinquished, Priority, RunGen, RunPermit, Stop, ThreadFate, WorkerId};
 use crate::thread::Start;
 use crate::time::{Deadline, Instant, Period};
-use crate::timer::Advanced;
+use crate::timer::{Advanced, Timekeeper};
 use crate::wait::{Interruptible, WaitMode, WaitStart};
 
 /// 状態を変える一つの操作。各項目は同名の [`Kernel`] のメソッドに対応し、引数の順も同じである。
@@ -79,8 +79,8 @@ pub enum Input<'a> {
     DisarmTimer(TimerId),
     /// [`Kernel::drop_timer`]
     DropTimer(TimerId),
-    /// [`Kernel::advance`]
-    Advance(Instant),
+    /// [`crate::Timekeeper::advance`] (時刻を進める権利を借りて渡す)
+    Advance(&'a mut Timekeeper, Instant),
     /// [`Kernel::prepare_io`]
     PrepareIo(ProcessId, IoLinks),
     /// [`Kernel::issue_io`]
@@ -225,7 +225,7 @@ impl Kernel {
             Input::ArmTimer(timer, at, period) => self.arm_timer(timer, at, period).map(|()| Reply::Done)?,
             Input::DisarmTimer(timer) => Reply::WasArmed(self.disarm_timer(timer)?),
             Input::DropTimer(timer) => self.drop_timer(timer).map(|()| Reply::Done)?,
-            Input::Advance(to) => Reply::Advanced(self.advance(to)?),
+            Input::Advance(keeper, to) => Reply::Advanced(Timekeeper::advance(keeper, self, to)?),
             Input::PrepareIo(process, links) => Reply::Io(self.prepare_io(process, links)?),
             Input::IssueIo(io) => self.issue_io(io).map(|()| Reply::Done)?,
             Input::CancelIo(io) => Reply::Cancel(self.cancel_io(io)?),

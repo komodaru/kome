@@ -105,14 +105,15 @@ pub(super) fn guard_type(ty: &syn::Type, guards: &BTreeSet<String>) -> bool {
 /// 書き込める guard を返す錠の型 (`lock()` などの戻り値)。中身を `*guard = ..` で書き換えられる。
 pub(super) const GUARD_TYPES: [&str; 4] = ["MutexGuard", "RwLockWriteGuard", "MappedMutexGuard", "MappedRwLockWriteGuard"];
 
-/// ファイルの中で、書き換えられる参照を中に持つ型の別名 (`type Guard<'a> = MutexGuard<'a, S>`) と、それを
-/// 一つだけ包む tuple の構造体 (`struct Waited<'a>(Result<Guard<'a>, E>)`、[`wrapped`])。
-pub(super) fn lending_aliases(file: &syn::File) -> BTreeSet<String> {
+/// 一つの crate の全てのファイルの、書き換えられる参照を中に持つ型の別名 (`type Guard<'a> = MutexGuard<'a, S>`) と、
+/// それを一つだけ包む tuple の構造体 (`struct Waited<'a>(Result<Guard<'a>, E>)`、[`wrapped`])。別名を定義した
+/// ファイルと使うファイルが違っても (`caught.rs` の `Guard` を `lib.rs` の `Waited` が包む)、同じに見つける。
+pub(super) fn lending_aliases_of(files: &[&syn::File]) -> BTreeSet<String> {
     let mut aliases = BTreeSet::new();
     // 別名の別名も見つかるまで繰り返す (別名の数より多くは回らない)。
     loop {
         let before = aliases.len();
-        for item in &file.items {
+        for item in files.iter().flat_map(|file| file.items.iter()) {
             if let syn::Item::Type(alias) = item
                 && lends_type(&alias.ty, &aliases) {
                     aliases.insert(alias.ident.to_string());
@@ -476,6 +477,7 @@ impl Funcs {
     pub fn read<'a>(files: impl Iterator<Item = (&'a str, &'a str)>, report: &mut Report) -> Funcs {
         let mut all = Funcs::default();
         let mut uses: Vec<(String, String, String)> = Vec::new();
+        let mut parsed = Vec::new();
         for (path, text) in files {
             let file = match report.parsed(text) {
                 Ok(file) => file,
@@ -487,7 +489,17 @@ impl Funcs {
             if file.attrs.iter().any(|attr| excluded(std::slice::from_ref(attr))) {
                 continue;
             }
-            let mut collect = Collect { path, owner: Vec::new(), funcs: Vec::new(), fields: Fields::new(), traits: BTreeSet::new(), full_fields: BTreeMap::new(), guards: lending_aliases(&file), shared_only: BTreeSet::new() };
+            parsed.push((path, file));
+        }
+        // guard の別名は crate ごとに集める (別のファイルで定義した別名も、同じ crate の中では同じ型)。
+        let mut by_crate: BTreeMap<&str, Vec<&syn::File>> = BTreeMap::new();
+        for (path, file) in &parsed {
+            by_crate.entry(crate_of(path)).or_default().push(&**file);
+        }
+        let aliases: BTreeMap<&str, BTreeSet<String>> = by_crate.iter().map(|(name, files)| (*name, lending_aliases_of(files))).collect();
+        for (path, file) in parsed {
+            let guards = aliases.get(crate_of(path)).cloned().unwrap_or_default();
+            let mut collect = Collect { path, owner: Vec::new(), funcs: Vec::new(), fields: Fields::new(), traits: BTreeSet::new(), full_fields: BTreeMap::new(), guards, shared_only: BTreeSet::new() };
             collect.visit_file(&file);
             all.funcs.extend(collect.funcs);
             all.fields.extend(collect.fields);

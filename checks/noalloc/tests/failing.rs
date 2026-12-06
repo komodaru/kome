@@ -16,7 +16,7 @@ use kome::{
     AddrWidth, BackingId, BackingOffset, Budget, ChannelCreated, ChannelSpec, Completion, CompletionKind, Deadline, End, Error,
     ExitCode, GuestAddr, GuestRange, InstanceId, Instant, Interruptible, IoId, IoLinks, IoOutcome, Kernel, Limits, MapSource,
     ObjectId, PageSize, Parcel, Priority, ProcessId, Prot, Quota, Resource, RunPermit, SignalMode, SignalOp, SignalSpec, Start,
-    Stop, ThreadId, TimerId, WaitMode, WorkerId,
+    Stop, ThreadId, Timekeeper, TimerId, WaitMode, WorkerId,
 };
 use kome_noalloc::{Counting, fail_after, stop_failing};
 
@@ -36,6 +36,8 @@ const GROWS_WITHIN: u64 = 33;
 /// 一つの操作を呼ぶための状態。どの操作も、ここから呼んで意味のある状態にしてある。
 struct World {
     k: Kernel,
+    /// `k` の時刻を進める権利。
+    keeper: Timekeeper,
     p: ProcessId,
     q: ProcessId,
     /// 実行権を返して、サービスを待っているスレッド。
@@ -85,7 +87,7 @@ fn serviced(k: &mut Kernel, p: ProcessId) -> ThreadId {
 }
 
 fn world() -> World {
-    let mut k = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
+    let (mut k, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
     let (p, _) = k.create_process(AddrWidth::Bits32, page()).unwrap();
     let (q, _) = k.create_process(AddrWidth::Bits32, page()).unwrap();
     let serviced_thread = serviced(&mut k, p);
@@ -116,6 +118,7 @@ fn world() -> World {
     k.audit().unwrap();
     World {
         k,
+        keeper,
         p,
         q,
         serviced: serviced_thread,
@@ -156,7 +159,7 @@ const OPS: &[(&str, Alloc, Op)] = &[
         let run = w.permit.as_ref().unwrap().run();
         w.k.abandon_run(W1, run).map(|_| ())
     }),
-    ("advance (期限と待機の期限を越える)", Alloc::Never, |w| w.k.advance(Instant::from_nanos(200)).map(|_| ())),
+    ("advance (期限と待機の期限を越える)", Alloc::Never, |w| w.keeper.advance(&mut w.k, Instant::from_nanos(200)).map(|_| ())),
     ("arm_timer", Alloc::Never, |w| w.k.arm_timer(w.timer, Instant::from_nanos(9), None)),
     ("cancel_io", Alloc::Never, |w| w.k.cancel_io(w.issued).map(|_| ())),
     ("code_pages", Alloc::Never, |w| w.k.code_pages(page()).map(|_| ())),

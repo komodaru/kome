@@ -5,7 +5,7 @@ use std::thread;
 use kome::{
     Access, AddrWidth, BackingOffset, Budget, Contexts, Deadline, Effect, Error, Executor, ExitCode, GuestAddr,
     GuestRange, InstanceId, Instant, Interruptible, Kernel, Limits, LinearLayout, MapSource, ObjectId, PageSize, ProcessId, Prot, Ran,
-    RunPermit, SignalMode, SignalOp, SignalSpec, SoftTlb, Start, Stop, Stopped, ThreadFate, ThreadId, WaitMode, WaitStart,
+    RunPermit, SignalMode, SignalOp, SignalSpec, SoftTlb, Start, Stop, Stopped, ThreadFate, ThreadId, Timekeeper, WaitMode, WaitStart,
     WorkerId, guest_read, guest_write_watched, run_once,
 };
 use kome_bench::{Allocations, Bench, must, some};
@@ -14,11 +14,11 @@ use kome_host_std::{Clock, FlatStore, Host, Personality};
 const PAGE: u64 = 4096;
 const W0: WorkerId = WorkerId::new(0);
 
-fn kernel() -> (Kernel, ProcessId) {
+fn kernel() -> (Kernel, Timekeeper, ProcessId) {
     let limits = Limits::DEFAULT.with_threads(2048).with_workers(4);
-    let mut kernel = must(Kernel::new(InstanceId::new(1), limits));
+    let (mut kernel, keeper) = must(Kernel::new(InstanceId::new(1), limits));
     let (process, _) = must(kernel.create_process(AddrWidth::Bits64, some(PageSize::new(PAGE))));
-    (kernel, process)
+    (kernel, keeper, process)
 }
 
 fn range(page: u64, pages: u64) -> GuestRange {
@@ -38,7 +38,7 @@ impl Executor for Yielder {
 }
 
 fn scheduling(bench: &Bench) {
-    let (mut k, p) = kernel();
+    let (mut k, _, p) = kernel();
     must(k.create_thread(p, Start::Ready));
     bench.measure("実行権を借りて返す", || {
         let permit = some(must(k.grant(W0)));
@@ -46,7 +46,7 @@ fn scheduling(bench: &Bench) {
     });
     // 実行待ちが多くても、貸す相手は列の先頭から選ぶ。
     for waiting in [16u64, 1024] {
-        let (mut k, p) = kernel();
+        let (mut k, _, p) = kernel();
         for _ in 0..waiting {
             must(k.create_thread(p, Start::Ready));
         }
@@ -56,7 +56,7 @@ fn scheduling(bench: &Bench) {
         });
     }
     for threads in [1u64, 64, 1024] {
-        let (mut k, p) = kernel();
+        let (mut k, _, p) = kernel();
         let mut contexts = Contexts::new(&k);
         for _ in 0..threads {
             let (thread, _) = must(k.create_thread(p, Start::Ready));
@@ -69,7 +69,7 @@ fn scheduling(bench: &Bench) {
 }
 
 fn waiting(bench: &Bench) {
-    let (mut k, p) = kernel();
+    let (mut k, _, p) = kernel();
     let (thread, _) = must(k.create_thread(p, Start::Ready));
     let object = must(k.create_object(p, SignalSpec::new(SignalMode::Consume, 1)));
     let permit = some(must(k.grant(W0)));
@@ -86,7 +86,7 @@ fn waiting(bench: &Bench) {
 /// (二乗にならない)。一回の測定で、全員が待機を始め、通知一回で起き、数を戻す。
 fn crowded_wait(bench: &Bench) {
     const WAITERS: usize = 1024;
-    let (mut k, p) = kernel();
+    let (mut k, _, p) = kernel();
     let gate = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
     let waiters: Vec<ThreadId> = (0..WAITERS).map(|_| parked(&mut k, p)).collect();
     bench.measure("待機者 1024 本を通知一回で起こす", || wake_all(&mut k, p, &[gate], &waiters));
@@ -98,7 +98,7 @@ fn crowded_wait(bench: &Bench) {
 fn waiting_for_all(bench: &Bench) {
     const WAITERS: usize = 255;
     const TARGETS: usize = 64;
-    let (mut k, p) = kernel();
+    let (mut k, _, p) = kernel();
     let targets: Vec<ObjectId> = (0..TARGETS)
         .map(|at| {
             let object = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)));
@@ -163,7 +163,7 @@ fn shared_wait(bench: &Bench) {
 /// 1024 本が `behind` (先頭は x) を「どれか」で待ち始め、x の通知一回で起き、数を戻す。
 fn blocked_ahead(bench: &Bench, name: &str, ahead: [usize; 2], behind: &[usize]) {
     const HALF: usize = 1024;
-    let (mut k, p) = kernel();
+    let (mut k, _, p) = kernel();
     let objects = [0; 3].map(|_| must(k.create_object(p, SignalSpec::new(SignalMode::Keep, 1))));
     let blocked: Vec<ThreadId> = (0..HALF).map(|_| parked(&mut k, p)).collect();
     let woken: Vec<ThreadId> = (0..HALF).map(|_| parked(&mut k, p)).collect();
@@ -176,7 +176,7 @@ fn blocked_ahead(bench: &Bench, name: &str, ahead: [usize; 2], behind: &[usize])
 }
 
 fn channels(bench: &Bench) {
-    let (mut k, p) = kernel();
+    let (mut k, _, p) = kernel();
     let made = must(k.create_channel(p, kome::ChannelSpec::messages(16).each_up_to(256)));
     let (message, mut buffer) = ([7u8; 64], [0u8; 256]);
     bench.measure("64 バイトのメッセージを送って受け取る", || {
@@ -188,7 +188,7 @@ fn channels(bench: &Bench) {
 }
 
 fn memory(bench: &Bench) {
-    let (mut k, p) = kernel();
+    let (mut k, _, p) = kernel();
     let backing = must(k.create_backing(p, 256 * PAGE));
     // 隣り合う範囲がまとまらないように、権限を交互に変える。
     for page in 0..128u64 {
@@ -247,21 +247,21 @@ fn memory(bench: &Bench) {
 }
 
 /// `timer` を次の時刻に仕掛け、そこまで進めて一度だけ通知させ、通知先の数を戻す。
-fn fire_next(k: &mut Kernel, p: ProcessId, timer: kome::TimerId, object: ObjectId, now: &mut u64) {
+fn fire_next(k: &mut Kernel, keeper: &mut Timekeeper, p: ProcessId, timer: kome::TimerId, object: ObjectId, now: &mut u64) {
     *now = now.saturating_add(1);
     must(k.arm_timer(timer, Instant::from_nanos(*now), None));
-    let advanced = must(k.advance(Instant::from_nanos(*now)));
+    let advanced = must(keeper.advance(k, Instant::from_nanos(*now)));
     assert!(!advanced.more() && advanced.fired() == 1);
     while k.poll_effect().is_some() {}
     must(k.signal(p, object, SignalOp::Set(0)));
 }
 
 fn timers(bench: &Bench) {
-    let (mut k, p) = kernel();
+    let (mut k, mut keeper, p) = kernel();
     let object = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, u64::MAX)));
     let timer = must(k.create_timer(p, object));
     let mut now = 0u64;
-    bench.measure("タイマを仕掛けて期限まで進める", || fire_next(&mut k, p, timer, object, &mut now));
+    bench.measure("タイマを仕掛けて期限まで進める", || fire_next(&mut k, &mut keeper, p, timer, object, &mut now));
 }
 
 /// 同じ時刻・同じ周期の周期タイマ 2 つを、百万周期先まで一度に進める。誰も起こさないタイマはまとめて
@@ -269,7 +269,7 @@ fn timers(bench: &Bench) {
 /// 互いが次の境界になって百万回ずつ取り出した)。
 fn shared_period_timers(bench: &Bench) {
     let limits = Limits::DEFAULT.with_min_period(kome::Period::MIN);
-    let mut k = must(Kernel::new(InstanceId::new(1), limits));
+    let (mut k, mut keeper) = must(Kernel::new(InstanceId::new(1), limits));
     let (p, _) = must(k.create_process(AddrWidth::Bits64, some(PageSize::new(PAGE))));
     let objects = [0, 1].map(|_| must(k.create_object(p, SignalSpec::new(SignalMode::Keep, u64::MAX))));
     let timers = objects.map(|object| must(k.create_timer(p, object)));
@@ -281,7 +281,7 @@ fn shared_period_timers(bench: &Bench) {
             must(k.arm_timer(timer, Instant::from_nanos(start), Some(kome::Period::MIN)));
         }
         now = start.saturating_add(PERIODS);
-        let advanced = must(k.advance(Instant::from_nanos(now)));
+        let advanced = must(keeper.advance(&mut k, Instant::from_nanos(now)));
         assert!(!advanced.more() && advanced.taken() == 2, "過ぎた周期の数だけ取り出した: {advanced:?}");
     });
     // 位相が半周期ずれていても、取り出すのは 2 つだけである (自前レビュー e1d5472 §P1。互いの次の期限が境界に
@@ -293,7 +293,7 @@ fn shared_period_timers(bench: &Bench) {
             must(k.arm_timer(timer, Instant::from_nanos(start.saturating_add(shift)), two));
         }
         now = start.saturating_add(PERIODS.saturating_mul(2));
-        let advanced = must(k.advance(Instant::from_nanos(now)));
+        let advanced = must(keeper.advance(&mut k, Instant::from_nanos(now)));
         assert!(!advanced.more() && advanced.taken() == 2, "過ぎた周期の数だけ取り出した: {advanced:?}");
     });
 }
@@ -303,18 +303,18 @@ fn shared_period_timers(bench: &Bench) {
 const CROWD: u64 = 4096;
 
 /// 上限を `CROWD` の倍まで広げたカーネル。
-fn roomy() -> (Kernel, ProcessId) {
+fn roomy() -> (Kernel, Timekeeper, ProcessId) {
     let room = some(u32::try_from(CROWD.saturating_mul(2)).ok());
     let limits = Limits::DEFAULT.with_timers(room).with_mappings(room).with_objects(room);
-    let mut kernel = must(Kernel::new(InstanceId::new(1), limits));
+    let (mut kernel, keeper) = must(Kernel::new(InstanceId::new(1), limits));
     let (process, _) = must(kernel.create_process(AddrWidth::Bits64, some(PageSize::new(PAGE))));
-    (kernel, process)
+    (kernel, keeper, process)
 }
 
 /// 期限の列に遠い期限が `CROWD` 個あるとき。仕掛けて進める手数も、仕掛け直す手数も、列の長さの対数で
 /// なければならない (整列済みの列では、入れるたびの詰め直しと外すたびの探索が比例していた)。
 fn crowded_timers(bench: &Bench) {
-    let (mut k, p) = roomy();
+    let (mut k, mut keeper, p) = roomy();
     let object = must(k.create_object(p, SignalSpec::new(SignalMode::Keep, u64::MAX)));
     let far = Instant::from_nanos(u64::MAX / 2);
     let parked: Vec<_> = (0..CROWD).map(|_| must(k.create_timer(p, object))).collect();
@@ -323,7 +323,7 @@ fn crowded_timers(bench: &Bench) {
     }
     let timer = must(k.create_timer(p, object));
     let mut now = 0u64;
-    bench.measure("タイマを仕掛けて期限まで進める (遠い期限 4096 個)", || fire_next(&mut k, p, timer, object, &mut now));
+    bench.measure("タイマを仕掛けて期限まで進める (遠い期限 4096 個)", || fire_next(&mut k, &mut keeper, p, timer, object, &mut now));
     let middle = parked[parked.len() / 2];
     let mut flip = 0u64;
     bench.measure("列の中ほどのタイマを仕掛け直す (遠い期限 4096 個)", || {
@@ -343,7 +343,7 @@ fn crowded_timers(bench: &Bench) {
             must(k.arm_timer(timer, Instant::from_nanos(start.saturating_add(shift)), Some(period)));
         }
         now = start.saturating_add(step.saturating_mul(1_000));
-        let advanced = must(k.advance(Instant::from_nanos(now)));
+        let advanced = must(keeper.advance(&mut k, Instant::from_nanos(now)));
         assert!(!advanced.more(), "一度で追いつかなかった: {advanced:?}");
         for timer in lagging {
             must(k.disarm_timer(timer));
@@ -381,7 +381,7 @@ impl kome::CodeCache for Dropped {
 /// ずらす写しは一度に 1 KiB まで (一度の大きな写しは、CPU によって十倍遅い。docs/bench.md)。
 /// 監視つきの書き込みは、実行できる見え方が無ければ表を探さない。
 fn crowded_memory(bench: &Bench) {
-    let (mut k, p) = roomy();
+    let (mut k, _, p) = roomy();
     let backing = crowded_space(&mut k, p);
     let source = MapSource::Backing { backing, offset: BackingOffset::new(0) };
     let head = range(0, 4);
@@ -406,14 +406,14 @@ fn crowded_memory(bench: &Bench) {
 }
 
 fn snapshots(bench: &Bench) {
-    let (mut k, p) = kernel();
+    let (mut k, _, p) = kernel();
     for _ in 0..64 {
         must(k.create_thread(p, Start::Ready));
     }
     let mut instance = 1u64;
     bench.measure("写しを取って復元する (スレッド 64 本)", || {
         instance = instance.saturating_add(1);
-        must(must(k.snapshot()).restore(InstanceId::new(instance)))
+        must(must(k.snapshot()).restore(InstanceId::new(instance))).0
     });
 }
 
@@ -462,9 +462,9 @@ impl Personality<u64> for Quiet {
 
 /// `workers` 個の worker が、`threads` 本のスレッドを合わせて `yields` 回譲らせて終了させる。
 fn host_run(workers: u32, threads: u64, yields: u64) {
-    let (mut k, p) = kernel();
+    let (mut k, keeper, p) = kernel();
     let made: Vec<ThreadId> = (0..threads).map(|_| must(k.create_thread(p, Start::Ready)).0).collect();
-    let host: Host<u64, Quiet> = Host::new(k, Quiet::default(), Clock::manual(Instant::from_nanos(0)));
+    let host: Host<u64, Quiet> = Host::new(k, keeper, Quiet::default(), Clock::manual(Instant::from_nanos(0)));
     must(host.with(|state| {
         for thread in &made {
             must(state.contexts.insert(&state.kernel, *thread, yields / threads));

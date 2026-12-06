@@ -25,8 +25,8 @@ fn closing_a_poisoned_host_still_wakes_those_already_asleep() {
             Ok(())
         }
     }
-    let kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
-    let host = Host::new(kernel, Quiet, Clock::elapsed());
+    let (kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+    let host = Host::new(kernel, keeper, Quiet, Clock::elapsed());
     let (asleep, entered) = mpsc::channel();
     let (finished, result) = mpsc::channel();
     let waiter = host.clone();
@@ -105,11 +105,11 @@ impl Personality<u32> for FailOnce {
 /// worker が一つ、一つのプロセスに `threads` 本のスレッド (文脈は 0) を持つホスト。
 fn failing_host(threads: usize, personality: FailOnce, clock: Clock) -> Result<(Host<u32, FailOnce>, Vec<ThreadId>), String> {
     let text = |error: Error| format!("{error:?}");
-    let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).map_err(text)?;
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(1)).map_err(text)?;
     let page = PageSize::new(4096).ok_or("頁の大きさ")?;
     let (process, _) = kernel.create_process(AddrWidth::Bits32, page).map_err(text)?;
     let made = (0..threads).map(|_| kernel.create_thread(process, Start::Ready).map(|(thread, _)| thread)).collect::<Result<Vec<_>, _>>().map_err(text)?;
-    let host = Host::new(kernel, personality, clock);
+    let host = Host::new(kernel, keeper, personality, clock);
     host.with(|state| made.iter().try_for_each(|thread| state.contexts.insert(&state.kernel, *thread, 0).map(|_| ()))).map_err(|fault| format!("{fault:?}"))?.map_err(text)?;
     Ok((host, made))
 }
@@ -117,7 +117,7 @@ fn failing_host(threads: usize, personality: FailOnce, clock: Clock) -> Result<(
 /// 錠の中で、眠っている worker の数が `idle` になるまで待つ (時間で順序を推し量らない)。
 fn until_idle(host: &Host<u32, FailOnce>, idle: u32) -> Result<(), String> {
     loop {
-        if host.inner.state.lock().map_err(|_| "錠が壊れた")?.idle == idle {
+        if host.inner.state.lock().map_err(|_| "錠が壊れた")?.peek().idle == idle {
             return Ok(());
         }
         thread::yield_now();
@@ -297,10 +297,10 @@ fn a_failed_host_still_returns_permits_drops_contexts_and_delivers_interrupts() 
 #[test]
 fn a_failing_stopped_is_final_for_every_worker() {
     for _ in 0..50 {
-        let mut kernel = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
+        let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), Limits::DEFAULT.with_workers(2)).unwrap();
         let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
         let made: Vec<ThreadId> = (0..4).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
-        let host = Host::new(kernel, FailOnce { fail_stopped: 2, ..FailOnce::default() }, Clock::elapsed());
+        let host = Host::new(kernel, keeper, FailOnce { fail_stopped: 2, ..FailOnce::default() }, Clock::elapsed());
         host.with(|state| made.iter().for_each(|thread| { state.contexts.insert(&state.kernel, *thread, 0).unwrap(); })).unwrap();
         let results: Vec<_> = thread::scope(|scope| {
             let running: Vec<_> = [0, 1]
@@ -326,7 +326,7 @@ fn a_failing_stopped_is_final_for_every_worker() {
 fn three_due_timers() -> Result<(Host<u32, FailOnce>, kome::ProcessId, kome::ObjectId), String> {
     let text = |error: Error| format!("{error:?}");
     let limits = Limits::DEFAULT.with_workers(1).with_advance_batch(core::num::NonZeroU32::MIN);
-    let mut kernel = Kernel::new(InstanceId::new(1), limits).map_err(text)?;
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), limits).map_err(text)?;
     let page = PageSize::new(4096).ok_or("頁の大きさ")?;
     let (process, _) = kernel.create_process(AddrWidth::Bits32, page).map_err(text)?;
     let object = kernel.create_object(process, kome::SignalSpec::new(kome::SignalMode::Keep, 8)).map_err(text)?;
@@ -334,7 +334,7 @@ fn three_due_timers() -> Result<(Host<u32, FailOnce>, kome::ProcessId, kome::Obj
         let timer = kernel.create_timer(process, object).map_err(text)?;
         kernel.arm_timer(timer, Instant::from_nanos(at), None).map_err(text)?;
     }
-    Ok((Host::new(kernel, FailOnce::default(), Clock::manual(Instant::from_nanos(10))), process, object))
+    Ok((Host::new(kernel, keeper, FailOnce::default(), Clock::manual(Instant::from_nanos(10))), process, object))
 }
 
 /// 別々の時刻の期限なら、一度の settle は kome が区切った所までを処理し、残っていれば `more` を真で返す
@@ -348,17 +348,17 @@ fn one_settle_fires_at_most_one_batch_of_deadlines() {
     for (count, more) in [(1, true), (2, true), (3, false)] {
         let settled = host.settle(&mut guard).unwrap();
         assert_eq!((settled.changed, settled.more), (true, more));
-        assert_eq!(guard.kernel.signal_count(process, object), Ok(count));
+        assert_eq!(guard.peek().kernel.signal_count(process, object), Ok(count));
     }
-    assert_eq!((guard.kernel.now(), guard.kernel.next_deadline()), (Instant::from_nanos(10), None));
+    assert_eq!((guard.peek().kernel.now(), guard.peek().kernel.next_deadline()), (Instant::from_nanos(10), None));
 }
 
 /// 目安 1、worker 一つの kome と、そのプロセス一つ。
-fn batch_of_one() -> (Kernel, kome::ProcessId) {
+fn batch_of_one() -> (Kernel, kome::Timekeeper, kome::ProcessId) {
     let limits = Limits::DEFAULT.with_workers(1).with_advance_batch(core::num::NonZeroU32::MIN);
-    let mut kernel = Kernel::new(InstanceId::new(1), limits).unwrap();
+    let (mut kernel, keeper) = Kernel::new(InstanceId::new(1), limits).unwrap();
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
-    (kernel, process)
+    (kernel, keeper, process)
 }
 
 /// 同じ時刻に並ぶ期限は、kome が分けずに処理するので、目安 1 でも一度の settle で全て処理する (目安は処理量の
@@ -366,18 +366,18 @@ fn batch_of_one() -> (Kernel, kome::ProcessId) {
 #[test]
 fn one_settle_fires_every_deadline_of_one_instant_past_the_batch() {
     const TIMERS: u64 = 256;
-    let (mut kernel, process) = batch_of_one();
+    let (mut kernel, keeper, process) = batch_of_one();
     let object = kernel.create_object(process, kome::SignalSpec::new(kome::SignalMode::Keep, TIMERS)).unwrap();
     for _ in 0..TIMERS {
         let timer = kernel.create_timer(process, object).unwrap();
         kernel.arm_timer(timer, Instant::from_nanos(5), None).unwrap();
     }
-    let host = Host::new(kernel, FailOnce::default(), Clock::manual(Instant::from_nanos(10)));
+    let host = Host::new(kernel, keeper, FailOnce::default(), Clock::manual(Instant::from_nanos(10)));
     let mut guard = host.inner.state.lock().unwrap();
     let settled = host.settle(&mut guard).unwrap();
     assert_eq!((settled.changed, settled.more), (true, false));
-    assert_eq!(guard.kernel.signal_count(process, object), Ok(TIMERS));
-    assert_eq!((guard.kernel.now(), guard.kernel.next_deadline()), (Instant::from_nanos(10), None));
+    assert_eq!(guard.peek().kernel.signal_count(process, object), Ok(TIMERS));
+    assert_eq!((guard.peek().kernel.now(), guard.peek().kernel.next_deadline()), (Instant::from_nanos(10), None));
 }
 
 /// 待機が終わるたびに、待機を登録し直して今の時刻へタイマを設定し直す Personality。`left` 回まで続ける。
@@ -416,7 +416,7 @@ impl Personality<u32> for Rearm {
 #[test]
 fn effects_that_set_deadlines_keep_one_settle_going_past_the_batch() {
     const ROUNDS: u32 = 256;
-    let (mut kernel, process) = batch_of_one();
+    let (mut kernel, keeper, process) = batch_of_one();
     let object = kernel.create_object(process, kome::SignalSpec::new(kome::SignalMode::Consume, 1)).unwrap();
     let timer = kernel.create_timer(process, object).unwrap();
     let (thread, _) = kernel.create_thread(process, Start::Ready).unwrap();
@@ -425,18 +425,16 @@ fn effects_that_set_deadlines_keep_one_settle_going_past_the_batch() {
     let started = kernel.wait(thread, &[object], kome::WaitMode::Any, kome::Deadline::Never, kome::Interruptible::No).unwrap();
     assert_eq!(started, kome::WaitStart::Blocked);
     kernel.arm_timer(timer, Instant::from_nanos(5), None).unwrap();
-    let host = Host::new(kernel, Rearm { left: ROUNDS - 1, rounds: 0, timer, object }, Clock::manual(Instant::from_nanos(10)));
+    let host = Host::new(kernel, keeper, Rearm { left: ROUNDS - 1, rounds: 0, timer, object }, Clock::manual(Instant::from_nanos(10)));
     let mut guard = host.inner.state.lock().unwrap();
     let settled = host.settle(&mut guard).unwrap();
     assert_eq!((settled.changed, settled.more), (true, false));
-    assert_eq!((guard.personality().rounds, guard.personality().left), (ROUNDS, 0));
-    assert_eq!((guard.kernel.now(), guard.kernel.next_deadline()), (Instant::from_nanos(10), None));
-    assert_eq!(guard.kernel.thread_phase(thread), Ok(ThreadPhase::Servicing));
-    guard.kernel.audit().unwrap();
+    assert_eq!((guard.peek().personality().rounds, guard.peek().personality().left), (ROUNDS, 0));
+    assert_eq!((guard.peek().kernel.now(), guard.peek().kernel.next_deadline()), (Instant::from_nanos(10), None));
+    assert_eq!(guard.peek().kernel.thread_phase(thread), Ok(ThreadPhase::Servicing));
+    guard.peek().kernel.audit().unwrap();
 }
 
-/// 期限を区切って処理する間、錠を待っている別の入口は、区切りで錠を取れる (取り直す側が順番を
-/// 抜かさない)。待っている入口は、三つの期限の一つ目だけを処理した状態を見る。最後は全て処理されている。
 /// 譲る側は、待っている者がいる間、取った回数が進むまで戻らない (自前レビュー 282563c §R4-1 の変異試験: 条件を
 /// 逆にして譲らなくしても、錠の受け渡しの試験は通った。std の Mutex は、放した側がすぐ取り直しても、待っていた側が
 /// 取れることがあるから)。取った回数を進める側は、譲る側が回り始めてから少し後に進める。
@@ -457,21 +455,28 @@ fn yielding_waits_until_the_queued_entry_has_taken_the_lock() {
     turnstile.yield_to_queued(seen);
 }
 
+/// 期限を区切って処理する間、錠を待っている別の入口は、区切りで錠を取れる (取り直す側が順番を抜かさない)。
+/// ただし錠を取った入口も、`act` を呼ぶ前に残りの期限を自分で処理し終える ([`Host::catch_up`]) ので、`act` が
+/// 見るのは三つの期限を全て処理した状態である。以前は一つ目だけを処理した途中の状態を `act` が見て、そこで
+/// 入れた操作 (シグナルなど) が、既に過ぎた期限より先に入った (sake のレビュー ada52fb7 §1 P1 と同じ形の競合)。
+/// 譲る側は、待っている者がいる間、取った回数が進むまで戻らないので、別の入口は必ず一つ目の区切りで入る。
 #[test]
-fn settling_in_turns_lets_another_entry_take_the_lock_between_batches() {
+fn an_entry_between_batches_acts_only_after_every_due_deadline() {
     let (host, process, object) = three_due_timers().unwrap();
     let guard = host.admit(host.lock(host.arrive())).unwrap();
     let other = host.clone();
-    let seen = thread::spawn(move || other.with(|state| state.kernel.signal_count(process, object)));
+    let seen = thread::spawn(move || other.with(|state| (state.kernel.signal_count(process, object), state.kernel.next_deadline())));
     // 別の入口が錠を待ち始めるまで待つ (時間で順序を推し量らない)。
     while host.inner.turnstile.queued.load(crate::Ordering::SeqCst) == 0 {
         thread::yield_now();
     }
-    let before = guard.kernel.next_deadline();
-    let (guard, settled) = host.settle_in_turns(guard, before).unwrap();
-    assert_eq!(settled, Ok(true));
-    assert_eq!(guard.kernel.signal_count(process, object), Ok(3));
-    drop(guard);
-    // 待っていた入口は一つ目の区切りで入った。そこで settle を続けたので、見たのは自分の settle の前の数。
-    assert_eq!(seen.join().unwrap(), Ok(Ok(1)));
+    let entries = host.inner.turnstile.entries.load(crate::Ordering::SeqCst);
+    let before = guard.next_deadline();
+    let Ok(crate::caught::Turned::Caught(state, changed)) = host.catch_up(guard, before) else { panic!("追いつけない") };
+    assert!(changed);
+    assert_eq!(state.kernel.signal_count(process, object), Ok(3));
+    drop(state);
+    assert!(host.inner.turnstile.entries.load(crate::Ordering::SeqCst) > entries.saturating_add(1), "区切りの間に別の入口が錠を取っていない");
+    // 待っていた入口は一つ目の区切りで入ったが、act の前に残りの期限を処理し終えている。
+    assert_eq!(seen.join().unwrap(), Ok((Ok(3), None)));
 }
