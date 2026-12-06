@@ -803,6 +803,9 @@ pub const RULES: &[Rule] = &[
             Keep { path: "crates/kome-host-std/src/sync.rs", needle: "#[cfg(loom)]\npub(crate) use std::sync::atomic::AtomicU64 as TurnAtomic;", why: "Loom の下の入口の数えは標準の原子変数", broken: "#[cfg(loom)]\npub(crate) use loom::sync::atomic::AtomicU64 as TurnAtomic;" },
             Keep { path: HOST_TESTS_RS_INNER, needle: "fn one_settle_fires_at_most_one_batch_of_deadlines() {", why: "一度の settle が目安の分だけを処理する", broken: "fn one_settle() {" },
             Keep { path: HOST_TESTS_RS_INNER, needle: "fn an_entry_between_batches_acts_only_after_every_due_deadline() {", why: "区切りの間に別の入口が錠を取れ、その入口は今の時刻までの期限を全て処理した後の状態にだけ触れる", broken: "fn turns() {" },
+            Keep { path: HOST_RS, needle: "            held = state.still();", why: "実行を返して追いついた後、Personality が何も残さなければ追いつき直さない (一度の譲りで settle を二度呼ぶと、422b015 で参照ホストの譲りが 1.26 倍遅くなった)", broken: "            held = Still::Behind(state.release());" },
+            Keep { path: CAUGHT_RS, needle: "        if due || finished || state.kernel.pending_effects() != 0 {\n            return Still::Behind(self.guard);", why: "追いついたまま使ってよいのは、頼まれた仕事も今の kome の時刻以前の期限も無く、Personality が終わっていないときだけ", broken: "        if due || finished {\n            return Still::Behind(self.guard);" },
+            Keep { path: HOST_TESTS_RS_INNER, needle: "fn a_personality_that_leaves_work_is_caught_up_again() {", why: "Caught::still の三つの理由と、今の時刻ちょうどの境目を確かめる", broken: "fn still() {" },
         ],
         breaks: &[
             |repo| repo.edit(CAUGHT_RS, |text| text.replace("        let advanced = behind.keeper.advance(&mut behind.state.kernel, now)?;\n        Ok(Fired {", "        let mut advanced = behind.keeper.advance(&mut behind.state.kernel, now)?;\n        while advanced.more() { advanced = behind.keeper.advance(&mut behind.state.kernel, now)?; }\n        Ok(Fired {")),

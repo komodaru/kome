@@ -171,6 +171,7 @@ impl Timekeeper {
     /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @frame
     /// - 順序: 時刻は減らず、同じ時刻の期限は一度の呼び出しの中で全て処理する @test(deadlines_of_one_instant_are_never_split) @test(same_instant_deadlines_fire_in_registration_order)
     /// - 不変: 期限の列は (時刻, 登録順) の順で、成立した待機を残さない @inv(TIME-1) @inv(WAIT-1) @inv(WAIT-2) @inv(FX-1)
+    #[inline]
     pub fn advance(&mut self, kernel: &mut Kernel, to: Instant) -> Result<Advanced, Error> {
         if kernel.instance() != self.instance {
             return Err(Error::Foreign);

@@ -44,7 +44,7 @@ use kome::{
     Contexts, Effect, Error, Executor, Instant, Kernel, Ran, RunGen, RunPermit, WorkerId, start_run,
 };
 
-use caught::{Behind, Guard, Turned};
+use caught::{Behind, Guard, Still, Turned};
 use stage::Stage;
 pub use store::{FlatStore, fault};
 use sync::{Arc, AssertUnwindSafe, AtomicBool, AtomicU64, Condvar, Mutex, Ordering, catch_unwind, panicking, yield_now, TurnAtomic};
@@ -987,19 +987,25 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// - 変える: executor, self.inner
     /// - 失敗: 変えうる executor, self.inner — ゲストを実行した後に失敗しうる。錠の中の失敗は、錠を放す前に `Failed` に確定している @test(a_failing_worker_closes_the_host_for_the_others)
     fn work_until_closed<E: Executor<Context = C>>(&self, worker: WorkerId, executor: &mut E) -> Result<(), HostFault> {
-        let mut guard = self.admit(self.lock(self.arrive()))?;
+        let mut held = Still::Behind(self.admit(self.lock(self.arrive()))?);
         // 直前に実行権を返していれば、返す前の最も近い期限。返したことは状態の変化なので、頼まれた
         // 仕事を処理した後に、待っている者へ知らせる。
         let mut returned: Option<Option<Instant>> = None;
         loop {
             let news = returned.is_some();
-            let before = returned.take().unwrap_or_else(|| guard.next_deadline());
-            // kome が期限を区切って返ったら、catch_up が待っている者に知らせてから錠を譲って続ける。
-            let (mut state, settled) = match self.catch_up(guard, before)? {
-                Turned::Caught(state, settled) => (state, settled),
-                Turned::Failed(guard, fault) => {
-                    self.wake(&guard, before);
-                    return Err(fault);
+            let (mut state, settled, before) = match held {
+                // 実行を返して追いついた後、Personality が何も残さなかった (Caught::still) ので、追いつき直さない。
+                Still::Caught(state) => (state, false, returned.take().flatten()),
+                Still::Behind(guard) => {
+                    let before = returned.take().unwrap_or_else(|| guard.next_deadline());
+                    // kome が期限を区切って返ったら、catch_up が待っている者に知らせてから錠を譲って続ける。
+                    match self.catch_up(guard, before)? {
+                        Turned::Caught(state, settled) => (state, settled, before),
+                        Turned::Failed(guard, fault) => {
+                            self.wake(&guard, before);
+                            return Err(fault);
+                        }
+                    }
                 }
             };
             // 仕事が全て終わったことは settle が見つける。眠る前に確かめないと、起こす者のいない
@@ -1019,7 +1025,7 @@ impl<C, P: Personality<C>> Host<C, P> {
                 self.wake(state.behind(), before);
             }
             let Some(permit) = permit else {
-                guard = self.sleep(state.release())?;
+                held = Still::Behind(self.sleep(state.release())?);
                 continue;
             };
             let started = {
@@ -1052,7 +1058,7 @@ impl<C, P: Personality<C>> Host<C, P> {
             };
             state.checked(told)?;
             returned = Some(before);
-            guard = state.release();
+            held = state.still();
         }
     }
 }

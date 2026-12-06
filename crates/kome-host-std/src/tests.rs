@@ -410,6 +410,16 @@ impl Personality<u32> for Rearm {
     }
 }
 
+/// サービス中に `object` を待ち始めて止まったスレッドを一本作る。
+fn blocked_on(kernel: &mut Kernel, process: kome::ProcessId, object: kome::ObjectId) -> ThreadId {
+    let (thread, _) = kernel.create_thread(process, Start::Ready).unwrap();
+    let permit = kernel.grant(WorkerId::new(0)).unwrap().unwrap();
+    assert_eq!(kernel.relinquish(permit, Stop::Trap, kome::Budget::new(1)).unwrap(), kome::ThreadFate::Servicing);
+    let started = kernel.wait(thread, &[object], kome::WaitMode::Any, kome::Deadline::Never, kome::Interruptible::No).unwrap();
+    assert_eq!(started, kome::WaitStart::Blocked);
+    thread
+}
+
 /// 頼まれた仕事の処理が今の時刻へ期限を足し続けると、kome の advance が毎回残りなしで返っても、目安 1 の一度の
 /// settle がその連鎖を最後まで処理する (Host::settle の説明: 仕事を処理した周はもう一度回る。目安は処理量と
 /// 錠を持つ時間の上限ではない。レビュー 3c0c986 §1)。どの callback も自分では繰り返さない。
@@ -419,11 +429,7 @@ fn effects_that_set_deadlines_keep_one_settle_going_past_the_batch() {
     let (mut kernel, keeper, process) = batch_of_one();
     let object = kernel.create_object(process, kome::SignalSpec::new(kome::SignalMode::Consume, 1)).unwrap();
     let timer = kernel.create_timer(process, object).unwrap();
-    let (thread, _) = kernel.create_thread(process, Start::Ready).unwrap();
-    let permit = kernel.grant(WorkerId::new(0)).unwrap().unwrap();
-    assert_eq!(kernel.relinquish(permit, Stop::Trap, kome::Budget::new(1)).unwrap(), kome::ThreadFate::Servicing);
-    let started = kernel.wait(thread, &[object], kome::WaitMode::Any, kome::Deadline::Never, kome::Interruptible::No).unwrap();
-    assert_eq!(started, kome::WaitStart::Blocked);
+    let thread = blocked_on(&mut kernel, process, object);
     kernel.arm_timer(timer, Instant::from_nanos(5), None).unwrap();
     let host = Host::new(kernel, keeper, Rearm { left: ROUNDS - 1, rounds: 0, timer, object }, Clock::manual(Instant::from_nanos(10)));
     let mut guard = host.inner.state.lock().unwrap();
@@ -479,4 +485,74 @@ fn an_entry_between_batches_acts_only_after_every_due_deadline() {
     assert!(host.inner.turnstile.entries.load(crate::Ordering::SeqCst) > entries.saturating_add(1), "区切りの間に別の入口が錠を取っていない");
     // 待っていた入口は一つ目の区切りで入ったが、act の前に残りの期限を処理し終えている。
     assert_eq!(seen.join().unwrap(), Ok((Ok(3), None)));
+}
+
+/// 試験が外から終わらせる Personality。
+struct Toggle {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Personality<u32> for Toggle {
+    fn stopped(&mut self, _kernel: &mut Kernel, _contexts: &mut Contexts<u32>, _ran: &Ran) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn effect(&mut self, _kernel: &mut Kernel, _effect: Effect) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn finished(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// 追いついた錠を書き換えた後、頼まれた仕事・今の kome の時刻以前の期限・Personality の終わりのどれかを残せば、
+/// `Caught::still` は錠に戻して追いつき直させ、どれも残さなければ追いついたまま使わせる (譲るたびに settle を
+/// 二度呼ばないための近道。境目は今の時刻ちょうどの期限で、一つ先の期限は残してよい)。
+#[test]
+fn a_personality_that_leaves_work_is_caught_up_again() {
+    use crate::caught::{Still, Turned};
+    let (mut kernel, keeper, process) = batch_of_one();
+    let object = kernel.create_object(process, kome::SignalSpec::new(kome::SignalMode::Consume, 1)).unwrap();
+    let timer = kernel.create_timer(process, object).unwrap();
+    let thread = blocked_on(&mut kernel, process, object);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let host = Host::new(kernel, keeper, Toggle { done: std::sync::Arc::clone(&done) }, Clock::manual(Instant::from_nanos(10)));
+    let caught = || {
+        let guard = host.admit(host.lock(host.arrive())).unwrap();
+        let before = guard.next_deadline();
+        match host.catch_up(guard, before) {
+            Ok(Turned::Caught(state, _)) => state,
+            Ok(Turned::Failed(..)) | Err(_) => panic!("追いつけない"),
+        }
+    };
+    // 何も変えなければ追いついたまま。一つ先の時刻の期限も残してよい。
+    let mut state = caught();
+    let now = state.kernel.now();
+    assert_eq!(now, Instant::from_nanos(10));
+    state.kernel.arm_timer(timer, Instant::from_nanos(11), None).unwrap();
+    let Still::Caught(mut state) = state.still() else { panic!("何も残していないのに錠に戻した") };
+    // 今の時刻ちょうどの期限は残せない。
+    state.kernel.arm_timer(timer, now, None).unwrap();
+    let Still::Behind(guard) = state.still() else { panic!("今の時刻の期限を残したまま追いついたことにした") };
+    drop(guard);
+    // 追いつき直すとタイマが通知して待機が終わり、その仕事も処理し終えている。
+    let mut state = caught();
+    assert_eq!(state.kernel.thread_phase(thread), Ok(ThreadPhase::Servicing));
+    assert_eq!(state.kernel.pending_effects(), 0);
+    // 頼まれた仕事を残せない (待機を終わらせると WaitDone が出る)。
+    let started = state.kernel.wait(thread, &[object], kome::WaitMode::Any, kome::Deadline::Never, kome::Interruptible::No).unwrap();
+    assert_eq!(started, kome::WaitStart::Blocked);
+    let Still::Caught(mut state) = state.still() else { panic!("待機を始めただけで錠に戻した") };
+    state.kernel.signal(process, object, kome::SignalOp::Add(1)).unwrap();
+    let Still::Behind(guard) = state.still() else { panic!("頼まれた仕事を残したまま追いついたことにした") };
+    drop(guard);
+    // Personality が終われば、閉じるために追いつき直す。
+    let state = caught();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let Still::Behind(guard) = state.still() else { panic!("終わった Personality のまま追いついたことにした") };
+    drop(guard);
+    let state = caught();
+    assert_eq!(state.phase(), Phase::Closing);
+    let Still::Caught(_) = state.still() else { panic!("閉じた後は終わりを理由に錠へ戻さない") };
 }

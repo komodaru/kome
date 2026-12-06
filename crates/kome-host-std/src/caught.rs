@@ -217,6 +217,41 @@ impl<'a, C, P> Caught<'a, C, P> {
     }
 }
 
+/// [`Caught::still`] の結果。
+pub(crate) enum Still<'a, C, P> {
+    /// 書き換えた後も追いついたまま (頼まれた仕事も、今の kome の時刻までの期限も無く、閉じる理由も無い)。
+    Caught(Caught<'a, C, P>),
+    /// 書き換えが仕事か期限か閉じる理由を残した。追いつき直すために錠に戻した。
+    Behind(Guard<'a, C, P>),
+}
+
+impl<'a, C, P: Personality<C>> Caught<'a, C, P> {
+    /// 追いついた錠を書き換えた (Personality を呼んだ) 後も、追いついたままかを確かめる。
+    ///
+    /// 書き換えた者は時刻を進められない (権利は [`Behind`] だけが持つ) ので、追いついたままでなくなるのは、
+    /// 頼まれた仕事を足したか、今の kome の時刻以前の期限を足したか、Personality が終わったときだけである。
+    /// どれも無ければ、settle をもう一度呼んでも kome の時刻を時計へ寄せる以外に何も変えないので、錠を
+    /// 放さずにそのまま使ってよい (時計を読んだ時点が少し前だっただけの、追いついた状態である)。
+    /// 一度の譲りで settle を二度呼んでいた分 (422b015 で参照ホストの譲りが 1.26 倍遅くなった) をここで省く。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 頼まれた仕事も今の kome の時刻以前の期限も無く、段階が `Open` で Personality が終わったのでもなければ `Caught`、そうでなければ同じ錠の `Behind` @test(a_personality_that_leaves_work_is_caught_up_again) @test(workers_run_every_thread_to_its_end)
+    pub(crate) fn still(mut self) -> Still<'a, C, P> {
+        let state = &mut self.guard.state;
+        let now = state.kernel.now();
+        let due = state.kernel.next_deadline().is_some_and(|at| at <= now);
+        let finished = match state.phase() {
+            Phase::Open => state.live().is_some_and(|live| live.finished()),
+            Phase::Closing | Phase::Failed(_) => false,
+        };
+        if due || finished || state.kernel.pending_effects() != 0 {
+            return Still::Behind(self.guard);
+        }
+        Still::Caught(self)
+    }
+}
+
 impl<C, P> Deref for Caught<'_, C, P> {
     type Target = State<C, P>;
 
