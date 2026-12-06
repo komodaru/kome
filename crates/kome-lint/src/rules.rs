@@ -838,7 +838,14 @@ pub const RULES: &[Rule] = &[
             // 行を消す (覆った項目が減る)。
             |repo| repo.edit(crate::formal::FORMAL_TSV, |text| { let mut lines: Vec<&str> = text.lines().collect(); let at = lines.iter().rposition(|line| !line.starts_with('#')).unwrap_or(0); lines.remove(at); lines.join("\n") + "\n" }),
             // 同じ名前のメソッドが他の型にもあるのに、型を書かずに `.error(` だけで覆ったことにする。
-            |repo| repo.edit(crate::formal::FORMAL_TSV, |text| text.replace("crates/kome/src/sched.rs#NotRelinquished::into_permit\tnone\t-", "crates/kome/src/sched.rs#NotRelinquished::into_permit\ttla\tRunPermits")),
+            |repo| {
+                repo.append("crates/kome/src/proofs.rs", "\n#[kani::proof]\nfn calls_error_without_its_type() {\n    let refused = make();\n    let _ = refused.error();\n}\n");
+                repo.append(crate::formal::FORMAL_TSV, "crates/kome/src/sched.rs#NotRelinquished::error\tkani\tcalls_error_without_its_type\n");
+            },
+            // 動かす証拠があるのに none の行にしておく。
+            |repo| repo.edit(crate::formal::FORMAL_TSV, |text| text.replace("crates/kome/src/ipc.rs#Messages::each_up_to\tkani\tan_admitted_send_fits_the_channel", "crates/kome/src/ipc.rs#Messages::each_up_to\tnone\t-")),
+            // 型のメソッドを辿って覆ったものを、型のメソッドを辿らないと覆えない形にする (Lean の突き合わせの World::fresh)。
+            |repo| repo.edit("crates/kome-testkit/tests/lean.rs", |text| text.replace("impl World {", "impl Unused {")),
             // 篩型の仕様の無い項目を flux で覆ったことにする。
             |repo| repo.append(crate::formal::FORMAL_TSV, "crates/kome/src/kernel.rs#Kernel::census\tflux\tspec\n"),
         ],

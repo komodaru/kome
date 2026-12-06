@@ -310,10 +310,16 @@ fn stopped_for(permit: &RunPermit, back: Back) -> Stopped {
 /// 言ったときだけである。
 fn give_back(k: &mut Kernel, permit: RunPermit, back: Back) -> bool {
     let stopped = stopped_for(&permit, back);
+    let thread = permit.thread();
     match k.relinquish(permit, stopped.stop(), stopped.consumed()) {
         Ok(_) => true,
-        Err(NotRelinquished::Rejected(_, Error::Refused(Refusal::NotInterrupted))) => false,
-        Err(other) => panic!("実行権を返すのが {other:?} で失敗した"),
+        Err(refused) => {
+            let refused: NotRelinquished = refused;
+            assert_eq!(refused.error(), Error::Refused(Refusal::NotInterrupted), "実行権を返すのが失敗した");
+            // 拒んだときは、受け取った実行権をそのまま返す。
+            assert_eq!(refused.into_permit().map(|permit| permit.thread()), Some(thread), "拒んだ実行権が返らない");
+            false
+        }
     }
 }
 
@@ -1088,6 +1094,14 @@ fn lend(k: &mut Kernel, permit: RunPermit, contexts: &mut Contexts<u32>, layer: 
         Layer::Raw | Layer::Whole => Out::Permit(permit),
         Layer::Started => {
             let thread = permit.thread();
+            // 別の実行インスタンスの置き場では始めず、何も変えずに同じ実行権を返す。
+            let elsewhere = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap().0;
+            let mut foreign: Contexts<u32> = Contexts::new(&elsewhere);
+            let Err(refused) = start_run(k, permit, &mut foreign) else { panic!("別の実行インスタンスの置き場で実行を始めた") };
+            let refused: NotStarted = refused;
+            assert_eq!(refused.error(), Error::Foreign);
+            let permit = refused.into_permit().unwrap();
+            assert_eq!(permit.thread(), thread, "拒んだ実行権が、渡したものと違う");
             let mut run = start_run(k, permit, contexts).unwrap_or_else(|refused| panic!("貸したばかりの実行を始められない: {:?}", refused.error()));
             assert_eq!(run.permit().thread(), thread);
             let (permit, context) = run.parts();

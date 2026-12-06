@@ -20,6 +20,10 @@
 //!
 //! 道具が `none` の行は、まだどの検証も覆っていない項目である。その数は [`FORMAL_UNCOVERED`] と一致しなければ
 //! ならず、増やせない (ratchet)。覆った項目の数は [`FORMAL_FLOOR`] と一致しなければならず、減らせない。
+//! none の行の項目を動かす証拠が既にあれば、その証拠の行に替えなければならない。
+//!
+//! 証拠の単位からは、同じファイルの自由な関数と、単位が名前を書いた型のメソッド (`.名前(`・`型::名前(`・
+//! `Self::名前(` で呼ぶもの) を辿る。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,9 +35,9 @@ use crate::{Repo, Report, contract};
 /// 台帳。
 pub(crate) const FORMAL_TSV: &str = "docs/formal.tsv";
 /// 覆った項目の数。減らさない。覆う項目を増やしたら、ここを上げる。
-pub(crate) const FORMAL_FLOOR: usize = 223;
+pub(crate) const FORMAL_FLOOR: usize = 242;
 /// どの検証も覆っていない項目の数。増やさない。覆ったら、ここを下げる。
-pub(crate) const FORMAL_UNCOVERED: usize = 103;
+pub(crate) const FORMAL_UNCOVERED: usize = 84;
 
 const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
 const CONFORM_RS: &str = "crates/kome/src/conform.rs";
@@ -131,35 +135,52 @@ struct Source {
     units: BTreeMap<String, TokenStream>,
     /// 自由な関数 (モジュールの中も) の名前と本体。
     helpers: BTreeMap<String, TokenStream>,
+    /// 証拠のファイルが定める型の名前と、そのメソッドの名前と本体。
+    methods: BTreeMap<String, BTreeMap<String, TokenStream>>,
     /// ファイルの識別子 (型の名前が現れるかを見る)。
     idents: BTreeSet<String>,
 }
 
 impl Source {
-    /// 単位 `unit` が、辿れる自由な関数を含めて呼ぶもの。
+    /// 単位 `unit` が、辿れる自由な関数と、使う型のメソッドを含めて呼ぶもの。型のメソッドは、辿った中にその型の
+    /// 名前が現れ、`.名前(`・`型::名前(`・`Self::名前(` で呼ばれるものだけを辿る。
     fn reach(&self, unit: &str) -> Option<Calls> {
         let start = self.units.get(unit)?;
         let mut calls = Calls::default();
+        let mut mentioned = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut todo = vec![start.clone()];
-        while let Some(tokens) = todo.pop() {
-            let mut found = Calls::default();
-            calls_in(tokens, &mut found);
-            let next: Vec<String> = found
-                .free
-                .iter()
-                .chain(found.paths.iter().filter(|(owner, _)| owner == "Self" || owner == "support" || owner == "super").map(|(_, name)| name))
-                .filter(|name| self.helpers.contains_key(*name))
-                .cloned()
-                .collect();
-            calls.merge(found);
-            for name in next {
-                if let Some(body) = self.helpers.get(&name).filter(|_| seen.insert(name.clone())) {
-                    todo.push(body.clone());
+        loop {
+            while let Some(tokens) = todo.pop() {
+                idents_of(tokens.clone(), &mut mentioned);
+                let mut found = Calls::default();
+                calls_in(tokens, &mut found);
+                let next: Vec<String> = found
+                    .free
+                    .iter()
+                    .chain(found.paths.iter().filter(|(owner, _)| owner == "Self" || owner == "support" || owner == "super").map(|(_, name)| name))
+                    .filter(|name| self.helpers.contains_key(*name))
+                    .cloned()
+                    .collect();
+                calls.merge(found);
+                for name in next {
+                    if let Some(body) = self.helpers.get(&name).filter(|_| seen.insert(name.clone())) {
+                        todo.push(body.clone());
+                    }
                 }
             }
+            for (ty, methods) in self.methods.iter().filter(|(ty, _)| mentioned.contains(*ty)) {
+                for (name, body) in methods {
+                    let called = calls.methods.contains(name) || calls.paths.contains(&(ty.clone(), name.clone())) || calls.paths.contains(&("Self".to_owned(), name.clone()));
+                    if called && seen.insert(format!("{ty}::{name}")) {
+                        todo.push(body.clone());
+                    }
+                }
+            }
+            if todo.is_empty() {
+                return Some(calls);
+            }
         }
-        Some(calls)
     }
 }
 
@@ -188,6 +209,16 @@ fn collect_fns(items: &[syn::Item], unit: &dyn Fn(&syn::ItemFn) -> bool, source:
                 source.units.insert(name.clone(), func.to_token_stream());
             }
             source.helpers.insert(name, func.to_token_stream());
+        } else if let syn::Item::Impl(block) = item
+            && let syn::Type::Path(path) = &*block.self_ty
+            && let Some(last) = path.path.segments.last()
+        {
+            // 証拠のファイルが定める型のメソッド (`World::apply` など)。型を使い、そのメソッドを呼ぶ単位から辿る。
+            for inner in &block.items {
+                if let syn::ImplItem::Fn(method) = inner {
+                    source.methods.entry(last.ident.to_string()).or_default().insert(method.sig.ident.to_string(), method.to_token_stream());
+                }
+            }
         } else if let syn::Item::Mod(syn::ItemMod { content: Some((_, inner)), .. }) = item {
             collect_fns(inner, unit, source);
         }
@@ -428,18 +459,28 @@ pub(crate) fn formal_cover(repo: &Repo, report: &mut Report) {
     for both in covered.intersection(&uncovered) {
         report.add_at(repo, FORMAL_TSV, both, format!("`{both}` は覆われているのに none の行が残っている。none の行を消して FORMAL_UNCOVERED を下げる"));
     }
+    // 項目そのもの (モジュールなら、その中の関数のどれか) を既に動かしている証拠 (三つまで)。
+    let evidence_for = |key: &str| -> Vec<String> {
+        let candidates: Vec<&Item> = items.get(key).map_or_else(|| by_file.get(key).map(|fns| fns.iter().collect()).unwrap_or_default(), |item| vec![item]);
+        let own = candidates.iter().flat_map(|item| [(item.verus, format!("verus\t{}", item.name)), (item.flux, "flux\tspec".to_owned())]).filter(|(has, _)| *has).map(|(_, row)| row);
+        let called = sources.iter().flat_map(|(tool, source)| {
+            source.units.keys().filter(|unit| source.reach(unit).is_some_and(|calls| candidates.iter().any(|item| item.called_by(&calls, source)))).map(move |unit| format!("{tool}\t{unit}"))
+        });
+        own.chain(called).take(3).collect()
+    };
     for key in items.keys().chain(by_file.keys()) {
         if !covered.contains(key) && !uncovered.contains(key) {
             let (path, _) = key.split_once('#').unwrap_or((key.as_str(), ""));
-            // 項目そのもの (モジュールなら、その中の関数のどれか) を既に動かしている証拠。
-            let candidates: Vec<&Item> = items.get(key).map_or_else(|| by_file.get(key).map(|fns| fns.iter().collect()).unwrap_or_default(), |item| vec![item]);
-            let own = candidates.iter().flat_map(|item| [(item.verus, format!("verus\t{}", item.name)), (item.flux, "flux\tspec".to_owned())]).filter(|(has, _)| *has).map(|(_, row)| row);
-            let called = sources.iter().flat_map(|(tool, source)| {
-                source.units.keys().filter(|unit| source.reach(unit).is_some_and(|calls| candidates.iter().any(|item| item.called_by(&calls, source)))).map(move |unit| format!("{tool}\t{unit}"))
-            });
-            let found: Vec<String> = own.chain(called).take(3).collect();
+            let found = evidence_for(key);
             let hint = if found.is_empty() { String::new() } else { format!(" (この項目を呼ぶ証拠: {})", found.join(" / ")) };
             report.add(path, 1, format!("`{key}` をどの形式検証も覆っていない。docs/formal.tsv に「{key}\\t道具\\t証拠」の行を足す{hint}"));
+        }
+    }
+    // none の行は、どの証拠もその項目を動かさないものだけ。動かす証拠があれば、その行に替える。
+    for key in uncovered.difference(&covered) {
+        let found = evidence_for(key);
+        if !found.is_empty() {
+            report.add_at(repo, FORMAL_TSV, key, format!("`{key}` は none だが、この項目を呼ぶ証拠がある: {}。none の行をその証拠の行に替えて FORMAL_UNCOVERED を下げる", found.join(" / ")));
         }
     }
     if covered.len() != FORMAL_FLOOR {
