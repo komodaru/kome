@@ -1418,6 +1418,29 @@ impl Driven for ObjectLife {
     }
 
     fn run(path: &[LifeOp]) -> Option<String> {
+        let direct = ObjectLife::run_with(path, Via::Methods);
+        assert_eq!(ObjectLife::run_with(path, Via::Input), direct, "操作を Input として適用したときの結果が、メソッドを呼んだときと違う: {path:?}");
+        direct
+    }
+}
+
+/// 操作を、メソッドを直に呼んで行うか、[`Input`] として [`Kernel::apply`] で行うか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    Methods,
+    Input,
+}
+
+/// 返す値の無い操作の結果。`Input` で適用したときは、返答が `Done` であることも確かめる。
+fn done(via: Via, k: &mut Kernel, input: Input<'_>, direct: impl FnOnce(&mut Kernel) -> Result<(), Error>) -> Result<(), Error> {
+    match via {
+        Via::Methods => direct(k),
+        Via::Input => k.apply(input).map(|reply: Reply| assert_eq!(reply, Reply::Done, "返す値の無い操作の返答が Done でない")),
+    }
+}
+
+impl ObjectLife {
+    fn run_with(path: &[LifeOp], via: Via) -> Option<String> {
         let mut k = kernel(1);
         // 資源を作る P (スレッドは無い) と、サービス中のスレッドを一つ持つ Q。
         let owners = [process(&mut k), process(&mut k)];
@@ -1431,16 +1454,31 @@ impl Driven for ObjectLife {
         for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
             let holds = |k: &Kernel, at: usize| k.processes.get(owners[at]).map_or(0, |owner| owner.objects.count_of(object));
             let accepted = match *op {
-                LifeOp::Retain(at) => holds(&k, at) < MAX_HOLDS && taken(k.retain_object(owners[at], object)),
-                LifeOp::Release(at) => taken(k.release_object(owners[at], object)),
-                LifeOp::Exit(at) => taken(k.exit_process(owners[at], CODE)),
+                LifeOp::Retain(at) => holds(&k, at) < MAX_HOLDS && taken(done(via, &mut k, Input::RetainObject(owners[at], object), |k| k.retain_object(owners[at], object))),
+                LifeOp::Release(at) => taken(done(via, &mut k, Input::ReleaseObject(owners[at], object), |k| k.release_object(owners[at], object))),
+                LifeOp::Exit(at) => taken(done(via, &mut k, Input::ExitProcess(owners[at], CODE), |k| k.exit_process(owners[at], CODE))),
                 LifeOp::Wait => {
-                    taken(k.wait(waiter, &[object], WaitMode::Any, Deadline::Never, Interruptible::No).map(|_| ()))
+                    let targets = [object];
+                    taken(match via {
+                        Via::Methods => k.wait(waiter, &targets, WaitMode::Any, Deadline::Never, Interruptible::No).map(|_| ()),
+                        Via::Input => k.apply(Input::Wait(waiter, &targets, WaitMode::Any, Deadline::Never, Interruptible::No)).map(|reply| assert!(matches!(reply, Reply::Wait(_)), "待機の返答が {reply:?}")),
+                    })
                 }
-                LifeOp::Signal(at) => taken(k.signal(owners[at], object, SignalOp::Add(1)).map(|_| ())),
+                LifeOp::Signal(at) => taken(match via {
+                    Via::Methods => k.signal(owners[at], object, SignalOp::Add(1)).map(|_| ()),
+                    Via::Input => k.apply(Input::Signal(owners[at], object, SignalOp::Add(1))).map(|reply| assert!(matches!(reply, Reply::Count(_)), "信号の返答が {reply:?}")),
+                }),
                 LifeOp::IoPrepare => {
                     io.is_none() && {
-                        match k.prepare_io(owners[1], IoLinks::NONE.with_notify(object)) {
+                        let links = IoLinks::NONE.with_notify(object);
+                        let prepared = match via {
+                            Via::Methods => k.prepare_io(owners[1], links),
+                            Via::Input => k.apply(Input::PrepareIo(owners[1], links)).map(|reply| {
+                                let Reply::Io(made) = reply else { panic!("I/O の準備の返答が {reply:?}") };
+                                made
+                            }),
+                        };
+                        match prepared {
                             Ok(made) => {
                                 io = Some(made);
                                 true
@@ -1451,7 +1489,7 @@ impl Driven for ObjectLife {
                     }
                 }
                 LifeOp::IoRelease => {
-                    let released = io.is_some_and(|io| taken(k.release_io(io)));
+                    let released = io.is_some_and(|io| taken(done(via, &mut k, Input::ReleaseIo(io), |k| k.release_io(io))));
                     if released {
                         io = None;
                     }

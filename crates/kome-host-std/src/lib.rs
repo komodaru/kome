@@ -34,6 +34,8 @@
 //! [`Host::take_unhandled`] で取り出して自分の資源を片付ける。最初の失敗は [`Phase::Failed`] に残る。
 
 mod caught;
+#[cfg(kani)]
+mod proofs;
 mod stage;
 mod store;
 mod sync;
@@ -191,7 +193,7 @@ impl Clock {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 今の時刻が `start` の、ホストが手で進める時計 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)
+    /// - 後: 今の時刻が `start` の、ホストが手で進める時計 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then) @kani(a_manual_clock_reads_its_time_and_never_goes_back)
     #[must_use]
     pub fn manual(start: Instant) -> Clock {
         Clock { source: Source::Manual(AtomicU64::new(start.nanos())) }
@@ -201,7 +203,7 @@ impl Clock {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 前に返した時刻より前ではない @test(an_idle_worker_wakes_for_the_next_deadline) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
+    /// - 後: 前に返した時刻より前ではない @test(an_idle_worker_wakes_for_the_next_deadline) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end) @kani(a_manual_clock_reads_its_time_and_never_goes_back)
     #[must_use]
     pub fn now(&self) -> Instant {
         match &self.source {
@@ -218,7 +220,7 @@ impl Clock {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: `floor` 以上で、前に返した時刻より前ではない時刻。時計は返した時刻から進む @test(a_restored_kernel_keeps_its_deadlines_under_the_real_clock) @test(a_restored_kernel_keeps_its_deadlines_under_a_manual_clock)
+    /// - 後: `floor` 以上で、前に返した時刻より前ではない時刻。時計は返した時刻から進む @test(a_restored_kernel_keeps_its_deadlines_under_the_real_clock) @test(a_restored_kernel_keeps_its_deadlines_under_a_manual_clock) @kani(a_manual_clock_reads_its_time_and_never_goes_back)
     fn at_least(&self, floor: Instant) -> Instant {
         let now = self.now();
         if now >= floor {

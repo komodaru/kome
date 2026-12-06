@@ -568,7 +568,7 @@ fn brittle() -> &'static str {
     let (process, _) = kernel.create_process(AddrWidth::Bits32, PageSize::new(4096).unwrap()).unwrap();
     let threads: Vec<ThreadId> = (0..4).map(|_| kernel.create_thread(process, Start::Ready).unwrap().0).collect();
     let fail_at = rng.gen_range(1..=16u32);
-    let host = Host::new(kernel, keeper, Brittle { fail_at, calls: 0, failed: false, after: 0, process_exited: false }, Clock::manual(Instant::from_nanos(0)));
+    let host: Host<u64, Brittle> = Host::new(kernel, keeper, Brittle { fail_at, calls: 0, failed: false, after: 0, process_exited: false }, Clock::manual(Instant::from_nanos(0)));
     let lefts: Vec<u64> = threads.iter().map(|_| rng.gen_range(0..=2u64)).collect();
     host.with(|state| threads.iter().zip(&lefts).for_each(|(thread, left)| { state.contexts.insert(&state.kernel, *thread, *left).unwrap(); })).unwrap();
     let plan: Vec<(bool, usize)> = (0..3).map(|_| (rng.gen_bool(0.5), rng.gen_range(0..threads.len()))).collect();
@@ -598,7 +598,7 @@ fn brittle() -> &'static str {
     // worker が全て戻った後の一度の取り出しで、残りが全て出る (kome の列にも unhandled にも残らない)。
     taken.extend(host.take_unhandled().unwrap_or_default());
     assert!(taken.iter().all(|effect| !matches!(effect, Effect::Interrupt { .. })), "割り込みを届けずに取り出させた");
-    host.with(|state| {
+    host.with(|state: &mut State<u64, Brittle>| {
         assert_eq!((state.unhandled().len(), state.kernel.pending_effects()), (0, 0), "取り出した後に頼まれた仕事が残った");
         state.kernel.audit().unwrap();
         assert_eq!(state.personality().after, 0, "失敗した Personality を呼び直した");

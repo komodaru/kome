@@ -6,8 +6,9 @@
 #[cfg(test)]
 mod support;
 
-use kome::{Contexts, Effect, Error, Instant, Kernel, Ran, Refusal, WorkerId};
-use kome_host_std::{Clock, Host, HostFault, Personality, Phase};
+use kome::{Budget, Contexts, Effect, Error, Instant, Kernel, Ran, Refusal, RunGen, Stop, WorkerId};
+use kome_host_std::{Clock, Host, HostFault, Interrupt, InterruptSlot, Personality, Phase, State};
+use loom::sync::Arc;
 use loom::thread;
 
 /// `workers` 個の worker が、`threads` 本のスレッドを終了まで実行する。試した進み方の全てで、
@@ -130,7 +131,8 @@ fn a_failed_personality_is_never_called_again_by_another_worker() {
     builder.preemption_bound = Some(3);
     builder.check(|| {
         let (kernel, keeper, made) = support::workers_kernel(2, 2);
-        let host = Host::new(kernel, keeper, FailFirstStop::default(), Clock::manual(Instant::from_nanos(0)));
+        let host: Host<support::Guest, FailFirstStop> = Host::new(kernel, keeper, FailFirstStop::default(), Clock::manual(Instant::from_nanos(0)));
+        assert_eq!(host.workers(), 2, "worker の席の数が、Kernel の worker の上限と違う");
         host.with(|state| made.iter().for_each(|thread| { state.contexts.insert(&state.kernel, *thread, support::Guest { left: 0, steps: 0 }).unwrap(); })).unwrap();
         let running: Vec<_> = (0..2)
             .map(|worker| {
@@ -141,7 +143,7 @@ fn a_failed_personality_is_never_called_again_by_another_worker() {
         let results: Vec<_> = running.into_iter().map(|worker| worker.join().unwrap()).collect();
         let refused = HostFault::Kernel(Error::Refused(Refusal::NoContext));
         assert_eq!(results.iter().filter(|result| **result == Err(refused)).count(), 1, "{results:?}");
-        host.with(|state| {
+        host.with(|state: &mut State<support::Guest, FailFirstStop>| {
             state.kernel.audit().unwrap();
             assert_eq!((state.phase(), state.kernel.running_count()), (Phase::Failed(refused), 0));
         })
@@ -180,5 +182,50 @@ fn a_panicking_executor_fails_the_host_and_gives_the_run_back() {
             assert_eq!(stepped, Ok(()));
         })
         .unwrap();
+    });
+}
+
+/// 一方のスレッドが前の実行、次に今の実行への中断を求める間に、もう一方のスレッドが見る口は、今の実行の
+/// 実行権に対して、今の実行への求めを見た後だけ真と答える。求め終えた後は必ず真と答える。
+#[test]
+fn an_interrupt_asked_on_one_thread_names_only_that_run_on_another() {
+    loom::model(|| {
+        let (mut kernel, _keeper, _made) = support::one_worker_kernel(1);
+        let worker = WorkerId::new(0);
+        let earlier = kernel.grant(worker).unwrap().unwrap();
+        let before: RunGen = earlier.run();
+        kernel.relinquish(earlier, Stop::Yielded, Budget::new(1)).unwrap();
+        let permit = kernel.grant(worker).unwrap().unwrap();
+        let slot: InterruptSlot = InterruptSlot::new();
+        let seen: Interrupt = slot.watch();
+        assert!(!seen.requested(&permit), "何も求めていないのに求めがあると答えた");
+        let now = permit.run();
+        let asking = thread::spawn(move || {
+            slot.ask(before);
+            slot.ask(now);
+            slot
+        });
+        // 求めの途中で見る (Loom がこの読みと二つの求めの全ての並びを試す)。一度真と見えたら、その後も真のまま。
+        let midway = seen.requested(&permit);
+        let slot = asking.join().unwrap();
+        assert!(seen.requested(&permit) && slot.watch().requested(&permit), "求め終えた後に、今の実行への求めが見えない");
+        assert!(!midway || seen.requested(&permit));
+    });
+}
+
+/// 実時間の時計を二つのスレッドから読んでも、どちらのスレッドでも時刻は戻らない。
+#[test]
+fn an_elapsed_clock_read_from_two_threads_never_goes_back() {
+    loom::model(|| {
+        let clock = Arc::new(Clock::elapsed());
+        let other = Arc::clone(&clock);
+        let reading = thread::spawn(move || {
+            let first = other.now();
+            assert!(other.now() >= first, "時計が戻った");
+            first
+        });
+        let first = clock.now();
+        let theirs = reading.join().unwrap();
+        assert!(clock.now() >= first && clock.now() >= theirs, "時計が戻った");
     });
 }

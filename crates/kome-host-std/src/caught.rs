@@ -73,7 +73,7 @@ impl<C, P: Personality<C>> Behind<C, P> {
     ///
     /// # 契約
     /// - 前: `keeper` は `state.kernel` と一緒に渡された権利 @caller
-    /// - 後: 状態と権利を持つ錠の中身 @test(workers_run_every_thread_to_its_end)
+    /// - 後: 状態と権利を持つ錠の中身 @test(workers_run_every_thread_to_its_end) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     pub(crate) const fn new(state: State<C, P>, keeper: Timekeeper) -> Behind<C, P> {
         Behind { state, keeper }
     }
@@ -82,7 +82,7 @@ impl<C, P: Personality<C>> Behind<C, P> {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 今の段階 @test(a_failed_personality_is_never_called_again)
+    /// - 後: 今の段階 @test(a_failed_personality_is_never_called_again) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     pub(crate) const fn phase(&self) -> Phase {
         self.state.stage.phase()
     }
@@ -92,7 +92,7 @@ impl<C, P: Personality<C>> Behind<C, P> {
     /// # 契約
     /// - 前: なし
     /// - 拒む: なし
-    /// - 後: kome の最も近い期限 @test(an_idle_worker_wakes_for_the_next_deadline)
+    /// - 後: kome の最も近い期限 @test(an_idle_worker_wakes_for_the_next_deadline) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.state.kernel.next_deadline()
     }
@@ -101,7 +101,7 @@ impl<C, P: Personality<C>> Behind<C, P> {
     ///
     /// # 契約
     /// - 前: `before` は状態を変える前の最も近い期限 @caller
-    /// - 後: (待っている者がいる、眠っている worker がいて、閉じたか貸せるスレッドがあるか期限が変わった) @test(one_worker_and_the_waiter_never_miss_each_other) @test(an_idle_worker_is_woken_for_new_work)
+    /// - 後: (待っている者がいる、眠っている worker がいて、閉じたか貸せるスレッドがあるか期限が変わった) @test(one_worker_and_the_waiter_never_miss_each_other) @test(an_idle_worker_is_woken_for_new_work) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     pub(crate) fn wake_reasons(&self, before: Option<Instant>) -> (bool, bool) {
         let state = &self.state;
         let reason = state.stage.phase() != Phase::Open || state.kernel.ready_count() != 0 || state.kernel.next_deadline() != before;
@@ -112,7 +112,7 @@ impl<C, P: Personality<C>> Behind<C, P> {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 段階が `Open` なら `Closing`、他はそのまま @test(workers_run_every_thread_to_its_end) @test(a_failed_host_keeps_its_first_failure)
+    /// - 後: 段階が `Open` なら `Closing`、他はそのまま @test(workers_run_every_thread_to_its_end) @test(a_failed_host_keeps_its_first_failure) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     /// - 変える: self.state
     pub(crate) fn close(&mut self) {
         self.state.close();
@@ -122,7 +122,7 @@ impl<C, P: Personality<C>> Behind<C, P> {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 段階が `Failed` でなければ `Failed(fault)`、`Failed` なら最初の失敗のまま。`fault` を返す @test(kome-host-std::host a_panicking_executor_fails_the_host_and_gives_the_run_back)
+    /// - 後: 段階が `Failed` でなければ `Failed(fault)`、`Failed` なら最初の失敗のまま。`fault` を返す @test(kome-host-std::host a_panicking_executor_fails_the_host_and_gives_the_run_back) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     /// - 変える: self.state
     pub(crate) fn fail(&mut self, fault: HostFault) -> HostFault {
         self.state.fail(fault)
@@ -132,7 +132,7 @@ impl<C, P: Personality<C>> Behind<C, P> {
     ///
     /// # 契約
     /// - 前: 錠の中で、眠る直前と起きた直後に一度ずつ呼ぶ @caller
-    /// - 後: 眠っている worker の数が一つ増えるか減る @test(an_idle_worker_is_woken_for_new_work)
+    /// - 後: 眠っている worker の数が一つ増えるか減る @test(an_idle_worker_is_woken_for_new_work) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     /// - 変える: self.state
     pub(crate) fn idle(&mut self, asleep: bool) {
         let idle = &mut self.state.idle;
@@ -143,7 +143,7 @@ impl<C, P: Personality<C>> Behind<C, P> {
     ///
     /// # 契約
     /// - 前: 錠の中で、待つ直前と起きた直後に一度ずつ呼ぶ @caller
-    /// - 後: 待っている者の数が一つ増えるか減る @test(one_worker_and_the_waiter_never_miss_each_other)
+    /// - 後: 待っている者の数が一つ増えるか減る @test(one_worker_and_the_waiter_never_miss_each_other) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     /// - 変える: self.state
     pub(crate) fn watch(&mut self, waiting: bool) {
         let watchers = &mut self.state.watchers;

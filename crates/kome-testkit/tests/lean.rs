@@ -23,6 +23,7 @@ use kome::{
     ProcessId, Prot, Refusal, SoftTlb, SpaceObserver, Synced, TlbEntry, TlbWord, Translator, guest_read, guest_write, guest_write_watched,
     map_observed, protect_observed, unmap_observed,
 };
+use kome_host_std::FlatStore;
 use kome_testkit::noise;
 
 const PAGE: u64 = 0x1000;
@@ -91,6 +92,8 @@ struct World {
     synced: BTreeSet<String>,
     /// 線形領域の内容 (基準の経路で読み書きする)。
     bytes: Vec<u8>,
+    /// 同じ実体の内容を、実体ごとの置き場 (参照ホストの FlatStore) にも持つ。二つの置き場は同じ答えを出す。
+    store: FlatStore,
     /// 基準の経路で読み書きした数と、コードを捨てさせた数 (空回りしていないことを見る)。
     accessed: [u64; 3],
 }
@@ -119,9 +122,13 @@ impl World {
         LinearContents::new(&layout, &mut bytes).zero(backing).unwrap();
         assert!(bytes.iter().all(|byte| *byte == 0), "実体を零にしても 0 でないバイトが残る");
         let accessed = [0; 3];
+        let mut store: FlatStore = FlatStore::new();
+        assert!(store.is_empty());
+        store.create(backing, SPOTS * PAGE).unwrap();
+        assert_eq!((store.len(), store.is_empty()), (1, false));
         let code = kernel.code_pages(page_size()).unwrap();
         let mut world =
-            World { kernel, keeper, backing, layout, code, translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new(), synced: BTreeSet::new(), bytes, accessed };
+            World { kernel, keeper, backing, layout, code, translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new(), synced: BTreeSet::new(), bytes, store, accessed };
         for at in 0..PROCS {
             let (process, tlb) = world.fresh(at);
             world.processes.push(process);
@@ -172,6 +179,9 @@ impl World {
                 let addr = GuestAddr::new(page * PAGE + 5);
                 let mut one = [0u8];
                 let read = guest_read(&self.kernel, &LinearContents::new(&self.layout, &mut self.bytes), process, addr, &mut one);
+                let mut kept = [0u8];
+                assert_eq!(guest_read(&self.kernel, &self.store, process, addr, &mut kept), read, "二つの置き場で、読めるかが違う");
+                assert_eq!(kept, one, "二つの置き場で、読んだ内容が違う");
                 if let Some(position) = self.tlbs[at].probe(addr, Access::Read) {
                     assert_eq!(read, Ok(()), "表が当たる頁を、基準の経路で読めない");
                     assert_eq!(one[0], self.bytes[usize::try_from(position.get()).unwrap()], "表と基準の経路で、読んだ内容が違う");
@@ -183,6 +193,7 @@ impl World {
                     Some(position) => {
                         let mut dropped = Dropped::default();
                         let written = guest_write_watched(&self.kernel, &mut LinearContents::new(&self.layout, &mut self.bytes), &mut dropped, process, addr, &[value]);
+                        assert_eq!(guest_write(&self.kernel, &mut self.store, process, addr, &[value]), written, "二つの置き場で、書けるかが違う");
                         assert_eq!(written, Ok(()), "表が書き込みで当たる頁へ、基準の経路で書けない");
                         assert_eq!(self.bytes[usize::try_from(position.get()).unwrap()], value, "表と基準の経路で、書いた位置が違う");
                         // 捨てさせたのは、実行できる権限で見せているマッピングのコードだけ。
@@ -194,6 +205,7 @@ impl World {
                     }
                     None => {
                         let written = guest_write(&self.kernel, &mut LinearContents::new(&self.layout, &mut self.bytes), process, addr, &[value]);
+                        assert_eq!(guest_write(&self.kernel, &mut self.store, process, addr, &[value]), written, "二つの置き場で、書けるかが違う");
                         let writable = shown.is_some_and(|info| info.prot().allows(Access::Write) && matches!(info.source(), MapSource::Backing { .. }));
                         match written {
                             Ok(()) => assert!(writable, "書けないはずの頁へ、基準の経路で書けた"),
@@ -503,6 +515,7 @@ fn the_lean_model_of_the_table_moves_like_the_kernel() {
         // 実体を外すと、置いていた位置が返り、線形領域は空になる。
         assert_eq!(world.layout.release(world.backing), Some(LinearOffset::new(0)));
         assert!(world.layout.is_empty() && world.layout.locate(world.backing).is_none());
+        assert!(world.store.retire(world.backing) && !world.store.retire(world.backing) && world.store.is_empty());
         runs += 1;
     }
     // 突き合わせが空回りしていないこと: 全ての種類の結果を通っている。

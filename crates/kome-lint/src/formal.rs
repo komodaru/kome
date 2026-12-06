@@ -4,7 +4,7 @@
 //! (自由な関数)、`ファイル` (モジュール)。道具と証拠は次のどれかで、規則は証拠が実在し、しかもその項目を
 //! 実際に動かすことを確かめる (名前を挙げただけの行は通らない)。
 //!
-//! - `kani` 証明の名前: crates/kome/src/proofs.rs の `#[kani::proof]` の関数。その本体か、本体が呼ぶ同じファイルの
+//! - `kani` 証明の名前: crates/kome/src/proofs.rs と crates/kome-host-std/src/proofs.rs の `#[kani::proof]` の関数。その本体か、本体が呼ぶ同じファイルの
 //!   自由な関数 (辿れる限り) が項目を呼ぶ。
 //! - `tla` モデルの名前: crates/kome/src/conform.rs の `impl Driven for ..` のうち `NAME` がそのモデルのもの。
 //!   tla/expect.tsv にモデルがあり、`conform::<..>()` を呼ぶ試験があり (TLC の状態グラフと実装の遷移の全体を
@@ -35,9 +35,9 @@ use crate::{Repo, Report, contract};
 /// 台帳。
 pub(crate) const FORMAL_TSV: &str = "docs/formal.tsv";
 /// 覆った項目の数。減らさない。覆う項目を増やしたら、ここを上げる。
-pub(crate) const FORMAL_FLOOR: usize = 298;
+pub(crate) const FORMAL_FLOOR: usize = 315;
 /// どの検証も覆っていない項目の数。増やさない。覆ったら、ここを下げる。
-pub(crate) const FORMAL_UNCOVERED: usize = 28;
+pub(crate) const FORMAL_UNCOVERED: usize = 11;
 
 const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
 const CONFORM_RS: &str = "crates/kome/src/conform.rs";
@@ -235,12 +235,12 @@ fn parse(repo: &Repo, path: &str, report: &mut Report) -> Option<syn::File> {
     }
 }
 
-/// 証明・試験の関数を単位とする証拠のファイル。`helpers` の自由な関数も辿る。
-fn fn_source(repo: &Repo, path: &str, mark: &[&str], helpers: &[&str], report: &mut Report) -> Source {
+/// 証明・試験の関数を単位とする証拠のファイル (`paths`)。`helpers` の自由な関数も辿る。
+fn fn_source(repo: &Repo, paths: &[&str], mark: &[&str], helpers: &[&str], report: &mut Report) -> Source {
     let mut source = Source::default();
-    for (at, file) in std::iter::once(path).chain(helpers.iter().copied()).enumerate() {
+    for (at, file) in paths.iter().chain(helpers).copied().enumerate() {
         let Some(parsed) = parse(repo, file, report) else { continue };
-        let unit = |func: &syn::ItemFn| at == 0 && has_attr(&func.attrs, mark);
+        let unit = |func: &syn::ItemFn| at < paths.len() && has_attr(&func.attrs, mark);
         collect_fns(&parsed.items, &unit, &mut source);
         idents_of(parsed.to_token_stream(), &mut source.idents);
     }
@@ -397,11 +397,11 @@ pub(crate) fn formal_cover(repo: &Repo, report: &mut Report) {
         }
     }
     let sources: BTreeMap<&str, Source> = [
-        ("kani", fn_source(repo, PROOFS_RS, &["kani", "proof"], &[], report)),
+        ("kani", fn_source(repo, &[PROOFS_RS, crate::rules::HOST_PROOFS_RS], &["kani", "proof"], &[], report)),
         ("tla", tla_source(repo, report)),
-        ("lean", fn_source(repo, LEAN_RS, &["test"], &[], report)),
-        ("loom", fn_source(repo, LOOM_RS, &["test"], &[SUPPORT_RS], report)),
-        ("shuttle", fn_source(repo, SHUTTLE_RS, &["test"], &[SUPPORT_RS], report)),
+        ("lean", fn_source(repo, &[LEAN_RS], &["test"], &[], report)),
+        ("loom", fn_source(repo, &[LOOM_RS], &["test"], &[SUPPORT_RS], report)),
+        ("shuttle", fn_source(repo, &[SHUTTLE_RS], &["test"], &[SUPPORT_RS], report)),
     ]
     .into_iter()
     .collect();

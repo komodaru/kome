@@ -33,3 +33,6 @@ rebuilding_puts_any_order_into_a_heap	6	小さな上限での証明。前提: �
 every_number_type_gives_back_what_it_was_made_from	-	包む数 (u64・u32・u8) は全ての値、記憶の失敗の種類は三つ全て。前提は無い
 builders_keep_what_they_were_given	-	数は u64・u32 の全ての値、同じ表から出した二つの ID、許可は三つの種類の全ての組。前提は無い
 a_violation_names_its_invariant_and_each_code_once	9	小さな上限での証明。前提: 識別子と説明の比較を 9 回まで展開する (どの識別子も 7 バイト、説明は 6 バイトで、展開の検査が上限の足りることを確かめる)。不変条件の全ての組 (17 × 17)、成り立つかは両方
+the_host_stage_moves_only_forward_and_keeps_its_first_failure	-	閉じる・失敗するの任意の三回の並び、ホストの失敗は六つの種類の全て (kome の失敗は一つで代表する)。前提は無い
+a_lock_state_wakes_sleepers_only_for_a_reason	-	眠っている worker と待つ者の有無は全ての組、前の最も近い期限は無いか u64 の全ての時刻、閉じるかは両方、ホストの失敗は六つの種類の全て。前提: 作ったばかりの Kernel (貸せるスレッドと期限が無い) で、記憶域の確保が成功した場合
+a_manual_clock_reads_its_time_and_never_goes_back	-	作った時刻と下限は u64 の全ての値。前提は無い
