@@ -31,3 +31,4 @@ a_wait_is_decided_by_the_counts_alone	5	小さな上限での証明。前提: �
 a_heap_keeps_its_order_and_every_seat	6	小さな上限での証明。前提: ヒープの順序の列は 4 項目まで (足すと 5)、順位は u8 の全ての値、同じ順位は実行待ちになった順番で順序が付く。その後の一つの変更 (末尾へ足す、順位を変える、外して埋める) の全ての位置。比べ方は lent_before (狭義の全順序は the_lending_order_is_a_strict_total_order が示す。期限の列の (時刻, 登録順) は組の辞書順で、同じ手順を使う)
 rebuilding_puts_any_order_into_a_heap	6	小さな上限での証明。前提: 列は 4 項目まで、順位は u8 の全ての値の任意の並び。比べ方は lent_before
 every_number_type_gives_back_what_it_was_made_from	-	包む数 (u64・u32・u8) は全ての値、記憶の失敗の種類は三つ全て。前提は無い
+builders_keep_what_they_were_given	-	数は u64・u32 の全ての値、同じ表から出した二つの ID、許可は三つの種類の全ての組。前提は無い

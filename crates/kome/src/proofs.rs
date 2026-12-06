@@ -27,6 +27,12 @@ use crate::heap;
 use crate::store::{List, Queue};
 use crate::time::{Duration, Instant, Period};
 use crate::kernel::InstanceId;
+use crate::addr::{Access, Prot};
+use crate::effect::{Completion, CompletionKind};
+use crate::id::{Id, ObjectId};
+use crate::io::IoLinks;
+use crate::ipc::Framing;
+use crate::object::{SignalMode, SignalSpec};
 
 fn any_range() -> GuestRange {
     let range = GuestRange::spanning(GuestAddr::new(kani::any()), GuestAddr::new(kani::any()));
@@ -857,4 +863,39 @@ fn every_number_type_gives_back_what_it_was_made_from() {
     };
     let fault: MemFault = MemFault::new(GuestAddr::new(wide), kind);
     assert!(fault.addr() == GuestAddr::new(wide) && fault.kind() == kind);
+}
+
+/// 組み立てる値 (資源の仕様、通信路の仕様、I/O の繋ぎ先、完了の知らせ、権限) は、渡したものをそのまま返す。
+/// 初めて発行した ID は、発行した実行インスタンスと、0 でない世代と、最初のスロットを持つ。
+#[kani::proof]
+fn builders_keep_what_they_were_given() {
+    let (max, initial, count, len): (u64, u64, u32, u32) = (kani::any(), kani::any(), kani::any(), kani::any());
+    let mode = if kani::any() { SignalMode::Keep } else { SignalMode::Consume };
+    let spec: SignalSpec = SignalSpec::new(mode, max).starting_at(initial);
+    assert!(spec.mode() == mode && spec.max() == max && spec.initial() == initial);
+    let fresh: SignalSpec = SignalSpec::new(mode, max);
+    assert!(fresh.initial() == 0);
+    let messages: ChannelSpec = ChannelSpec::messages(count).each_up_to(len);
+    assert!(messages.framing() == Framing::Messages { count, max_len: len });
+    let stream: ChannelSpec = ChannelSpec::stream(len);
+    assert!(stream.framing() == Framing::Stream { bytes: len });
+    let issuer = InstanceId::new(kani::any());
+    let mut objects: Arena<kind::Object, ()> = Arena::new(issuer, 2);
+    let (Ok(first), Ok(second)) = (objects.insert(()), objects.insert(())) else { return };
+    let first: Id<kind::Object> = first;
+    assert!(first.issuer() == issuer && first.generation() != 0 && first.slot() == 0 && second.slot() == 1);
+    let links: IoLinks = IoLinks::NONE;
+    assert!(links.target().is_none() && links.notify().is_none());
+    let linked: IoLinks = IoLinks::NONE.with_target(first).with_notify(second);
+    assert!(linked.target() == Some(first) && linked.notify() == Some(second));
+    let io = some_io();
+    let outcome = IoOutcome::Done { transferred: kani::any() };
+    let completion: Completion = Completion::new(issuer, CompletionKind::Io { io, outcome });
+    assert!(completion.instance() == issuer && completion.kind() == CompletionKind::Io { io, outcome });
+    let granted: bool = kani::any();
+    for access in [Access::Read, Access::Write, Access::Execute] {
+        let prot: Prot = Prot::NONE.with_if(access, granted);
+        assert!(prot.allows(access) == granted);
+        assert!(prot == if granted { Prot::NONE.with(access) } else { Prot::NONE });
+    }
 }

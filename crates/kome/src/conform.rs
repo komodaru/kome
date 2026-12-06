@@ -1908,7 +1908,9 @@ impl Driven for Mappings {
             Some(MapOp::Protect(first, end, prot)) => [3, *first, *end, u64::from(*prot), 0],
             Some(MapOp::Set(quota)) => [4, u64::from(*quota), 0, 0, 0],
         };
+        let mut generation: MapGen = k.map_generation(p).unwrap();
         for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
+            let before = map_list(&k, p);
             let result = match *op {
                 MapOp::Map(first, end, source, prot) => {
                     let source = match source {
@@ -1934,8 +1936,14 @@ impl Driven for Mappings {
                 return None;
             }
             assert_eq!(drain(&mut k), [], "スレッドの無いプロセスのマッピングの操作は Effect を出さない");
+            // アドレス空間の世代は減らず、マッピングの列が変われば進む。
+            let now: MapGen = k.map_generation(p).unwrap();
+            let after = map_list(&k, p);
+            assert!(now.get() >= generation.get() && (before == after || now.get() > generation.get()), "マッピングの列が変わったのに世代が進まない: {op:?}");
+            generation = now;
         }
         audited(&k);
+        mapping_queries(&k, p, backing);
         let space = &k.processes.get(p).unwrap().space;
         let maps: Vec<String> = space
             .maps
@@ -1959,6 +1967,63 @@ impl Driven for Mappings {
             format!("done = <<{}>>", done.map(|value| value.to_string()).join(", ")),
         ]))
     }
+}
+
+/// プロセスのマッピングの列を (先頭, 末尾, 許可, 元) の組で写す。操作の前後で世代が進んだかを比べるのに使う。
+fn map_list(k: &Kernel, p: ProcessId) -> Vec<(u64, u64, Prot, MapSource)> {
+    k.processes.get(p).unwrap().space.maps.iter().map(|m| (m.start, m.last, m.prot, m.source)).collect()
+}
+
+/// マッピングの公開の照会 (next_mapping・mapping_at・translate・mapped_bytes・find_free・backing_len・backing_holds・
+/// executable_views) が、プロセスのマッピングの列 (モデルの maps に写すもの) から一つずつ数え直した答えと同じ。
+fn mapping_queries(k: &Kernel, p: ProcessId, backing: BackingId) {
+    let maps: Vec<(GuestRange, Prot, MapSource)> = k.processes.get(p).unwrap().space.maps.iter().map(|m| (page_range(m.start / PAGE, m.last / PAGE), m.prot, m.source)).collect();
+    // 列を先頭から辿る。
+    let mut listed = Vec::new();
+    let mut from = GuestAddr::new(0);
+    while let Some(info) = k.next_mapping(p, from).unwrap() {
+        let info: MappingInfo = info;
+        listed.push((info.range(), info.prot(), info.source()));
+        let Some(next) = info.range().last().get().checked_add(1) else { break };
+        from = GuestAddr::new(next);
+    }
+    assert_eq!(listed, maps, "next_mapping で辿った列が、マッピングの列と違う");
+    let containing = |page: u64| maps.iter().copied().find(|(range, _, _)| range.contains(page_range(page, page).start()));
+    let mut backed = 0u64;
+    for (range, _, source) in &maps {
+        if matches!(source, MapSource::Backing { .. }) {
+            backed = backed.checked_add(range.byte_len().unwrap()).unwrap();
+        }
+    }
+    assert_eq!(k.mapped_bytes(p), Ok(backed));
+    for page in 0..MAP_PAGES {
+        let at = page_range(page, page).start();
+        let found = k.mapping_at(p, at).unwrap().map(|info: MappingInfo| (info.range(), info.prot(), info.source()));
+        assert_eq!(found, containing(page), "mapping_at が頁 {page} を含むマッピングを返さない");
+        let one = GuestRange::new(at, PAGE).unwrap();
+        let translated: Result<Span, MemFault> = k.translate(p, one, Access::Read).unwrap();
+        match (containing(page), translated) {
+            (None, Err(fault)) => assert_eq!((fault.addr(), fault.kind()), (at, MemFaultKind::Unmapped)),
+            (Some((_, _, MapSource::Reserved)), Err(fault)) => assert_eq!((fault.addr(), fault.kind()), (at, MemFaultKind::Reserved)),
+            (Some((range, prot, MapSource::Backing { backing: from, offset })), Ok(span)) => {
+                assert!(prot.allows(Access::Read));
+                let span: Span = span;
+                let within = at.get().checked_sub(range.start().get()).unwrap();
+                assert_eq!((span.backing(), span.offset(), span.bytes()), (from, BackingOffset::new(offset.get().checked_add(within).unwrap()), PAGE));
+            }
+            (expected, got) => panic!("頁 {page} の translate が {got:?} (マッピングは {expected:?})"),
+        }
+    }
+    // 最も低い空きの頁。
+    let whole = page_range(0, MAP_PAGES - 1);
+    let lowest = (0..MAP_PAGES).find(|page| containing(*page).is_none()).map(|page| page_range(page, page).start());
+    assert_eq!(k.find_free(p, PAGE, PageSize::new(PAGE).unwrap(), whole), Ok(lowest));
+    assert_eq!(k.backing_len(p, backing), Ok((MAP_PAGES + 1) * PAGE));
+    assert_eq!(k.backing_holds(p, backing), Ok(1), "マッピングは保持の数を変えない");
+    // この筋書きの権限は実行を許さないので、実体のどこにも実行できる見え方は無い。
+    let mut views = 0u32;
+    k.executable_views(backing, BackingOffset::new(0), (MAP_PAGES + 1) * PAGE, |_, _| views = views.checked_add(1).unwrap()).unwrap();
+    assert_eq!(views, 0);
 }
 
 /// tla/Mappings.tla の状態と遷移は、`Kernel` のマッピングの数と割り当ての動きそのものである (自前レビュー 282563c §R8)。

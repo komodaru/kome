@@ -99,9 +99,10 @@ proofs = [
     "a_removed_id_never_resolves_again",
     "an_exhausted_slot_is_retired",
     "an_id_from_another_issuer_never_resolves",
+    "builders_keep_what_they_were_given",
 ]
 models = []
-proved = "表を使う小さな上限での証明。前提: 表の上限は 1、記憶域の確保が成功した場合、作成・削除・再作成が 1 回ずつ。その中で、最初の世代と実行インスタンスの識別は全ての値。複数のスロットを持つ表と長い操作の列は示していない (試験と決定的シミュレーションが見る)。"
+proved = "表を使う小さな上限での証明。前提: 表の上限は 1、記憶域の確保が成功した場合、作成・削除・再作成が 1 回ずつ。その中で、最初の世代と実行インスタンスの識別は全ての値。複数のスロットを持つ表と長い操作の列は示していない (試験と決定的シミュレーションが見る)。ID が発行元・世代・スロットを作った値のまま返すこと、仕様を組み立てる型 (SignalSpec、ChannelSpec、IoLinks、Completion、Prot) が渡された値をそのまま返すことは、全ての値について示す (builders_keep_what_they_were_given)。"
 scope = "スロットごとの世代と発行元で見分ける。世代を使い切ったスロットは二度と使わない。復元した状態は、写しの時点までの ID を引き継ぐ。実行インスタンスの識別が一意であることは実行統括 (kome の外) が守る。ゲストに見せるハンドルの番号は Personality が持ち、ここには含まない。"
 
 [[invariant]]
