@@ -57,3 +57,4 @@ place	crates/kome/src/heap.rs	a_heap_keeps_its_order_and_every_seat
 rebuild	crates/kome/src/heap.rs	rebuilding_puts_any_order_into_a_heap
 sink	crates/kome/src/heap.rs	a_heap_keeps_its_order_and_every_seat
 stop_allowed	crates/kome/src/sched.rs	a_stop_reason_is_accepted_only_when_it_fits
+take_permit	crates/kome-trace/src/words.rs	a_held_permit_is_taken_once_from_its_place_only

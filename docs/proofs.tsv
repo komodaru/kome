@@ -36,3 +36,4 @@ a_violation_names_its_invariant_and_each_code_once	9	小さな上限での証明
 the_host_stage_moves_only_forward_and_keeps_its_first_failure	-	閉じる・失敗するの任意の三回の並び、ホストの失敗は六つの種類の全て (kome の失敗は一つで代表する)。前提は無い
 a_lock_state_wakes_sleepers_only_for_a_reason	-	眠っている worker と待つ者の有無は全ての組、前の最も近い期限は無いか u64 の全ての時刻、閉じるかは両方、ホストの失敗は六つの種類の全て。前提: 作ったばかりの Kernel (貸せるスレッドと期限が無い) で、記憶域の確保が成功した場合
 a_manual_clock_reads_its_time_and_never_goes_back	-	作った時刻と下限は u64 の全ての値。前提は無い
+a_held_permit_is_taken_once_from_its_place_only	-	三つの位置の中身 (u8 で代表) と、名指しの有無と位置 (usize の全ての値) は全ての組。前提は無い

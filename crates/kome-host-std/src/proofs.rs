@@ -106,7 +106,7 @@ fn a_lock_state_wakes_sleepers_only_for_a_reason() {
 #[kani::proof]
 fn a_manual_clock_reads_its_time_and_never_goes_back() {
     let start: u64 = kani::any();
-    let clock = Clock::manual(Instant::from_nanos(start));
+    let clock: Clock = Clock::manual(Instant::from_nanos(start));
     assert!(clock.now() == Instant::from_nanos(start));
     let floor: u64 = kani::any();
     let reached = clock.at_least(Instant::from_nanos(floor));

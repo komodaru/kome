@@ -24,8 +24,10 @@ const SIM_RS: &str = "crates/kome-testkit/src/sim.rs";
 const MEMORY_MD: &str = "docs/memory.md";
 const ARCHITECTURE_MD: &str = "docs/architecture.md";
 const PROOFS_TSV: &str = "docs/proofs.tsv";
-/// 参照ホストの Kani の証明。
-pub(crate) const HOST_PROOFS_RS: &str = "crates/kome-host-std/src/proofs.rs";
+/// 参照ホストと、記録と再生の Kani の証明。kome の不変条件ではないので、台帳ではなく、その crate の関数の
+/// 契約 (@kani) が挙げる。組は (証明のファイル、契約を探す置き場)。
+pub(crate) const OTHER_PROOFS: [(&str, &str); 2] =
+    [("crates/kome-host-std/src/proofs.rs", "crates/kome-host-std/src"), ("crates/kome-trace/src/proofs.rs", "crates/kome-trace/src")];
 const LEDGER: &str = "docs/invariants.toml";
 const CI: &str = ".github/workflows/ci.yml";
 const EXPECT: &str = "tla/expect.tsv";
@@ -143,7 +145,7 @@ const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
 /// 書き換えるメソッド (`&mut self`) の全てを Kani の集合に入れる型。席の勘定と Effect のキュー (台帳 FX-1)。
 const KANI_OWNERS: [&str; 2] = ["Seats", "Effects"];
 /// Kani の集合の大きさの下限。集合から関数を外すには、この値を下げる変更が要る (黙って外せない)。
-const KANI_SET_FLOOR: usize = 56;
+const KANI_SET_FLOOR: usize = 57;
 const WORDS: &str = "crates/kome-lint/src/escape-words.txt";
 
 /// すべての規則。
@@ -1398,7 +1400,7 @@ pub const RULES: &[Rule] = &[
         about: "Kani が確かめる関数の集合 (契約に @kani を持つ関数) は docs/kani-set.tsv とちょうど同じで、減らさず、席の勘定と Effect のキューの書き換えるメソッドは全て入る",
         check: kani_set,
         keeps: &[
-            Keep { path: "scripts/ci/kani.sh", needle: "proof_files=(\"kome crates/kome/src/proofs.rs\" \"kome-host-std crates/kome-host-std/src/proofs.rs\")", why: "kani.sh が kome と参照ホストの proofs.rs の全ての証明を動かす (集合の関数が挙げる証明は全て動く)", broken: "proof_files=(\"kome /dev/null\")" },
+            Keep { path: "scripts/ci/kani.sh", needle: "proof_files=(\"kome crates/kome/src/proofs.rs\" \"kome-host-std crates/kome-host-std/src/proofs.rs\" \"kome-trace crates/kome-trace/src/proofs.rs\")", why: "kani.sh が kome・参照ホスト・記録と再生の proofs.rs の全ての証明を動かす (集合の関数が挙げる証明は全て動く)", broken: "proof_files=(\"kome /dev/null\")" },
             Keep { path: "scripts/ci/kani.sh", needle: "mapfile -t found < <(grep -A3 '^#\\[kani::proof\\]' \"$file\"", why: "kani.sh が証明のファイルの全ての証明を数える", broken: "mapfile -t found < <(grep -A3 '^#\\[kani::proof\\]' /dev/null" },
         ],
         breaks: &[
@@ -2946,7 +2948,7 @@ fn ledger(repo: &Repo, report: &mut Report) {
     let expect = expectations(repo);
     let mut unwinds: Vec<(String, String)> = Vec::new();
     let mut pending: Option<String> = None;
-    for line in repo.text(proofs_rs).lines().chain(repo.text(HOST_PROOFS_RS).lines()) {
+    for line in std::iter::once(proofs_rs).chain(OTHER_PROOFS.map(|(path, _)| path)).flat_map(|path| repo.text(path).lines()) {
         if line == "#[kani::proof]" {
             pending = Some("-".to_owned());
         } else if let Some(count) = line.strip_prefix("#[kani::unwind(").and_then(|rest| rest.strip_suffix(")]")) {
@@ -3043,13 +3045,14 @@ fn ledger(repo: &Repo, report: &mut Report) {
             report.add_at(repo, proofs_rs, &format!("fn {name}("), format!("証明 {name} が台帳のどの不変条件にも載っていない"));
         }
     }
-    // 参照ホストの証明は kome の不変条件ではないので、台帳ではなく、ホストの関数の契約 (@kani) が挙げる。
-    let host_proofs: Vec<(String, Vec<String>)> =
-        scanned(report, HOST_PROOFS_RS, repo.text(HOST_PROOFS_RS), false).map(|found| found.fns).unwrap_or_default();
-    for (name, attrs) in &host_proofs {
-        let cited = repo.under("crates/kome-host-std/src", ".rs").any(|(path, text)| path != HOST_PROOFS_RS && text.contains(&format!("@kani({name})")));
-        if attrs.iter().any(|attr| attr == "kani::proof") && !cited {
-            report.add_at(repo, HOST_PROOFS_RS, &format!("fn {name}("), format!("証明 {name} をホストのどの関数の契約 (@kani) も挙げていない"));
+    // 参照ホストと記録と再生の証明は kome の不変条件ではないので、台帳ではなく、その crate の関数の契約 (@kani) が挙げる。
+    for (file, home) in OTHER_PROOFS {
+        let found: Vec<(String, Vec<String>)> = scanned(report, file, repo.text(file), false).map(|found| found.fns).unwrap_or_default();
+        for (name, attrs) in &found {
+            let cited = repo.under(home, ".rs").any(|(path, text)| path != file && text.contains(&format!("@kani({name})")));
+            if attrs.iter().any(|attr| attr == "kani::proof") && !cited {
+                report.add_at(repo, file, &format!("fn {name}("), format!("証明 {name} を {home} のどの関数の契約 (@kani) も挙げていない"));
+            }
         }
     }
     // 証明ごとの検証条件と範囲 (docs/proofs.tsv)。ループ展開の上限は proofs.rs の属性と同じ値を書く。
@@ -4893,8 +4896,8 @@ fn kani_set(repo: &Repo, report: &mut Report) {
             Some((name, path, proofs.split(',').map(str::trim).filter(|proof| !proof.is_empty()).map(str::to_owned).collect()))
         })
         .collect();
-    let harnesses: Vec<(String, Vec<String>)> = [PROOFS_RS, HOST_PROOFS_RS]
-        .into_iter()
+    let harnesses: Vec<(String, Vec<String>)> = std::iter::once(PROOFS_RS)
+        .chain(OTHER_PROOFS.map(|(path, _)| path))
         .flat_map(|path| scanned(report, path, repo.text(path), false).map(|found| found.fns).unwrap_or_default())
         .collect();
     let proven = |proof: &str| harnesses.iter().any(|(found, attrs)| found == proof && attrs.iter().any(|attr| attr == "kani::proof"));
@@ -4909,7 +4912,7 @@ fn kani_set(repo: &Repo, report: &mut Report) {
         }
         for proof in proofs {
             if !proven(proof) {
-                report.add_at(repo, KANI_SET, name, format!("{name} が挙げる証明 {proof} が {PROOFS_RS} にも {HOST_PROOFS_RS} にも無い"));
+                report.add_at(repo, KANI_SET, name, format!("{name} が挙げる証明 {proof} が {PROOFS_RS} にも {OTHER_PROOFS:?} の証明のファイルにも無い"));
             }
         }
     }

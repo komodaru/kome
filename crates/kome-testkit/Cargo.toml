@@ -14,6 +14,8 @@ kome = { path = "../kome" }
 kome-host-std = { path = "../kome-host-std" }
 
 [dev-dependencies]
+# Lean の突き合わせで、同じ操作の列を記録して再生する。
+kome-trace = { path = "../kome-trace" }
 proptest = "1.12"
 
 [lints]

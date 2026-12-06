@@ -549,9 +549,9 @@ impl<'a> Words<'a> {
 /// # 契約
 /// - 前: なし
 /// - 拒む: `at` が無いか、その位置に実行権を持っていなければ `None` で、何も変えない @test(a_missing_permit_leaves_the_held_permits_as_they_were)
-/// - 後: その位置の実行権を返し、位置を空ける @test(every_operation_is_recorded_and_replayed)
+/// - 後: その位置の実行権を返し、位置を空ける @test(every_operation_is_recorded_and_replayed) @kani(a_held_permit_is_taken_once_from_its_place_only)
 /// - 変える: held
-fn take_permit(held: &mut [Option<RunPermit>], at: Option<usize>) -> Option<RunPermit> {
+pub(crate) fn take_permit<T>(held: &mut [Option<T>], at: Option<usize>) -> Option<T> {
     at.and_then(|at| held.get_mut(at)).and_then(Option::take)
 }
 

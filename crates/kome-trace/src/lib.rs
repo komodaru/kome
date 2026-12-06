@@ -30,6 +30,8 @@
 //! 入力の行は、適用する前に書く。適用の途中で落ちた記録は、返答の無い入力の行で終わり、
 //! [`replay`] はその入力を適用した結果を [`Replayed::unanswered`] で返す。
 
+#[cfg(kani)]
+mod proofs;
 mod words;
 
 use std::collections::BTreeMap;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Kani の証明を一つずつ動かす (並べて動かすとメモリが足りなくなる)。
 #
-# crates/kome/src/proofs.rs と crates/kome-host-std/src/proofs.rs の #[kani::proof] を全て数え、どれも成功したことを確かめる。
+# crates/kome/src/proofs.rs・crates/kome-host-std/src/proofs.rs・crates/kome-trace/src/proofs.rs の #[kani::proof] を全て数え、どれも成功したことを確かめる。
 # 一つも動かなければ失敗する。成功した証明には、docs/proofs.tsv の検証条件と範囲を付けて出す。
 # 範囲の書かれていない証明は、成功しても合格にしない。
 set -euo pipefail
@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 # 証明を持つ crate と、その証明のファイル。
-proof_files=("kome crates/kome/src/proofs.rs" "kome-host-std crates/kome-host-std/src/proofs.rs")
+proof_files=("kome crates/kome/src/proofs.rs" "kome-host-std crates/kome-host-std/src/proofs.rs" "kome-trace crates/kome-trace/src/proofs.rs")
 harnesses=()
 for entry in "${proof_files[@]}"; do
     read -r crate file <<<"$entry"

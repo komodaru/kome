@@ -23,7 +23,9 @@ use kome::{
     ProcessId, Prot, Refusal, SoftTlb, SpaceObserver, Synced, TlbEntry, TlbWord, Translator, guest_read, guest_write, guest_write_watched,
     map_observed, protect_observed, unmap_observed,
 };
+use kome::{Input, Reply};
 use kome_host_std::FlatStore;
+use kome_trace::{Recording, Sealer, contents, replay};
 use kome_testkit::noise;
 
 const PAGE: u64 = 0x1000;
@@ -96,6 +98,8 @@ struct World {
     store: FlatStore,
     /// 基準の経路で読み書きした数と、コードを捨てさせた数 (空回りしていないことを見る)。
     accessed: [u64; 3],
+    /// 同じ操作を、`Kernel` の入力 ([`Input`]) として記録する。最後に再生して、同じ状態へ着くことを確かめる。
+    recording: Recording,
 }
 
 fn page_size() -> PageSize {
@@ -109,9 +113,12 @@ fn pages(first: u64, count: u64) -> GuestRange {
 impl World {
     fn new() -> World {
         let (mut kernel, _) = Kernel::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
+        let (mut recording, _) = Recording::new(InstanceId::new(1), Limits::DEFAULT).unwrap();
         // 実体は、終了しないプロセスが作って持ち続ける。
-        let (keeper, _) = kernel.create_process(AddrWidth::Bits32, page_size()).unwrap();
+        let (keeper, exited) = kernel.create_process(AddrWidth::Bits32, page_size()).unwrap();
+        assert_eq!(recording.apply(Input::CreateProcess(AddrWidth::Bits32, page_size())), Ok(Reply::Process(keeper, exited)));
         let backing = kernel.create_backing(keeper, SPOTS * PAGE).unwrap();
+        assert_eq!(recording.apply(Input::CreateBacking(keeper, SPOTS * PAGE)), Ok(Reply::Backing(backing)));
         let mut layout: LinearLayout = LinearLayout::new(SPOTS * PAGE, page_size());
         assert!(layout.is_empty());
         let placed = layout.place(backing, SPOTS * PAGE).unwrap();
@@ -127,8 +134,9 @@ impl World {
         store.create(backing, SPOTS * PAGE).unwrap();
         assert_eq!((store.len(), store.is_empty()), (1, false));
         let code = kernel.code_pages(page_size()).unwrap();
+        assert!(matches!(recording.apply(Input::CodePages(page_size())), Ok(Reply::CodePages(_))));
         let mut world =
-            World { kernel, keeper, backing, layout, code, translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new(), synced: BTreeSet::new(), bytes, store, accessed };
+            World { kernel, keeper, backing, layout, code, translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new(), synced: BTreeSet::new(), bytes, store, accessed, recording };
         for at in 0..PROCS {
             let (process, tlb) = world.fresh(at);
             world.processes.push(process);
@@ -139,8 +147,10 @@ impl World {
 
     /// `at` 番めの新しいプロセスと、その表。
     fn fresh(&mut self, at: usize) -> (ProcessId, SoftTlb<u32>) {
-        let (process, _) = self.kernel.create_process(AddrWidth::Bits32, page_size()).unwrap();
+        let (process, exited) = self.kernel.create_process(AddrWidth::Bits32, page_size()).unwrap();
+        self.recorded(Input::CreateProcess(AddrWidth::Bits32, page_size()), Ok(Reply::Process(process, exited)));
         self.kernel.retain_backing(process, self.backing).unwrap();
+        self.recorded(Input::RetainBacking(process, self.backing), Ok(Reply::Done));
         let table = if at == WIDE { PageSize::new(2 * PAGE).unwrap() } else { page_size() };
         (process, SoftTlb::new(process, table, SLOTS).unwrap())
     }
@@ -222,6 +232,31 @@ impl World {
         }
     }
 
+    /// 同じ入力を記録にも適用し、返答が実装の側の結果と同じであることを確かめる。
+    fn recorded(&mut self, input: Input<'_>, expected: Result<Reply, Error>) {
+        let shown = format!("{input:?}");
+        let recording: &mut Recording = &mut self.recording;
+        assert_eq!(recording.apply(input), expected, "記録した {shown} の返答が、実装の側と違う");
+    }
+
+    /// 記録を取り出して再生すると、実装の側と同じ状態へ着く。照合値は、記録の内容だけから作り直せる。
+    fn replays(&mut self) {
+        let text = self.recording.take_text();
+        let lines = contents(&text).unwrap();
+        let mut sealer: Sealer = Sealer::default();
+        for line in &lines {
+            sealer.line(line);
+        }
+        assert_eq!(sealer.take(), text, "記録の内容から作り直した照合値が、記録と違う");
+        let replayed = replay(&text).unwrap();
+        assert!(replayed.unanswered.is_none() && replayed.steps > 0);
+        let reached = self.kernel.snapshot().unwrap();
+        for kernel in [&replayed.kernel, self.recording.kernel()] {
+            let moved: Vec<&str> = kernel.changed_fields(&reached).iter().filter(|(_, changed)| *changed).map(|(name, _)| *name).collect();
+            assert!(moved.is_empty(), "記録を再生した状態が、実装の側と違う: {moved:?}");
+        }
+    }
+
     /// 照会を、操作の前に覚えたものと比べるための写し。
     fn seen(&self) -> Seen {
         Seen { entries: self.tlbs.iter().map(|tlb| tlb.entries().to_vec()).collect(), edits: self.tlbs.iter().map(SoftTlb::edits).collect(), changes: self.code.changes() }
@@ -286,7 +321,10 @@ impl World {
             Op::Map { p, first, count, spot, prot: (r, w, x) } => {
                 let source = MapSource::Backing { backing: self.backing, offset: BackingOffset::new(spot * PAGE) };
                 let process = self.processes[p];
-                match self.observed(p, pages(first, count), |kernel, told| map_observed(kernel, told, process, pages(first, count), source, Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x))) {
+                let prot = Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x);
+                let done = self.observed(p, pages(first, count), |kernel, told| map_observed(kernel, told, process, pages(first, count), source, prot));
+                self.recorded(Input::Map(process, pages(first, count), source, prot), done.map(Reply::Generation));
+                match done {
                     Ok(_) => "mapped".to_owned(),
                     Err(Error::Refused(Refusal::Overlap)) => "overlap".to_owned(),
                     Err(other) => panic!("map が {other:?}"),
@@ -294,12 +332,17 @@ impl World {
             }
             Op::Unmap { p, first, count } => {
                 let process = self.processes[p];
-                self.observed(p, pages(first, count), |kernel, told| unmap_observed(kernel, told, process, pages(first, count))).unwrap();
+                let removed = self.observed(p, pages(first, count), |kernel, told| unmap_observed(kernel, told, process, pages(first, count)));
+                self.recorded(Input::Unmap(process, pages(first, count)), removed.map(Reply::Count));
+                removed.unwrap();
                 "done".to_owned()
             }
             Op::Protect { p, first, count, prot: (r, w, x) } => {
                 let process = self.processes[p];
-                match self.observed(p, pages(first, count), |kernel, told| protect_observed(kernel, told, process, pages(first, count), Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x))) {
+                let prot = Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x);
+                let done = self.observed(p, pages(first, count), |kernel, told| protect_observed(kernel, told, process, pages(first, count), prot));
+                self.recorded(Input::Protect(process, pages(first, count), prot), done.map(Reply::Generation));
+                match done {
                     Ok(_) => "protected".to_owned(),
                     Err(Error::Refused(Refusal::NotMapped | Refusal::NotBacked)) => "uncovered".to_owned(),
                     Err(other) => panic!("protect が {other:?}"),
@@ -356,6 +399,7 @@ impl World {
             }
             Op::ReplaceCode => {
                 self.code = self.kernel.code_pages(page_size()).unwrap();
+                assert!(matches!(self.recording.apply(Input::CodePages(page_size())), Ok(Reply::CodePages(_))));
                 self.translated.clear();
                 "done".to_owned()
             }
@@ -375,7 +419,15 @@ impl World {
                 // プロセスを終了させ、同じ番号に新しいプロセスを置く。
                 let old = self.processes[p];
                 self.kernel.exit_process(old, ExitCode::new(0)).unwrap();
-                while self.kernel.poll_effect().is_some() {}
+                self.recorded(Input::ExitProcess(old, ExitCode::new(0)), Ok(Reply::Done));
+                loop {
+                    let effect = self.kernel.poll_effect();
+                    let none = effect.is_none();
+                    self.recorded(Input::PollEffect, Ok(Reply::Effect(effect)));
+                    if none {
+                        break;
+                    }
+                }
                 Tables(&mut self.tlbs).cleared(old);
                 let (process, tlb) = self.fresh(p);
                 self.processes[p] = process;
@@ -508,6 +560,7 @@ fn the_lean_model_of_the_table_moves_like_the_kernel() {
             steps += 1;
         }
         keeper_lives(&world);
+        world.replays();
         synced.extend(world.synced.iter().cloned());
         for (total, more) in accessed.iter_mut().zip(world.accessed) {
             *total += more;

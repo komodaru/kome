@@ -4,7 +4,7 @@
 //! (自由な関数)、`ファイル` (モジュール)。道具と証拠は次のどれかで、規則は証拠が実在し、しかもその項目を
 //! 実際に動かすことを確かめる (名前を挙げただけの行は通らない)。
 //!
-//! - `kani` 証明の名前: crates/kome/src/proofs.rs と crates/kome-host-std/src/proofs.rs の `#[kani::proof]` の関数。その本体か、本体が呼ぶ同じファイルの
+//! - `kani` 証明の名前: crates/kome/src/proofs.rs・crates/kome-host-std/src/proofs.rs・crates/kome-trace/src/proofs.rs の `#[kani::proof]` の関数。その本体か、本体が呼ぶ同じファイルの
 //!   自由な関数 (辿れる限り) が項目を呼ぶ。
 //! - `tla` モデルの名前: crates/kome/src/conform.rs の `impl Driven for ..` のうち `NAME` がそのモデルのもの。
 //!   tla/expect.tsv にモデルがあり、`conform::<..>()` を呼ぶ試験があり (TLC の状態グラフと実装の遷移の全体を
@@ -35,9 +35,9 @@ use crate::{Repo, Report, contract};
 /// 台帳。
 pub(crate) const FORMAL_TSV: &str = "docs/formal.tsv";
 /// 覆った項目の数。減らさない。覆う項目を増やしたら、ここを上げる。
-pub(crate) const FORMAL_FLOOR: usize = 315;
+pub(crate) const FORMAL_FLOOR: usize = 326;
 /// どの検証も覆っていない項目の数。増やさない。覆ったら、ここを下げる。
-pub(crate) const FORMAL_UNCOVERED: usize = 11;
+pub(crate) const FORMAL_UNCOVERED: usize = 0;
 
 const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
 const CONFORM_RS: &str = "crates/kome/src/conform.rs";
@@ -397,7 +397,7 @@ pub(crate) fn formal_cover(repo: &Repo, report: &mut Report) {
         }
     }
     let sources: BTreeMap<&str, Source> = [
-        ("kani", fn_source(repo, &[PROOFS_RS, crate::rules::HOST_PROOFS_RS], &["kani", "proof"], &[], report)),
+        ("kani", fn_source(repo, &[PROOFS_RS, crate::rules::OTHER_PROOFS[0].0, crate::rules::OTHER_PROOFS[1].0], &["kani", "proof"], &[], report)),
         ("tla", tla_source(repo, report)),
         ("lean", fn_source(repo, &[LEAN_RS], &["test"], &[], report)),
         ("loom", fn_source(repo, &[LOOM_RS], &["test"], &[SUPPORT_RS], report)),
