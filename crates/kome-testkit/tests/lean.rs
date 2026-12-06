@@ -19,8 +19,9 @@ use std::process::Command;
 
 use kome::{
     Access, AddrWidth, BackingId, BackingOffset, BackingPage, CodePages, Error, ExitCode, GuestAddr, GuestRange, InstanceId, Kernel, Limits,
-    LinearLayout, MapChange, MapGen, MapSource, NotFast, PageSize, ProcessId, Prot, Refusal, SoftTlb, SpaceObserver, Translator, map_observed,
-    protect_observed, unmap_observed,
+    AccessError, Both, CodeCache, CodeWatch, LinearContents, LinearLayout, LinearOffset, MapChange, MapGen, MapSource, MemFault, NotFast, PageSize,
+    ProcessId, Prot, Refusal, SoftTlb, SpaceObserver, Synced, TlbEntry, TlbWord, Translator, guest_read, guest_write, guest_write_watched,
+    map_observed, protect_observed, unmap_observed,
 };
 use kome_testkit::noise;
 
@@ -53,6 +54,29 @@ impl SpaceObserver for Tables<'_> {
     }
 }
 
+/// 知らされた変更を覚える受け取り手。
+struct Told(Vec<(ProcessId, MapChange)>);
+
+impl SpaceObserver for Told {
+    fn changed(&mut self, process: ProcessId, _generation: MapGen, change: MapChange) {
+        self.0.push((process, change));
+    }
+
+    fn cleared(&mut self, _process: ProcessId) {}
+}
+
+/// 捨てさせられたコードの範囲を覚えるもの。
+#[derive(Default)]
+struct Dropped(Vec<(ProcessId, GuestRange)>);
+
+impl CodeCache for Dropped {
+    fn invalidate(&mut self, process: ProcessId, range: GuestRange) {
+        self.0.push((process, range));
+    }
+
+    fn forget(&mut self, _process: ProcessId) {}
+}
+
 /// 実装の側の世界。プロセスは番号で呼び、実体は一つ (その頁の番号が、モデルの `spot`)。
 struct World {
     kernel: Kernel,
@@ -63,6 +87,12 @@ struct World {
     translated: BTreeMap<u64, BackingPage>,
     processes: Vec<ProcessId>,
     tlbs: Vec<SoftTlb<u32>>,
+    /// 合わせた結果の種類 (突き合わせが空回りしていないことを見る)。
+    synced: BTreeSet<String>,
+    /// 線形領域の内容 (基準の経路で読み書きする)。
+    bytes: Vec<u8>,
+    /// 基準の経路で読み書きした数と、コードを捨てさせた数 (空回りしていないことを見る)。
+    accessed: [u64; 3],
 }
 
 fn page_size() -> PageSize {
@@ -79,11 +109,19 @@ impl World {
         // 実体は、終了しないプロセスが作って持ち続ける。
         let (keeper, _) = kernel.create_process(AddrWidth::Bits32, page_size()).unwrap();
         let backing = kernel.create_backing(keeper, SPOTS * PAGE).unwrap();
-        let mut layout = LinearLayout::new(SPOTS * PAGE, page_size());
-        layout.place(backing, SPOTS * PAGE).unwrap();
+        let mut layout: LinearLayout = LinearLayout::new(SPOTS * PAGE, page_size());
+        assert!(layout.is_empty());
+        let placed = layout.place(backing, SPOTS * PAGE).unwrap();
+        assert_eq!((layout.capacity(), layout.len(), layout.is_empty()), (SPOTS * PAGE, 1, false));
+        assert_eq!(layout.locate(backing), Some((placed, SPOTS * PAGE)), "置いた実体の位置と長さが返らない");
+        // 線形領域の上の実体の中身は、零にすると実体の範囲の全てが 0 になる。
+        let mut bytes = vec![0xA5u8; usize::try_from(layout.capacity()).unwrap()];
+        LinearContents::new(&layout, &mut bytes).zero(backing).unwrap();
+        assert!(bytes.iter().all(|byte| *byte == 0), "実体を零にしても 0 でないバイトが残る");
+        let accessed = [0; 3];
         let code = kernel.code_pages(page_size()).unwrap();
         let mut world =
-            World { kernel, keeper, backing, layout, code, translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new() };
+            World { kernel, keeper, backing, layout, code, translated: BTreeMap::new(), processes: Vec::new(), tlbs: Vec::new(), synced: BTreeSet::new(), bytes, accessed };
         for at in 0..PROCS {
             let (process, tlb) = world.fresh(at);
             world.processes.push(process);
@@ -98,6 +136,124 @@ impl World {
         self.kernel.retain_backing(process, self.backing).unwrap();
         let table = if at == WIDE { PageSize::new(2 * PAGE).unwrap() } else { page_size() };
         (process, SoftTlb::new(process, table, SLOTS).unwrap())
+    }
+
+    /// 表と、変更を覚える受け取り手と、コードを捨てさせる受け取り手 (`Both` で一つにする) へ知らせながら `act` を行う。
+    /// プロセス `p` の範囲 `range` の変更を高々一度知らせ、コードを捨てさせるのは外す変更と権限の変更だけで、
+    /// その範囲を捨てさせる。
+    fn observed<T>(&mut self, p: usize, range: GuestRange, act: impl FnOnce(&mut Kernel, &mut dyn SpaceObserver) -> T) -> T {
+        let mut told = Told(Vec::new());
+        let mut watch = CodeWatch::new(Dropped::default());
+        let out = {
+            let mut both = Both::new(Tables(&mut self.tlbs), Both::new(&mut told, &mut watch));
+            act(&mut self.kernel, &mut both)
+        };
+        assert!(told.0.len() <= 1, "一つの操作で二度知らせた: {:?}", told.0);
+        let mut expected = Vec::new();
+        for (process, change) in &told.0 {
+            let change: &MapChange = change;
+            assert_eq!((*process, change.range()), (self.processes[p], range), "知らせた変更の範囲が、操作の範囲と違う");
+            assert_eq!(change.invalidates_code(), !matches!(change, MapChange::Mapped { .. }), "コードを捨てるのは、外す変更と権限の変更だけ");
+            if change.invalidates_code() {
+                expected.push((*process, change.range()));
+            }
+        }
+        assert_eq!(watch.cache().0, expected, "コードを捨てさせた範囲が、知らせた変更と違う");
+        out
+    }
+
+    /// 基準の経路 (guest_read・guest_write・guest_write_watched) が、表と同じ答えを出す。表が当たる頁は基準の経路でも
+    /// 読み書きでき、同じ位置へ届く。当たらない頁への書き込みは、許すマッピングがあるときだけ成功する。
+    /// 書いた実体を実行できる権限で見せているマッピングがあれば、そのコードを捨てさせる。
+    fn reference_path(&mut self, step: usize) {
+        for at in 0..self.tlbs.len() {
+            let process = self.processes[at];
+            for page in 0..PAGES {
+                let addr = GuestAddr::new(page * PAGE + 5);
+                let mut one = [0u8];
+                let read = guest_read(&self.kernel, &LinearContents::new(&self.layout, &mut self.bytes), process, addr, &mut one);
+                if let Some(position) = self.tlbs[at].probe(addr, Access::Read) {
+                    assert_eq!(read, Ok(()), "表が当たる頁を、基準の経路で読めない");
+                    assert_eq!(one[0], self.bytes[usize::try_from(position.get()).unwrap()], "表と基準の経路で、読んだ内容が違う");
+                    self.accessed[0] += 1;
+                }
+                let value = u8::try_from((step + at + usize::try_from(page).unwrap()) % 251).unwrap();
+                let shown = self.kernel.mapping_at(process, addr).unwrap();
+                match self.tlbs[at].probe(addr, Access::Write) {
+                    Some(position) => {
+                        let mut dropped = Dropped::default();
+                        let written = guest_write_watched(&self.kernel, &mut LinearContents::new(&self.layout, &mut self.bytes), &mut dropped, process, addr, &[value]);
+                        assert_eq!(written, Ok(()), "表が書き込みで当たる頁へ、基準の経路で書けない");
+                        assert_eq!(self.bytes[usize::try_from(position.get()).unwrap()], value, "表と基準の経路で、書いた位置が違う");
+                        // 捨てさせたのは、実行できる権限で見せているマッピングのコードだけ。
+                        for (shown_in, range) in &dropped.0 {
+                            let view = self.kernel.mapping_at(*shown_in, range.start()).unwrap().unwrap();
+                            assert!(view.prot().allows(Access::Execute), "実行できないマッピングのコードを捨てさせた");
+                        }
+                        self.accessed[2] += u64::try_from(dropped.0.len()).unwrap();
+                    }
+                    None => {
+                        let written = guest_write(&self.kernel, &mut LinearContents::new(&self.layout, &mut self.bytes), process, addr, &[value]);
+                        let writable = shown.is_some_and(|info| info.prot().allows(Access::Write) && matches!(info.source(), MapSource::Backing { .. }));
+                        match written {
+                            Ok(()) => assert!(writable, "書けないはずの頁へ、基準の経路で書けた"),
+                            Err(AccessError::Fault(fault)) => {
+                                let fault: MemFault = fault;
+                                assert!(!writable && fault.addr() == addr, "書ける頁への書き込みが、{fault:?} で失敗した");
+                            }
+                            Err(other) => panic!("基準の経路の書き込みが {other:?}"),
+                        }
+                    }
+                }
+                self.accessed[1] += 1;
+            }
+        }
+    }
+
+    /// 照会を、操作の前に覚えたものと比べるための写し。
+    fn seen(&self) -> Seen {
+        Seen { entries: self.tlbs.iter().map(|tlb| tlb.entries().to_vec()).collect(), edits: self.tlbs.iter().map(SoftTlb::edits).collect(), changes: self.code.changes() }
+    }
+
+    /// 表とコードの頁の集まりの照会が、世界と操作の前の写し `before` と食い違わない。`fresh` は表を作り直した
+    /// プロセスの番号、`renewed` はコードの頁の集まりを作り直したか。
+    fn queries(&self, before: &Seen, fresh: Option<usize>, renewed: bool) {
+        for (at, tlb) in self.tlbs.iter().enumerate() {
+            assert_eq!(tlb.process(), self.processes[at], "表のプロセスが違う");
+            assert_eq!(tlb.page().bytes(), if at == WIDE { 2 * PAGE } else { PAGE }, "表の頁の大きさが違う");
+            let entries: Vec<TlbEntry<u32>> = tlb.entries().to_vec();
+            assert_eq!(entries.len(), SLOTS);
+            if fresh == Some(at) {
+                assert_eq!((tlb.edits(), entries.iter().all(|entry| *entry == TlbEntry::EMPTY)), (0, true), "作ったばかりの表が空でない");
+            } else {
+                // 回数は戻らず、同じ回数なら項目は一つも変わっていない (変えうる操作は、変えなくても進めてよい)。
+                assert!(tlb.edits() >= before.edits[at], "項目を変えた回数が戻った");
+                assert!(tlb.edits() != before.edits[at] || entries == before.entries[at], "回数が同じなのに項目が変わった");
+            }
+            // 当たる側の項目は、その頁の先頭の番地で、番地に addend を足した位置へ当たる。
+            for entry in &entries {
+                for (tag, access) in [(entry.read(), Access::Read), (entry.write(), Access::Write)] {
+                    if tag != <u32 as TlbWord>::NEVER {
+                        let landed = tlb.probe(GuestAddr::new(u64::from(tag)), access).map(LinearOffset::get);
+                        assert_eq!(landed, Some(u64::from(tag.wrapping_add(entry.addend()))), "項目の番地で引いた位置が、番地と addend の和でない");
+                    }
+                }
+            }
+        }
+        let code: &CodePages = &self.code;
+        assert_eq!(code.granule(), page_size());
+        assert_eq!((code.len(), code.is_empty()), (self.translated.len(), self.translated.is_empty()), "コードの頁の数が、変換した頁の数と違う");
+        if !renewed {
+            assert!(code.changes() >= before.changes, "コードの頁の変更の番号が戻った");
+        }
+        for (spot, page) in &self.translated {
+            let page: &BackingPage = page;
+            assert!(code.holds(*page), "変換した頁 {spot} を集まりが持たない");
+            assert_eq!((page.backing(), page.offset().get() / PAGE, page.granule()), (self.backing, *spot, page_size()));
+            for (other, beside) in &self.translated {
+                assert_eq!(page.overlaps(beside), spot == other, "頁 {spot} と {other} の重なりが違う");
+            }
+        }
     }
 
     /// 全てのプロセスの全ての頁の、読み出しと書き込みの当たり方。
@@ -117,18 +273,21 @@ impl World {
         match *op {
             Op::Map { p, first, count, spot, prot: (r, w, x) } => {
                 let source = MapSource::Backing { backing: self.backing, offset: BackingOffset::new(spot * PAGE) };
-                match map_observed(&mut self.kernel, &mut Tables(&mut self.tlbs), self.processes[p], pages(first, count), source, Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x)) {
+                let process = self.processes[p];
+                match self.observed(p, pages(first, count), |kernel, told| map_observed(kernel, told, process, pages(first, count), source, Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x))) {
                     Ok(_) => "mapped".to_owned(),
                     Err(Error::Refused(Refusal::Overlap)) => "overlap".to_owned(),
                     Err(other) => panic!("map が {other:?}"),
                 }
             }
             Op::Unmap { p, first, count } => {
-                unmap_observed(&mut self.kernel, &mut Tables(&mut self.tlbs), self.processes[p], pages(first, count)).unwrap();
+                let process = self.processes[p];
+                self.observed(p, pages(first, count), |kernel, told| unmap_observed(kernel, told, process, pages(first, count))).unwrap();
                 "done".to_owned()
             }
             Op::Protect { p, first, count, prot: (r, w, x) } => {
-                match protect_observed(&mut self.kernel, &mut Tables(&mut self.tlbs), self.processes[p], pages(first, count), Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x)) {
+                let process = self.processes[p];
+                match self.observed(p, pages(first, count), |kernel, told| protect_observed(kernel, told, process, pages(first, count), Prot::NONE.with_if(Access::Read, r).with_if(Access::Write, w).with_if(Access::Execute, x))) {
                     Ok(_) => "protected".to_owned(),
                     Err(Error::Refused(Refusal::NotMapped | Refusal::NotBacked)) => "uncovered".to_owned(),
                     Err(other) => panic!("protect が {other:?}"),
@@ -136,6 +295,18 @@ impl World {
             }
             Op::Fill { p, page, write } => {
                 let access = if write { Access::Write } else { Access::Read };
+                // 偶数の頁では、先に今のアドレス空間とコードの頁の集まりに合わせる (fill も合わせるので、結果は変わらない)。
+                if page % 2 == 0 {
+                    let before = self.tlbs[p].entries().to_vec();
+                    let synced: Synced = self.tlbs[p].sync(&self.kernel, &self.code);
+                    let after = self.tlbs[p].entries();
+                    self.synced.insert(format!("{synced:?}"));
+                    match synced {
+                        Synced::Unchanged => assert_eq!(after, before.as_slice(), "合わせて何も変えないと言ったのに項目が変わった"),
+                        Synced::WritesBarred => assert!(after.iter().zip(&before).all(|(now, was)| now.write() == <u32 as TlbWord>::NEVER && (now.read(), now.addend()) == (was.read(), was.addend())), "書き込みの側だけを空けていない"),
+                        Synced::Flushed => assert!(after.iter().all(|entry| *entry == TlbEntry::EMPTY), "空にしたと言ったのに項目が残る"),
+                    }
+                }
                 match self.tlbs[p].fill(&self.kernel, &self.layout, &self.code, GuestAddr::new(page * PAGE + 9), access) {
                     Ok(_) => "filled".to_owned(),
                     Err(NotFast::Fault(_)) => "fault".to_owned(),
@@ -164,6 +335,9 @@ impl World {
                 "done".to_owned()
             }
             Op::ClearCode => {
+                // 実体は一つなので、その実体の頁を忘れると全てが無くなる。
+                self.code.forget(self.backing);
+                assert!(self.code.is_empty(), "実体の頁を忘れても集まりが空でない");
                 self.code.clear();
                 self.translated.clear();
                 "done".to_owned()
@@ -198,6 +372,13 @@ impl World {
             }
         }
     }
+}
+
+/// 操作の前の照会の写し ([`World::seen`])。
+struct Seen {
+    entries: Vec<Vec<TlbEntry<u32>>>,
+    edits: Vec<u64>,
+    changes: u64,
 }
 
 type Flags = (bool, bool, bool);
@@ -294,6 +475,8 @@ fn the_lean_model_of_the_table_moves_like_the_kernel() {
     let mut script = String::new();
     let mut expected = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut synced = BTreeSet::new();
+    let mut accessed = [0u64; 3];
     let (mut runs, mut steps) = (0u32, 0usize);
     for seed in 0..300u64 {
         let mut world = World::new();
@@ -303,18 +486,30 @@ fn the_lean_model_of_the_table_moves_like_the_kernel() {
         expected.push(format!("done ; {}", world.hits()));
         for op in ops(&noise(seed, 240)) {
             writeln!(script, "{}", op.line()).unwrap();
+            let before = world.seen();
             let told = world.apply(&op);
+            world.queries(&before, if let Op::Cleared { p } = op { Some(p) } else { None }, matches!(op, Op::ReplaceCode));
+            world.reference_path(steps);
             world.kernel.audit().unwrap();
             seen.insert(told.split(' ').next().unwrap().to_owned() + if told.starts_with("dirty ") && told.len() > 6 { "+" } else { "" });
             expected.push(format!("{told} ; {}", world.hits()));
             steps += 1;
         }
         keeper_lives(&world);
+        synced.extend(world.synced.iter().cloned());
+        for (total, more) in accessed.iter_mut().zip(world.accessed) {
+            *total += more;
+        }
+        // 実体を外すと、置いていた位置が返り、線形領域は空になる。
+        assert_eq!(world.layout.release(world.backing), Some(LinearOffset::new(0)));
+        assert!(world.layout.is_empty() && world.layout.locate(world.backing).is_none());
         runs += 1;
     }
     // 突き合わせが空回りしていないこと: 全ての種類の結果を通っている。
     let all = ["mapped", "overlap", "done", "protected", "uncovered", "filled", "fault", "slow", "translated", "dirty", "dirty+"];
     assert_eq!(seen, all.iter().map(|kind| (*kind).to_owned()).collect::<BTreeSet<String>>());
+    assert_eq!(synced, ["Flushed", "Unchanged", "WritesBarred"].map(str::to_owned).into_iter().collect::<BTreeSet<String>>(), "合わせた結果の種類を全て通っていない");
+    assert!(accessed.iter().all(|count| *count > 0), "基準の経路の読み書きか、コードを捨てさせることが一度も起きていない: {accessed:?}");
     let hits = expected.iter().filter(|line| line.split(" ; ").nth(1).is_some_and(|cells| cells.bytes().any(|b| b.is_ascii_digit()))).count();
     assert!(hits * 4 > steps, "表に当たる状態が少ない: {steps} 行のうち {hits} 行");
 

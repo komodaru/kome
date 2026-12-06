@@ -243,6 +243,12 @@ fn audited(k: &Kernel) {
     assert_eq!(counted, tables, "資源の数え (census) が表の数と違う");
     assert_eq!(k.now(), k.now);
     assert_eq!(k.next_deadline(), k.due.iter().map(|entry| entry.at).min(), "最も近い期限が、期限の列の最小と違う");
+    // 列の先頭は (時刻, 登録順) が最も小さい項目で、どの項目もそれより先ではない。
+    let first: Option<DueEntry> = k.due_first();
+    assert_eq!(first.map(|entry| (entry.at, entry.seq)), k.due.iter().map(|entry| (entry.at, entry.seq)).min(), "期限の列の先頭が、最も早い期限でない");
+    if let Some(first) = first {
+        assert!(k.due.iter().all(|entry| !entry.before(&first)), "期限の列の先頭より先の項目がある");
+    }
     assert_eq!(*k.limits(), k.limits);
     let snapshot: Snapshot = k.snapshot().unwrap();
     assert_eq!(snapshot.instance(), k.instance());
@@ -266,11 +272,51 @@ fn audited(k: &Kernel) {
             }
             assert_eq!((last.reached(), copy.now()), (now, now), "残りの無くなるまで進めても、今の時刻に着かない: {last:?}");
             copy.audit().unwrap();
+            once_matches_grant(&snapshot, other);
         }
         Err(Error::Refused(Refusal::PermitsLent)) => assert_ne!(k.running_count(), 0, "実行権を貸していないのに、貸していると断った"),
         Err(Error::Refused(Refusal::IoInFlight)) => assert!(k.ios.iter().any(|(_, io)| io.state.awaits_host()), "応答待ちの I/O が無いのに、あると断った"),
         Err(other) => panic!("写しを戻すのが {other:?} で失敗した"),
     }
+}
+
+/// 譲って止まる実行器。渡された文脈がそのスレッドのものであることを確かめる。
+struct Yield;
+
+impl Executor for Yield {
+    type Context = u32;
+
+    fn run(&mut self, permit: &RunPermit, context: &mut u32) -> Stopped {
+        assert_eq!(*context, permit.thread().slot(), "実行器に渡された文脈が、そのスレッドのものでない");
+        stopped_for(permit, Back::Yielded)
+    }
+}
+
+/// 一度に実行する口 (`run_once`) は、貸して (`grant`) 譲りで返す (`relinquish`) のと同じ状態へ着く。同じ写しから
+/// 戻した二つの `Kernel` で比べる。文脈は置き場へ戻る。
+fn once_matches_grant(snapshot: &Snapshot, instance: InstanceId) {
+    let (mut once, _) = snapshot.restore(instance).unwrap();
+    let (mut raw, _) = snapshot.restore(instance).unwrap();
+    let mut contexts: Contexts<u32> = Contexts::new(&once);
+    let threads: Vec<ThreadId> = once.threads.iter().map(|(thread, _)| thread).collect();
+    for thread in &threads {
+        assert_eq!(contexts.insert(&once, *thread, thread.slot()), Ok(None));
+    }
+    let worker = WorkerId::new(0);
+    let ran: Option<Ran> = run_once(&mut once, worker, &mut Yield, &mut contexts).unwrap();
+    match (ran, raw.grant(worker).unwrap()) {
+        (None, None) => {}
+        (Some(ran), Some(permit)) => {
+            assert_eq!(ran.thread(), permit.thread(), "一度に実行した口と、貸す口で、選んだスレッドが違う");
+            let stopped = stopped_for(&permit, Back::Yielded);
+            raw.relinquish(permit, stopped.stop(), stopped.consumed()).unwrap();
+        }
+        (ran, granted) => panic!("一度に実行した口は {ran:?}、貸す口は {granted:?}"),
+    }
+    assert_eq!(contexts.len(), threads.len(), "譲って止まったのに、文脈が置き場へ戻らない");
+    let reached = raw.snapshot().unwrap();
+    assert!(once.changed_fields(&reached).iter().all(|(_, changed)| !changed), "一度に実行した口と、貸して返す口で、着いた状態が違う");
+    once.audit().unwrap();
 }
 
 /// 操作を受け付けたか。拒否と、もう無い相手への操作は「その動きは無い」で、他の失敗は試験の誤りである。
@@ -625,6 +671,11 @@ impl Driven for IoLifecycle {
             Some(IoPhase::Published) => "Published",
             None => "Gone",
         };
+        // 確定した結果が見えるのは、確定してから回収されるまでだけ。
+        match (state, k.io_outcome(io)) {
+            ("Settled" | "Published", Ok(Some(_))) | ("Prepared" | "Issued" | "CancelRequested", Ok(None)) | ("Gone", Err(Error::Stale(Tag::Io))) => {}
+            (state, outcome) => panic!("要求が {state} のときの確定した結果が {outcome:?}"),
+        }
         let owner = if k.process_phase(p) == Ok(ProcessPhase::Alive) { "alive" } else { "exited" };
         let effects: Vec<String> = [(cancel, "Cancel"), (submit, "Submit")].iter().filter(|(on, _)| *on).map(|(_, name)| quoted(name)).collect();
         Some(state_text(vec![
@@ -638,6 +689,44 @@ impl Driven for IoLifecycle {
             format!("woken = {}", truth(woken)),
             format!("owner = {}", quoted(owner)),
         ]))
+    }
+}
+
+/// 通信路の公開の照会が、外から見る口 (`Observe`) とプロセスとして見る口で同じ答えを出し、通信路の表と合う。
+/// 端を一つ増やして減らすと、元の状態へ戻る (写しから戻した `Kernel` で確かめる)。
+fn channel_queries(k: &Kernel, p: ProcessId, c: ChannelId, ends: [ObjectId; 2]) {
+    let view: Observe = k.observe();
+    for end in ends {
+        assert_eq!(view.signal_count(end), k.signal_count(p, end), "通知の数が、見る口によって違う");
+    }
+    match k.channels.get(c) {
+        Some(entry) => {
+            let queued = view.channel_queued(c).unwrap();
+            let next = view.next_message_len(c).unwrap();
+            // 流れでは、次に受け取る長さは溜まった量そのもの。
+            assert_eq!(next, (queued > 0).then_some(queued), "次に受け取る長さ {next:?} が、溜まった量 {queued} と合わない");
+            // プロセスとして見るには、溜まった量はどちらかの端を、次の長さは受ける端を保持していなければならない。
+            let refused = Err(Error::Refused(Refusal::NotHeld));
+            let either = if entry.senders > 0 || entry.receivers > 0 { Ok(queued) } else { refused };
+            let receiving = if entry.receivers > 0 { Ok(next) } else { Err(Error::Refused(Refusal::NotHeld)) };
+            assert_eq!((k.channel_queued(p, c), k.next_message_len(p, c)), (either, receiving), "溜まった量が、見る口によって違う");
+        }
+        None => {
+            assert_eq!((view.channel_queued(c), view.next_message_len(c)), (Err(Error::Stale(Tag::Channel)), Err(Error::Stale(Tag::Channel))));
+        }
+    }
+    let snapshot = k.snapshot().unwrap();
+    let Ok((mut copy, _)) = snapshot.restore(k.instance()) else { return };
+    for end in [End::Send, End::Receive] {
+        match copy.retain_channel(p, c, end) {
+            Ok(()) => {
+                assert!(copy.changed_fields(&snapshot).iter().any(|(_, changed)| *changed), "端を増やしても何も変わらない");
+                copy.release_channel(p, c, end).unwrap();
+            }
+            Err(Error::Stale(Tag::Channel) | Error::Refused(Refusal::NotHeld)) => {}
+            Err(other) => panic!("端を増やすのが {other:?} で失敗した"),
+        }
+        assert!(copy.changed_fields(&snapshot).iter().all(|(_, changed)| !changed), "端を増やして減らしても、元の状態へ戻らない");
     }
 }
 
@@ -1094,6 +1183,10 @@ fn lend(k: &mut Kernel, permit: RunPermit, contexts: &mut Contexts<u32>, layer: 
         Layer::Raw | Layer::Whole => Out::Permit(permit),
         Layer::Started => {
             let thread = permit.thread();
+            // 置き場から文脈を出して戻せる (始める口が中で行うこと)。出した文脈は、そのスレッドのもの。
+            let mut loaded: Loaded<u32> = contexts.load(&permit).unwrap();
+            assert_eq!((loaded.thread(), *loaded.context()), (thread, thread.slot()), "置き場から出した文脈が、そのスレッドのものでない");
+            contexts.save(loaded).unwrap();
             // 別の実行インスタンスの置き場では始めず、何も変えずに同じ実行権を返す。
             let elsewhere = Kernel::new(InstanceId::new(2), Limits::DEFAULT).unwrap().0;
             let mut foreign: Contexts<u32> = Contexts::new(&elsewhere);
@@ -1102,8 +1195,9 @@ fn lend(k: &mut Kernel, permit: RunPermit, contexts: &mut Contexts<u32>, layer: 
             assert_eq!(refused.error(), Error::Foreign);
             let permit = refused.into_permit().unwrap();
             assert_eq!(permit.thread(), thread, "拒んだ実行権が、渡したものと違う");
-            let mut run = start_run(k, permit, contexts).unwrap_or_else(|refused| panic!("貸したばかりの実行を始められない: {:?}", refused.error()));
+            let mut run: StartedRun<u32> = start_run(k, permit, contexts).unwrap_or_else(|refused| panic!("貸したばかりの実行を始められない: {:?}", refused.error()));
             assert_eq!(run.permit().thread(), thread);
+            assert_eq!(*run.context(), thread.slot(), "始めた実行の文脈が、そのスレッドのものでない");
             let (permit, context) = run.parts();
             assert_eq!(*context, permit.thread().slot(), "始めた実行の文脈が、そのスレッドのものでない");
             Out::Started(run)
@@ -1379,6 +1473,17 @@ impl Driven for ObjectLife {
         audited(&k);
         let holds: Vec<u32> = owners.iter().map(|owner| k.processes.get(*owner).map_or(0, |owner| owner.objects.count_of(object))).collect();
         let alive: Vec<bool> = owners.iter().map(|owner| k.processes.get(*owner).is_some()).collect();
+        // 公開の照会 object_holds は、プロセスが持つ数を返す (持たなければ 0)。オブジェクトが無ければ、次にプロセスが
+        // 無ければ古い ID。
+        let present = k.objects.get(object).is_some();
+        for ((owner, count), on) in owners.iter().zip(&holds).zip(&alive) {
+            match (k.object_holds(*owner, object), *count, *on) {
+                (Ok(seen), count, true) if seen == count && present => {}
+                (Err(Error::Stale(Tag::Object)), 0, _) if !present => {}
+                (Err(Error::Stale(Tag::Process)), 0, false) if present => {}
+                (seen, count, on) => panic!("object_holds が {seen:?} (持つ数は {count}、プロセスが生きているか {on})"),
+            }
+        }
         let waiting = k.threads.get(waiter).is_some_and(|thread| matches!(thread.run, Run::Blocked(_)));
         let entry = k.objects.get(object);
         let per_process = |cells: Vec<String>| format!("(P :> {} @@ Q :> {})", cells[0], cells[1]);
@@ -1448,7 +1553,7 @@ impl Driven for ChannelWait {
         for thread in ts {
             assert_eq!(trap(&mut k), thread);
         }
-        let made = k.create_channel(p, ChannelSpec::stream(CAP)).unwrap();
+        let made: ChannelCreated = k.create_channel(p, ChannelSpec::stream(CAP)).unwrap();
         let (c, ends) = (made.channel(), [made.readable(), made.writable()]);
         // 通知は通信路より長く保持する (モデルの通知の寿命は通信路の寿命と別)。
         for end in ends {
@@ -1529,6 +1634,7 @@ impl Driven for ChannelWait {
             None => "<<>>".to_owned(),
             Some((_, [r, w])) => format!("<<{r}, {w}>>"),
         };
+        channel_queries(&k, p, c, ends);
         // 回収した通信路は、中身も端も 0 として見る。
         let (queued, senders, receivers) = match k.channels.get(c) {
             Some(entry) => (k.observe().channel_queued(c).unwrap(), entry.senders, entry.receivers),
@@ -2033,6 +2139,8 @@ fn mapping_queries(k: &Kernel, p: ProcessId, backing: BackingId) {
     let lowest = (0..MAP_PAGES).find(|page| containing(*page).is_none()).map(|page| page_range(page, page).start());
     assert_eq!(k.find_free(p, PAGE, PageSize::new(PAGE).unwrap(), whole), Ok(lowest));
     assert_eq!(k.backing_len(p, backing), Ok((MAP_PAGES + 1) * PAGE));
+    let view: Observe = k.observe();
+    assert_eq!(view.backing_len(backing), Ok((MAP_PAGES + 1) * PAGE), "外から見る口と、プロセスとして見る口で、実体の長さが違う");
     assert_eq!(k.backing_holds(p, backing), Ok(1), "マッピングは保持の数を変えない");
     // この筋書きの権限は実行を許さないので、実体のどこにも実行できる見え方は無い。
     let mut views = 0u32;

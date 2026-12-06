@@ -51,7 +51,7 @@ impl Violation {
 /// - 前: なし
 /// - 拒む: `holds` が偽なら、その条件と説明の `Violation`
 /// - 後: `holds` が真
-const fn ensure(holds: bool, invariant: Invariant, detail: &'static str) -> Result<(), Violation> {
+pub(crate) const fn ensure(holds: bool, invariant: Invariant, detail: &'static str) -> Result<(), Violation> {
     if holds { Ok(()) } else { Err(Violation { invariant, detail }) }
 }
 

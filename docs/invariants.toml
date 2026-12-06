@@ -471,8 +471,11 @@ tests = [
     "crates/kome-testkit/tests/headless.rs::a_host_failure_is_an_outcome_not_a_kernel_error",
     "crates/kome-testkit/tests/sim.rs::every_property_holds_for_any_operation_sequence",
 ]
-proofs = []
+proofs = [
+    "a_violation_names_its_invariant_and_each_code_once",
+]
 models = []
+proved = "小さな上限での証明。前提: 識別子の比較を 9 回まで展開する (どの識別子も 7 バイト以下で、展開の検査が上限の足りることを確かめる)。その中で、内部の障害が名指す不変条件 (Invariant) の 17 の変種が互いに異なり、台帳の識別子も変種ごとに異なること、audit の報せ (Violation) が渡した条件と説明をそのまま返し、条件が成り立てば報せないことを、全ての組について示す。どの失敗を拒否で返し、どれを内部の障害で返すかの分類そのものは示していない (試験と決定的シミュレーションが見る)。"
 scope = "失敗は型で五つに分かれる (古い ID、拒否、不足、別インスタンス、内部の障害)。拒否・不足は状態を変えない。ゲスト OS の状態コードへの対応は Personality が持つ。"
 
 [[invariant]]

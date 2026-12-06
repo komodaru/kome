@@ -899,3 +899,25 @@ fn builders_keep_what_they_were_given() {
         assert!(prot == if granted { Prot::NONE.with(access) } else { Prot::NONE });
     }
 }
+
+/// 不変条件の識別子は変種ごとに異なり、破れを報せる `Violation` は渡した条件と説明をそのまま返す。
+/// 条件が成り立てば何も報せない。
+#[kani::proof]
+#[kani::unwind(9)]
+fn a_violation_names_its_invariant_and_each_code_once() {
+    let first: usize = kani::any();
+    let second: usize = kani::any();
+    kani::assume(first < Invariant::ALL.len() && second < Invariant::ALL.len());
+    let (one, other) = (Invariant::ALL[first], Invariant::ALL[second]);
+    assert_eq!(one == other, first == second);
+    assert_eq!(one.code().as_bytes() == other.code().as_bytes(), first == second);
+    let holds: bool = kani::any();
+    match crate::audit::ensure(holds, one, "説明") {
+        Ok(()) => assert!(holds),
+        Err(violation) => {
+            let violation: crate::audit::Violation = violation;
+            assert!(!holds);
+            assert!(violation.invariant() == one && violation.detail().as_bytes() == "説明".as_bytes());
+        }
+    }
+}
