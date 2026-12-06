@@ -31,9 +31,9 @@ use crate::{Repo, Report, contract};
 /// 台帳。
 pub(crate) const FORMAL_TSV: &str = "docs/formal.tsv";
 /// 覆った項目の数。減らさない。覆う項目を増やしたら、ここを上げる。
-pub(crate) const FORMAL_FLOOR: usize = 137;
+pub(crate) const FORMAL_FLOOR: usize = 193;
 /// どの検証も覆っていない項目の数。増やさない。覆ったら、ここを下げる。
-pub(crate) const FORMAL_UNCOVERED: usize = 189;
+pub(crate) const FORMAL_UNCOVERED: usize = 133;
 
 const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
 const CONFORM_RS: &str = "crates/kome/src/conform.rs";
@@ -79,10 +79,23 @@ fn calls_in(tokens: TokenStream, out: &mut Calls) {
             Some(TokenTree::Punct(punct)) => Some((punct.as_char(), punct.spacing())),
             _ => None,
         };
-        // `x: 型` (`::` の後ろではない) と `-> 型`。
-        let ascribed = matches!(before(1), Some((':', proc_macro2::Spacing::Alone))) && !matches!(before(2), Some((':', proc_macro2::Spacing::Joint)));
-        let returned = matches!(before(1), Some(('>', _))) && matches!(before(2), Some(('-', proc_macro2::Spacing::Joint)));
-        if ascribed || returned {
+        // `x: 型`・`x: &型`・`x: &mut 型` (`::` の後ろではない)、`-> 型` (`&` も)、`名前<型` (型の引数)。
+        let mut back = 1usize;
+        loop {
+            let skip = match at.checked_sub(back).and_then(|place| trees.get(place)) {
+                Some(TokenTree::Punct(punct)) => punct.as_char() == '&',
+                Some(TokenTree::Ident(word)) => word == "mut",
+                _ => false,
+            };
+            if !skip {
+                break;
+            }
+            back = back.saturating_add(1);
+        }
+        let ascribed = matches!(before(back), Some((':', proc_macro2::Spacing::Alone))) && !matches!(before(back.saturating_add(1)), Some((':', proc_macro2::Spacing::Joint)));
+        let returned = matches!(before(back), Some(('>', _))) && matches!(before(back.saturating_add(1)), Some(('-', proc_macro2::Spacing::Joint)));
+        let argument = matches!(before(1), Some(('<', _))) && matches!(at.checked_sub(2).and_then(|place| trees.get(place)), Some(TokenTree::Ident(_)));
+        if ascribed || returned || argument {
             out.typed.insert(ident.to_string());
         }
         let called = matches!(trees.get(at.saturating_add(1)), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis);
@@ -174,7 +187,7 @@ fn collect_fns(items: &[syn::Item], unit: &dyn Fn(&syn::ItemFn) -> bool, source:
             if unit(func) {
                 source.units.insert(name.clone(), func.to_token_stream());
             }
-            source.helpers.insert(name, func.block.to_token_stream());
+            source.helpers.insert(name, func.to_token_stream());
         } else if let syn::Item::Mod(syn::ItemMod { content: Some((_, inner)), .. }) = item {
             collect_fns(inner, unit, source);
         }

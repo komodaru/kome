@@ -233,6 +233,46 @@ fn drain(k: &mut Kernel) -> Vec<Effect> {
     .collect()
 }
 
+/// 数え直して確かめ (audit)、公開の照会を内部の表と照らし、写しを取って別の実行インスタンスへ戻せることを確かめる。
+/// どの突き合わせも、実装の状態をモデルの状態へ写す前に、全ての状態でこれを通す。
+fn audited(k: &Kernel) {
+    k.audit().unwrap();
+    let census: Census = k.census();
+    let counted = [census.processes(), census.threads(), census.objects(), census.backings(), census.timers(), census.ios(), census.channels()];
+    let tables = [k.processes.len(), k.threads.len(), k.objects.len(), k.backings.len(), k.timers.len(), k.ios.len(), k.channels.len()];
+    assert_eq!(counted, tables, "資源の数え (census) が表の数と違う");
+    assert_eq!(k.now(), k.now);
+    assert_eq!(k.next_deadline(), k.due.iter().map(|entry| entry.at).min(), "最も近い期限が、期限の列の最小と違う");
+    assert_eq!(*k.limits(), k.limits);
+    let snapshot: Snapshot = k.snapshot().unwrap();
+    assert_eq!(snapshot.instance(), k.instance());
+    assert!(k.changed_fields(&snapshot).iter().all(|(_, changed)| !changed), "写しを取っただけで、写しと違う欄がある");
+    let other = InstanceId::new(k.instance().get().checked_add(1).unwrap());
+    match snapshot.restore(other) {
+        Ok(restored) => {
+            let (mut copy, keeper) = restored;
+            let mut keeper: Timekeeper = keeper;
+            assert_eq!((copy.instance(), keeper.instance()), (other, other));
+            assert_eq!((copy.census(), copy.now(), copy.next_deadline()), (census, k.now(), k.next_deadline()));
+            copy.audit().unwrap();
+            // 戻した状態を、その権利で今の時刻へ進める。今の時刻以前の期限が無ければ何も起きない。
+            let due = k.due.iter().any(|entry| entry.at <= k.now);
+            let now = copy.now();
+            let first: Advanced = keeper.advance(&mut copy, now).unwrap();
+            assert!(due || (first.fired() == 0 && first.taken() == 0 && !first.more()), "期限の無い状態を進めて何かが起きた: {first:?}");
+            let mut last = first;
+            while last.more() {
+                last = keeper.advance(&mut copy, now).unwrap();
+            }
+            assert_eq!((last.reached(), copy.now()), (now, now), "残りの無くなるまで進めても、今の時刻に着かない: {last:?}");
+            copy.audit().unwrap();
+        }
+        Err(Error::Refused(Refusal::PermitsLent)) => assert_ne!(k.running_count(), 0, "実行権を貸していないのに、貸していると断った"),
+        Err(Error::Refused(Refusal::IoInFlight)) => assert!(k.ios.iter().any(|(_, io)| io.state.awaits_host()), "応答待ちの I/O が無いのに、あると断った"),
+        Err(other) => panic!("写しを戻すのが {other:?} で失敗した"),
+    }
+}
+
 /// 操作を受け付けたか。拒否と、もう無い相手への操作は「その動きは無い」で、他の失敗は試験の誤りである。
 fn taken(result: Result<(), Error>) -> bool {
     match result {
@@ -392,7 +432,7 @@ impl Driven for WaitRace {
                 settle(at, outcome, &want, &mut queue);
             }
         }
-        k.audit().unwrap();
+        audited(&k);
         // モデルの queue と want は、実装の待機列と待機の内容そのものである。
         for (object, id) in objects.iter().enumerate() {
             let waiters: Vec<usize> = queue
@@ -570,7 +610,7 @@ impl Driven for IoLifecycle {
                 }
             }
         }
-        k.audit().unwrap();
+        audited(&k);
         let state = match k.ios.get(io).map(|entry| k.io_phase(io).unwrap_or_else(|error| panic!("{error:?} {:?}", entry.process))) {
             Some(IoPhase::Prepared) => "Prepared",
             Some(IoPhase::Issued) => "Issued",
@@ -718,7 +758,7 @@ impl Driven for ProcessExit {
                 }
             }
         }
-        k.audit().unwrap();
+        audited(&k);
         let entry = |at: usize| k.threads.get(made[at]);
         let run: Vec<&str> = (0..3)
             .map(|at| match entry(at).map(|thread| &thread.run) {
@@ -981,7 +1021,7 @@ impl RunPermits {
                 sent[at] = sent[at].checked_add(1).unwrap();
             }
         }
-        k.audit().unwrap();
+        audited(&k);
         let out = permits.iter().flatten().count().checked_add(lost.iter().flatten().count()).unwrap();
         assert_eq!(k.running_count(), out, "貸した数と、返っていない実行権 (失ったものを含む) の数が違う");
         // 公開の照会: 貸している実行権は lent が認め、どのスレッドもこのプロセスに属し、優先度は設定したもの、
@@ -1061,24 +1101,29 @@ fn lend(k: &mut Kernel, permit: RunPermit, contexts: &mut Contexts<u32>, layer: 
 fn finish(k: &mut Kernel, out: Out, back: Back, contexts: &mut Contexts<u32>, layer: Layer) -> bool {
     let stopped = stopped_for(out.permit(), back);
     let thread = out.permit().thread();
-    let ran = match out {
+    let ran: Ran = match out {
         Out::Permit(permit) if layer == Layer::Raw => return give_back(k, permit, back),
         Out::Permit(permit) => match run_permit(k, permit, &mut Fixed(stopped), contexts) {
             Ok(ran) => ran,
-            Err(refused) if refused.error() == Error::Refused(Refusal::NotInterrupted) => return false,
-            Err(refused) => panic!("実行権で一度に実行するのが {:?} で失敗した", refused.error()),
+            Err(refused) => {
+                let refused: NotRun<u32> = refused;
+                assert_eq!(refused.error(), Error::Refused(Refusal::NotInterrupted), "実行権で一度に実行するのが失敗した");
+                return false;
+            }
         },
         Out::Started(run) => match finish_run(k, run, stopped, contexts) {
             Ok(ran) => ran,
-            Err(refused) if refused.error() == Error::Refused(Refusal::NotInterrupted) => {
+            Err(refused) => {
+                let refused: NotFinished<u32> = refused;
+                assert_eq!(refused.error(), Error::Refused(Refusal::NotInterrupted), "始めた実行を終えるのが失敗した");
                 // 受理せずに実行権を返している (文脈は置き場へ戻り、スレッドはサービス中) ので、取り戻す実行は無い。
                 assert!(refused.into_run().is_none(), "拒んだ実行を取り戻せるのに、実行権を返していた");
                 return false;
             }
-            Err(refused) => panic!("始めた実行を終えるのが {:?} で失敗した", refused.error()),
         },
     };
-    assert_eq!((ran.thread(), ran.stopped().stop(), ran.stopped().consumed()), (thread, stopped.stop(), stopped.consumed()));
+    let stopped_back: Stopped = ran.stopped();
+    assert_eq!((ran.thread(), stopped_back.stop(), stopped_back.consumed()), (thread, stopped.stop(), stopped.consumed()));
     let state = k.threads.get(thread).map(|entry| &entry.run);
     let fits = match ran.fate() {
         ThreadFate::Ready => matches!(state, Some(Run::Ready)),
@@ -1192,7 +1237,7 @@ impl Driven for MemBarrier {
                 }
             }
         }
-        k.audit().unwrap();
+        audited(&k);
         let entry = |at: usize| k.threads.get(made[at]).unwrap();
         let run: Vec<&str> = (0..3)
             .map(|at| match entry(at).run {
@@ -1317,7 +1362,7 @@ impl Driven for ObjectLife {
             // 資源が無くなった後は、最後に見た数を持ち続ける。
             count = k.observe().signal_count(object).unwrap_or(count);
         }
-        k.audit().unwrap();
+        audited(&k);
         let holds: Vec<u32> = owners.iter().map(|owner| k.processes.get(*owner).map_or(0, |owner| owner.objects.count_of(object))).collect();
         let alive: Vec<bool> = owners.iter().map(|owner| k.processes.get(*owner).is_some()).collect();
         let waiting = k.threads.get(waiter).is_some_and(|thread| matches!(thread.run, Run::Blocked(_)));
@@ -1443,7 +1488,7 @@ impl Driven for ChannelWait {
                 result[at] = Some((outcome, after));
             }
         }
-        k.audit().unwrap();
+        audited(&k);
         let [readable, writable] = levels(&k);
         let phase: Vec<bool> = ts.iter().map(|t| matches!(k.threads.get(*t).map(|thread| &thread.run), Some(Run::Blocked(_)))).collect();
         let show_want = |want: &Option<(usize, WaitMode)>| match want {
@@ -1582,7 +1627,7 @@ impl Timers {
                             if !step.more() {
                                 break;
                             }
-                            k.audit().unwrap();
+                            audited(&k);
                             step = k.advance(tick(to)).unwrap();
                         }
                         true
@@ -1623,7 +1668,7 @@ impl Timers {
                 }
             }
         }
-        k.audit().unwrap();
+        audited(&k);
         let armed = timers.map(|timer| k.timers.get(timer).unwrap().armed);
         let period = armed.map(|armed| armed.and_then(|armed| armed.period).map_or(0, |period| ticks(Instant::from_nanos(period.get().nanos()))));
         let fires: Vec<u64> = (0..2)
@@ -1769,7 +1814,7 @@ impl Driven for Quotas {
             }
             assert_eq!(drain(&mut k), [], "タイマを作り、破棄し、割り当てを変える操作は Effect を出さない");
         }
-        k.audit().unwrap();
+        audited(&k);
         let per_process = |cells: [String; 2]| format!("(P :> {} @@ Q :> {})", cells[0], cells[1]);
         let counts = [charged(&k, 0), charged(&k, 1)];
         assert_eq!(counts.map(|count| usize::try_from(count).unwrap()), [made[0].len(), made[1].len()]);
@@ -1890,7 +1935,7 @@ impl Driven for Mappings {
             }
             assert_eq!(drain(&mut k), [], "スレッドの無いプロセスのマッピングの操作は Effect を出さない");
         }
-        k.audit().unwrap();
+        audited(&k);
         let space = &k.processes.get(p).unwrap().space;
         let maps: Vec<String> = space
             .maps

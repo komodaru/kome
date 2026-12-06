@@ -14,7 +14,7 @@ use crate::addr::{GuestAddr, GuestRange, PageSize};
 use crate::effect::{Effect, Effects, Seats};
 use crate::sched::RunGen;
 use crate::error::{Error, Invariant, Refusal, Resource};
-use crate::fast::{CodePages, TlbEntry, TlbPage, TlbWord, landing, page_base};
+use crate::fast::{CodePages, LinearOffset, TlbEntry, TlbPage, TlbWord, landing, page_base};
 use crate::id::{Arena, IoId, ThreadId, kind};
 use crate::ipc::ChannelSpec;
 use crate::io::{HostError, IoEmit, IoEvent, IoOutcome, IoState, io_step};
@@ -26,6 +26,7 @@ use crate::sched::{Budget, Next, Priority, Stop, WorkerId, after_stop, stop_allo
 use crate::heap;
 use crate::store::{List, Queue};
 use crate::time::{Duration, Instant, Period};
+use crate::kernel::InstanceId;
 
 fn any_range() -> GuestRange {
     let range = GuestRange::spanning(GuestAddr::new(kani::any()), GuestAddr::new(kani::any()));
@@ -813,4 +814,47 @@ fn a_heap_keeps_its_order_and_every_seat() {
         assert!(items.get(index).is_some_and(|item| Some(some_id(*item)) != gone));
         index += 1;
     }
+}
+
+/// 数を包む型は、作った数をそのまま返す。周期は 0 の長さからは作れず、それ以外の長さからは作れてその長さを返す。
+/// 記憶の失敗は、作ったときのアドレスと種類を返す。
+#[kani::proof]
+fn every_number_type_gives_back_what_it_was_made_from() {
+    let wide: u64 = kani::any();
+    let narrow: u32 = kani::any();
+    let level: u8 = kani::any();
+    let budget: Budget = Budget::new(wide);
+    assert!(budget.get() == wide);
+    let worker: WorkerId = WorkerId::new(narrow);
+    assert!(worker.get() == narrow);
+    let run: RunGen = RunGen::new(wide);
+    assert!(run.get() == wide);
+    let priority: Priority = Priority::new(level);
+    assert!(priority.get() == level);
+    let error: HostError = HostError::new(narrow);
+    assert!(error.get() == narrow);
+    let code: ExitCode = ExitCode::new(wide);
+    assert!(code.get() == wide);
+    let instance: InstanceId = InstanceId::new(wide);
+    assert!(instance.get() == wide);
+    let instant: Instant = Instant::from_nanos(wide);
+    assert!(instant.nanos() == wide);
+    let duration: Duration = Duration::from_nanos(wide);
+    assert!(duration.nanos() == wide);
+    let offset: LinearOffset = LinearOffset::new(wide);
+    assert!(offset.get() == wide);
+    match Period::new(duration) {
+        Some(period) => {
+            let period: Period = period;
+            assert!(wide != 0 && period.get() == duration);
+        }
+        None => assert!(wide == 0),
+    }
+    let kind = match level % 3 {
+        0 => MemFaultKind::Unmapped,
+        1 => MemFaultKind::Reserved,
+        _ => MemFaultKind::Denied,
+    };
+    let fault: MemFault = MemFault::new(GuestAddr::new(wide), kind);
+    assert!(fault.addr() == GuestAddr::new(wide) && fault.kind() == kind);
 }
