@@ -820,6 +820,28 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "formal-cover",
+        about: "公開された関数と、関数を持つモジュールの全てを、何かしらの形式検証 (Kani・TLA+ の突き合わせ・Lean の突き合わせ・Loom・Shuttle・Verus・Flux) が覆い、台帳 docs/formal.tsv の証拠が実在してその項目を実際に動かす。覆っていない項目は増やさず、覆った項目は減らさない",
+        check: crate::formal::formal_cover,
+        keeps: &[],
+        breaks: &[
+            // 覆っていない公開の関数を足す。
+            |repo| repo.append("crates/kome/src/time.rs", "\n/// 誰も確かめない関数。\n///\n/// # 契約\n/// - 前: なし\n/// - 後: 0 @test(a_period_moves_the_deadline_forward)\n#[must_use]\npub const fn nobody_checks_this() -> u64 {\n    0\n}\n"),
+            // 実在しない証明を挙げる。
+            |repo| repo.edit(crate::formal::FORMAL_TSV, |text| text.replacen("\tkani\t", "\tkani\tno_such_proof_", 1)),
+            // 項目を呼ばない証明を挙げる。
+            |repo| repo.append(crate::formal::FORMAL_TSV, "crates/kome/src/kernel.rs#Kernel::census\tkani\trange_new_never_wraps\n"),
+            // 実在しない項目の行。
+            |repo| repo.append(crate::formal::FORMAL_TSV, "crates/kome/src/kernel.rs#Kernel::no_such_fn\tkani\trange_new_never_wraps\n"),
+            // 突き合わせの試験の無いモデルを挙げる。
+            |repo| repo.edit("crates/kome/src/conform.rs", |text| text.replacen("    conform::<Mappings>();", "", 1)),
+            // 行を消す (覆った項目が減る)。
+            |repo| repo.edit(crate::formal::FORMAL_TSV, |text| { let mut lines: Vec<&str> = text.lines().collect(); let at = lines.iter().rposition(|line| !line.starts_with('#')).unwrap_or(0); lines.remove(at); lines.join("\n") + "\n" }),
+            // 篩型の仕様の無い項目を flux で覆ったことにする。
+            |repo| repo.append(crate::formal::FORMAL_TSV, "crates/kome/src/kernel.rs#Kernel::census\tflux\tspec\n"),
+        ],
+    },
+    Rule {
         id: "claims-match",
         about: "文書とコメントが実装の保証より強いことを書かない: 錠を持つ時間の上限は保証しない、周期のまとめ処理一回は O(D + T log T)、錠を放した後に期限が残らないのは処理を終えた時点だけ (レビュー 3c0c986 §1)",
         check: crate::claims::claims_match,

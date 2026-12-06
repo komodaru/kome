@@ -13,6 +13,7 @@ pub mod cover;
 pub mod dup;
 mod flux_shapes;
 mod foreign_match;
+mod formal;
 mod frames;
 mod holders;
 mod host_shape;
