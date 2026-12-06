@@ -88,7 +88,7 @@ const BENCH_COUNTS_RS: &str = "crates/kome-bench/src/counts.rs";
 const HOST_TESTS_RS: &str = "crates/kome-host-std/tests/host.rs";
 const HOST_TESTS_RS_INNER: &str = "crates/kome-host-std/src/tests.rs";
 const FAST_RS: &str = "crates/kome/src/fast.rs";
-const CODE_SEEN_DIFFERS: &str = "        if self.code_seen != Some(now) {";
+const CODE_SEEN_DIFFERS: &str = "        let stale = self.code_seen != Some(now);";
 const CODE_SEEN_FOLLOWS: &str = "        if added && self.code_seen == Some(before) {";
 const WASM32_SH: &str = "scripts/ci/wasm32.sh";
 const FAST_MODEL_RS: &str = "crates/kome-testkit/src/fast.rs";
@@ -717,7 +717,8 @@ pub const RULES: &[Rule] = &[
         about: "表はコードの頁の変更の番号を覚え、合わせるときと埋めるときに番号が違えば書き込みの側を空ける。bar_writes の呼び忘れで変換済みのコードの頁へ書かせない (自前レビュー 538391c §S5)",
         check: code_changes,
         keeps: &[
-            Keep { path: FAST_RS, needle: "    pub fn sync(&mut self, kernel: &Kernel, code: &CodePages) -> bool {", why: "合わせる口がコードの頁の集まりを引数に取る (渡し忘れがコンパイルエラーになる)", broken: "    pub fn sync(&mut self, kernel: &Kernel) -> bool {" },
+            Keep { path: FAST_RS, needle: "    pub fn sync(&mut self, kernel: &Kernel, code: &CodePages) -> Synced {", why: "合わせる口がコードの頁の集まりを引数に取る (渡し忘れがコンパイルエラーになる)", broken: "    pub fn sync(&mut self, kernel: &Kernel) -> Synced {" },
+            Keep { path: FAST_RS, needle: "        let barred = self.align_code(code);\n        match (flushed, barred) {\n            (true, _) => Synced::Flushed,\n            (false, true) => Synced::WritesBarred,\n            (false, false) => Synced::Unchanged,", why: "書き込みの側を空けた合わせを Unchanged と答えない (表の写しを持つ実行器が古い写しを使い続ける)", broken: "        let barred = self.align_code(code);\n        match (flushed, barred) {\n            (true, _) => Synced::Flushed,\n            (false, true) => Synced::Unchanged,\n            (false, false) => Synced::Unchanged," },
             Keep { path: FAST_RS, needle: "        self.align(Some((kernel.instance(), generation)));\n        self.align_code(code);", why: "埋める操作も、コードの頁の変更の番号に合わせてから埋める", broken: "        self.align(Some((kernel.instance(), generation)));" },
             Keep { path: FAST_RS, needle: "        if added {\n            self.changes = changes;\n        }", why: "頁を新しく加えたら変更の番号を進める", broken: "        let _ = changes;" },
             Keep { path: FAST_RS, needle: "fn a_table_notices_code_pages_added_through_another_table() {", why: "別の表を通して加えたコードの頁へ、bar_writes を呼ばない表からも書けない", broken: "fn code_pages_added() {" },
@@ -744,7 +745,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: "lean/Kome/Tlb.lean", needle: "        changes := if s.code v.spot = false then s.changes + 1 else s.changes", why: "Lean のモデルが、新しく加えたコードの頁で回数を進める", broken: "        changes := s.changes" },
         ],
         breaks: &[
-            |repo| repo.edit(FAST_RS, |text| text.replace(CODE_SEEN_DIFFERS, "        if self.code_seen.is_none() {")),
+            |repo| repo.edit(FAST_RS, |text| text.replace(CODE_SEEN_DIFFERS, "        let stale = self.code_seen.is_none();")),
             |repo| repo.edit(FAST_RS, |text| text.replace(CODE_SEEN_FOLLOWS, "        if added {")),
         ],
     },

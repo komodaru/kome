@@ -83,7 +83,7 @@ pub use backend::{
 pub use effect::{Completion, CompletionKind, Effect};
 pub use error::{Error, Invariant, Refusal, Resource};
 pub use exec::{Contexts, Executor, Loaded, NotFinished, NotRun, NotStarted, Ran, StartedRun, Stopped, finish_run, run_once, run_permit, start_run};
-pub use fast::{BackingPage, CodePages, LinearContents, LinearLayout, LinearOffset, NotFast, NotPlaced, SoftTlb, TlbEntry, TlbWord, Translator};
+pub use fast::{BackingPage, CodePages, LinearContents, LinearLayout, LinearOffset, NotFast, NotPlaced, SoftTlb, Synced, TlbEntry, TlbWord, Translator};
 pub use id::{BackingId, ChannelId, Id, IoId, Kind, ObjectId, ProcessId, Tag, ThreadId, TimerId, kind};
 pub use input::{Input, Reply};
 pub use ipc::{ChannelCreated, ChannelSpec, End, Framing, Messages, Parcel, Received, Sent};

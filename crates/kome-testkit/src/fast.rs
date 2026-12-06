@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kome::{
     Access, BackingId, BackingPage, CodePages, Error, GuestAddr, Kernel, LinearLayout, MapChange, MapGen, MemFaultKind, NotFast, NotPlaced, PageSize, ProcessId, Refusal,
-    RunPermit, SoftTlb, SpaceObserver, Translator,
+    RunPermit, SoftTlb, SpaceObserver, Synced, Translator,
 };
 
 use crate::pages::{Expect, Pages, Touch};
@@ -110,7 +110,11 @@ impl Fast {
         if self.behind.remove(&process)
             && let Some(tlb) = self.tlbs.get_mut(&process)
         {
-            tlb.sync(kernel, &self.code);
+            let before = tlb.entries().to_vec();
+            // 変えていないと答えた合わせは、項目を一つも変えていない (表の写しを持つ実行器が写し直さない根拠)。
+            if tlb.sync(kernel, &self.code) == Synced::Unchanged {
+                assert_eq!(tlb.entries(), before.as_slice(), "Unchanged と答えた合わせが項目を変えた");
+            }
         }
     }
 

@@ -81,7 +81,9 @@ Host が守ること:
 
 - アドレス空間を変える操作は、通知つきの口で呼び、その受け取り手に全ての表を入れる。
   実行を始めるたびに、変換したコードが表を読む前に `SoftTlb::sync` を呼ぶ (写しから復元した後と、
-  通知を取りこぼした後の表は、ここで空になる)。線形領域の中で実体を動かした後は `SoftTlb::flush` を呼ぶ。
+  通知を取りこぼした後の表は、ここで空になる)。`sync` は項目をどう変えたかを `Synced` で返す。表の写しを持つ
+  実行器は `Synced::Unchanged` のときだけ前の写しを使い続け、それ以外は写し直す (`flush`・`fill`・`protect_code`・
+  `bar_writes`・通知も項目を変えるので、それらの後も写し直す)。線形領域の中で実体を動かした後は `SoftTlb::flush` を呼ぶ。
   プロセスが終了したら (`Effect::ProcessExited`) `SpaceObserver::cleared` を呼ぶ。
 - コードを変換する前に `SoftTlb::protect_code` を呼ぶ。変換する側がどの実行の中にいるかを `Translator` で示す
   (実行の中なら `Translator::Run(&実行権)`、実行の合間なら `Translator::Idle`)。その実行のほかに実行権を

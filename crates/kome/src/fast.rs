@@ -784,6 +784,18 @@ pub enum Translator<'a> {
     Idle,
 }
 
+/// [`SoftTlb::sync`] が項目をどう変えたか。表の写しを持つ実行器は `Unchanged` のときだけ写しを使い続けてよい。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Synced {
+    /// アドレス空間もコードの頁の集まりも覚えたものと同じで、項目を何も変えていない。
+    Unchanged,
+    /// アドレス空間は同じだが、コードの頁の集まりが変わったので、全ての項目の書き込みの側を空けた。
+    WritesBarred,
+    /// アドレス空間が覚えたものと違った (通知の取りこぼし、復元、プロセスの終了) ので、全ての項目を空にした。
+    Flushed,
+}
+
 /// 表を埋められなかった理由。どれも、そのアクセスを基準の経路で行えば正しい結果になる。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotFast {
@@ -1073,7 +1085,8 @@ impl<W: TlbWord> SoftTlb<W> {
 
     /// 項目を `kernel` の今のアドレス空間に合わせる。最後に合わせた (通知を受けた) 実行インスタンスと世代が
     /// 今と違えば、通知を取りこぼしている (観測の無い `map`・`unmap`・`protect`、写しからの復元、
-    /// プロセスの終了) ので、全ての項目を空にする。空にしたかを返す。
+    /// プロセスの終了) ので、全ての項目を空にする。項目を変えたかを [`Synced`] で返す (表の写しを持つ実行器は、
+    /// [`Synced::Unchanged`] なら写し直さなくてよい)。
     ///
     /// 当たった項目は照合なしで使われるので、実行器は実行を始めるたびに、変換したコードが表を読む前に
     /// これを呼ぶ (実行の間はアドレス空間が変わらない。変えるのは単一 writer で、その間は実行していない)。
@@ -1083,28 +1096,34 @@ impl<W: TlbWord> SoftTlb<W> {
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 項目は `kernel` の今のアドレス空間と合っている。合っていなかった (世代か実行インスタンスが違う、プロセスが無い) なら全ての項目を空にして真、合っていれば何も変えずに偽。`code` の変更の番号が覚えたものと違えば、全ての項目の書き込みの側を空けて番号を覚える @test(a_table_that_missed_a_change_empties_itself_before_it_is_used) @test(a_table_notices_code_pages_added_through_another_table)
+    /// - 後: 項目は `kernel` の今のアドレス空間と合っている。合っていなかった (世代か実行インスタンスが違う、プロセスが無い) なら全ての項目を空にして `Flushed`。`code` の変更の番号が覚えたものと違えば、全ての項目の書き込みの側を空けて番号を覚え、空にしていなければ `WritesBarred`。どちらでもなければ項目を何も変えずに `Unchanged` @test(a_table_that_missed_a_change_empties_itself_before_it_is_used) @test(a_table_notices_code_pages_added_through_another_table)
     /// - 変える: self.entries, self.origins, self.seen, self.code_seen
-    pub fn sync(&mut self, kernel: &Kernel, code: &CodePages) -> bool {
+    pub fn sync(&mut self, kernel: &Kernel, code: &CodePages) -> Synced {
         let flushed = self.align(kernel.map_generation(self.process).ok().map(|generation| (kernel.instance(), generation)));
-        self.align_code(code);
-        flushed
+        let barred = self.align_code(code);
+        match (flushed, barred) {
+            (true, _) => Synced::Flushed,
+            (false, true) => Synced::WritesBarred,
+            (false, false) => Synced::Unchanged,
+        }
     }
 
     /// 書き込みの側を `code` の今の変更の番号に合わせる。違えば全ての項目の書き込みの側を空ける。
     ///
     /// # 契約
     /// - 前: なし
-    /// - 後: 番号が覚えたものと違えば全ての項目の書き込みの側が当たらない。どちらも番号を覚える @test(a_table_notices_code_pages_added_through_another_table)
+    /// - 後: 番号が覚えたものと違えば全ての項目の書き込みの側が当たらず真、同じなら何も変えずに偽。どちらも番号を覚える @test(a_table_notices_code_pages_added_through_another_table)
     /// - 変える: self.entries, self.code_seen
-    fn align_code(&mut self, code: &CodePages) {
+    fn align_code(&mut self, code: &CodePages) -> bool {
         let now = (code.set, code.changes());
-        if self.code_seen != Some(now) {
+        let stale = self.code_seen != Some(now);
+        if stale {
             for entry in self.entries.iter_mut() {
                 entry.write = W::NEVER;
             }
             self.code_seen = Some(now);
         }
+        stale
     }
 
     /// 項目を、今のアドレス空間 `now` (実行インスタンスと世代。プロセスが無ければ `None`) に合わせる。
@@ -1366,14 +1385,14 @@ mod tests {
         let position = Some(LinearOffset::new(2 * PAGE + 2 * PAGE + 0x123));
         tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
         // 埋めた時に合わせてあるので、何も変えない。
-        assert!(!tlb.sync(&kernel, &code));
+        assert_eq!(tlb.sync(&kernel, &code), Synced::Unchanged);
         assert_eq!(tlb.probe(addr, Access::Read), position);
         // 観測を通さずに外すと、項目はまだ当たる (照合なしで使われる)。合わせると消える。
         kernel.unmap(process, range(0x8000, PAGE)).unwrap();
         assert_eq!(tlb.probe(addr, Access::Read), position);
-        assert!(tlb.sync(&kernel, &code));
+        assert_eq!(tlb.sync(&kernel, &code), Synced::Flushed);
         assert_eq!(tlb.probe(addr, Access::Read), None);
-        assert!(!tlb.sync(&kernel, &code));
+        assert_eq!(tlb.sync(&kernel, &code), Synced::Unchanged);
         // 埋める操作は、自分で合わせてから基準の経路で引く。外した頁は基準の経路と同じ失敗になる。
         map_observed(&mut kernel, &mut tlb, process, range(0x8000, PAGE), backed(backing, 2 * PAGE), Prot::READ_WRITE).unwrap();
         tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
@@ -1387,23 +1406,23 @@ mod tests {
         protect_observed(&mut kernel, &mut tlb, process, range(0x9000, PAGE), Prot::READ).unwrap();
         assert_eq!(tlb.probe(addr, Access::Read), None);
         // 空にした後は世代を覚えていないので、次の通知もまた空にし、合わせ直せば続きを追える。
-        assert!(tlb.sync(&kernel, &code));
+        assert_eq!(tlb.sync(&kernel, &code), Synced::Flushed);
         tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
         protect_observed(&mut kernel, &mut tlb, process, range(0x9000, PAGE), Prot::READ_WRITE).unwrap();
         assert_eq!(tlb.probe(addr, Access::Read), position);
         // 写しから復元した状態は、世代が同じでも別の実行インスタンスなので、合わせると空になる。
         let restored = kernel.snapshot().unwrap().restore(InstanceId::new(2)).unwrap().0;
         assert_eq!(restored.map_generation(process), kernel.map_generation(process));
-        assert!(tlb.sync(&restored, &code));
+        assert_eq!(tlb.sync(&restored, &code), Synced::Flushed);
         assert_eq!(tlb.probe(addr, Access::Read), None);
-        assert!(!tlb.sync(&restored, &code));
+        assert_eq!(tlb.sync(&restored, &code), Synced::Unchanged);
         // 復元した状態に合わせた表を元の状態で使う前に合わせると、また空になる。
         tlb.fill(&restored, &layout, &code, addr, Access::Read).unwrap();
-        assert!(tlb.sync(&kernel, &code));
+        assert_eq!(tlb.sync(&kernel, &code), Synced::Flushed);
         // 外から flush した表は、どの状態とも合っていないと扱う。
         tlb.fill(&kernel, &layout, &code, addr, Access::Read).unwrap();
         tlb.flush();
-        assert!(tlb.sync(&kernel, &code));
+        assert_eq!(tlb.sync(&kernel, &code), Synced::Flushed);
     }
 
     #[test]
@@ -1631,14 +1650,14 @@ mod tests {
         // 実体の頁 0 と 1 を、実行できる場所 (0x1000) と書ける場所 (0x5000) に見せる。
         map_observed(&mut kernel, &mut late, process, range(0x1000, 2 * PAGE), backed(backing, 0), Prot::READ_EXECUTE).unwrap();
         map_observed(&mut kernel, &mut late, process, range(0x5000, 2 * PAGE), backed(backing, 0), Prot::READ_WRITE).unwrap();
-        other.sync(&kernel, &code);
+        assert_eq!(other.sync(&kernel, &code), Synced::Flushed);
         late.fill(&kernel, &layout, &code, GuestAddr::new(0x5008), Access::Write).unwrap();
         assert!(late.probe(GuestAddr::new(0x5008), Access::Write).is_some());
         // 別の表が頁 0 を加える。遅れた表は知らない。
         other.protect_code(&kernel, &mut code, GuestAddr::new(0x1000), Translator::Idle).unwrap();
         // 遅れた表が頁 1 を加えても、頁 0 のことはまだ知らない。合わせると、頁 0 の書き込みの側も空く。
         late.protect_code(&kernel, &mut code, GuestAddr::new(0x2000), Translator::Idle).unwrap();
-        late.sync(&kernel, &code);
+        assert_eq!(late.sync(&kernel, &code), Synced::WritesBarred);
         assert_eq!(late.probe(GuestAddr::new(0x5008), Access::Write), None, "遅れていた間に加わったコードの頁へ書ける");
     }
 
@@ -1817,7 +1836,7 @@ mod tests {
         assert_eq!(code.protect(page), Ok(false));
         assert_eq!(code.changes(), 1);
         // 合わせると、アドレス空間は合っているので空にはしないが、書き込みの側は全て空く。読み出しは当たる。
-        assert!(!written.sync(&kernel, &code));
+        assert_eq!(written.sync(&kernel, &code), Synced::WritesBarred);
         assert_eq!((written.probe(code_addr, Access::Write), written.probe(neighbour, Access::Write)), (None, None));
         assert!(written.probe(code_addr, Access::Read).is_some());
         // コードの頁は遅い経路へ落ち、隣の頁は埋め直せば書ける。
@@ -1825,7 +1844,7 @@ mod tests {
         written.fill(&kernel, &layout, &code, neighbour, Access::Write).unwrap();
         assert!(written.probe(neighbour, Access::Write).is_some());
         // 合わせた後は、何度合わせても書き込みの側を空けない。
-        assert!(!written.sync(&kernel, &code));
+        assert_eq!(written.sync(&kernel, &code), Synced::Unchanged);
         assert!(written.probe(neighbour, Access::Write).is_some());
         // 埋める操作も番号を見る: 合わせる前に別の頁が加わっていれば、埋める前に書き込みの側を空ける。
         let other = kernel.create_backing(writer, PAGE).unwrap();
@@ -1854,7 +1873,7 @@ mod tests {
             // 旧い集まりに B を加える (番号 1)。writer には知らせず、writer は合わせてから A を書ける項目を持つ。
             running.protect_code(&kernel, &mut old, GuestAddr::new(0x2000), Translator::Idle).unwrap();
             assert_eq!(old.changes(), 1);
-            written.sync(&kernel, &old);
+            assert_eq!(written.sync(&kernel, &old), Synced::Flushed);
             written.fill(&kernel, &layout, &old, GuestAddr::new(0x5010), Access::Write).unwrap();
             assert!(written.probe(GuestAddr::new(0x5010), Access::Write).is_some());
             (kernel, written, running, old)
@@ -1866,7 +1885,7 @@ mod tests {
         assert_ne!(fresh.set, old.set);
         running.protect_code(&kernel, &mut fresh, GuestAddr::new(0x1000), Translator::Idle).unwrap();
         assert_eq!(fresh.changes(), old.changes());
-        written.sync(&kernel, &fresh);
+        assert_eq!(written.sync(&kernel, &fresh), Synced::WritesBarred);
         assert_eq!(written.probe(a, Access::Write), None, "差し替えた集まりに加えた頁へ、速い経路で書けた");
         assert!(written.probe(a, Access::Read).is_some());
         // 同じ集まりを空にして A を加える: 番号は 2 に進み、writer は気づく。
@@ -1876,7 +1895,7 @@ mod tests {
         assert_eq!((same.len(), same.changes(), same.set), (0, 1, set));
         running.protect_code(&kernel, &mut same, GuestAddr::new(0x1000), Translator::Idle).unwrap();
         assert_eq!(same.changes(), 2);
-        written.sync(&kernel, &same);
+        assert_eq!(written.sync(&kernel, &same), Synced::WritesBarred);
         assert_eq!(written.probe(a, Access::Write), None);
         // 発行した数が溢れるなら、何も変えずに拒む。
         let (mut kernel, ..) = setup();
@@ -1905,7 +1924,7 @@ mod tests {
         code.clear();
         assert!(code.is_empty());
         assert_eq!((code.set, code.changes()), (set, changes));
-        assert!(!tlb.sync(&kernel, &code));
+        assert_eq!(tlb.sync(&kernel, &code), Synced::Unchanged);
         assert!(tlb.probe(GuestAddr::new(0x6010), Access::Write).is_some());
         // 空にした頁は、また速い経路で書ける。
         tlb.fill(&kernel, &layout, &code, GuestAddr::new(0x5010), Access::Write).unwrap();
