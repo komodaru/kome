@@ -713,6 +713,18 @@ pub const RULES: &[Rule] = &[
         ],
     },
     Rule {
+        id: "tlb-edits",
+        about: "速い経路の表の項目を変える関数は、変えた回数 (SoftTlb::edits) も変える。表の写しを持つ実行器 (sake の wasmi) は回数が同じなら写し直さないので、数え忘れると古い項目で実行する",
+        check: tlb_edits,
+        keeps: &[
+            Keep { path: FAST_RS, needle: "fn a_table_counts_every_edit_of_its_entries() {", why: "操作ごとに、項目を変えたときだけ回数が進むことを確かめる", broken: "fn edits_counted() {" },
+            Keep { path: FAST_MODEL_RS, needle: "        self.edits_agree();", why: "参照モデルとの照合が、回数が同じなら項目も同じことを比べるたびに確かめる", broken: "" },
+        ],
+        breaks: &[
+            |repo| repo.edit(FAST_RS, |text| text.replacen("/// - 変える: self.entries, self.edits, self.origins\n", "/// - 変える: self.entries, self.origins\n", 1)),
+        ],
+    },
+    Rule {
         id: "code-changes",
         about: "表はコードの頁の変更の番号を覚え、合わせるときと埋めるときに番号が違えば書き込みの側を空ける。bar_writes の呼び忘れで変換済みのコードの頁へ書かせない (自前レビュー 538391c §S5)",
         check: code_changes,
@@ -2099,6 +2111,15 @@ fn weekly_mutants(repo: &Repo, report: &mut Report) {
     }
     if !text.contains("name: mutants-${{ matrix.shard }}\n") {
         report.add_at(repo, WEEKLY, "cargo mutants", "生き残った変異の一覧を、分け前ごとの名前で残していない (同じ名前では上書きの衝突で失敗する)");
+    }
+}
+
+fn tlb_edits(repo: &Repo, report: &mut Report) {
+    // 「変える」に項目がある契約は回数も挙げる。挙げた回数を本体が変えることは契約の検査 (contracts) が確かめる。
+    for (at, line) in repo.text(FAST_RS).lines().enumerate() {
+        if line.trim_start().starts_with("/// - 変える:") && line.contains("self.entries") && !line.contains("self.edits") {
+            report.add(FAST_RS, at.saturating_add(1), "表の項目を変える関数は、変えた回数 self.edits も変える (SoftTlb::edited)");
+        }
     }
 }
 

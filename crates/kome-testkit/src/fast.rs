@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kome::{
     Access, BackingId, BackingPage, CodePages, Error, GuestAddr, Kernel, LinearLayout, MapChange, MapGen, MemFaultKind, NotFast, NotPlaced, PageSize, ProcessId, Refusal,
-    RunPermit, SoftTlb, SpaceObserver, Synced, Translator,
+    RunPermit, SoftTlb, SpaceObserver, Synced, TlbEntry, Translator,
 };
 
 use crate::pages::{Expect, Pages, Touch};
@@ -65,6 +65,8 @@ pub struct Fast {
     wrote: BTreeMap<ProcessId, BTreeSet<Spot>>,
     /// コードを変換したことを [`SoftTlb::bar_writes`] で知らされていない表のプロセス。
     behind: BTreeSet<ProcessId>,
+    /// 前に比べた時の、表ごとの変えた回数 ([`SoftTlb::edits`]) と項目。回数が同じなら項目も同じでなければならない。
+    edits: BTreeMap<ProcessId, (u64, Vec<TlbEntry<u32>>)>,
 }
 
 /// 全てのコードを捨てるやり方。
@@ -102,6 +104,7 @@ impl Fast {
             writable: BTreeMap::new(),
             wrote: BTreeMap::new(),
             behind: BTreeSet::new(),
+            edits: BTreeMap::new(),
         })
     }
 
@@ -123,6 +126,18 @@ impl Fast {
         let behind: Vec<ProcessId> = self.behind.iter().copied().collect();
         for process in behind {
             self.catch_up_one(kernel, process);
+        }
+        self.edits_agree();
+    }
+
+    /// 変えた回数が前に比べた時と同じ表は、項目も同じ (表の写しを持つ実行器が写し直さない根拠)。
+    fn edits_agree(&mut self) {
+        for (process, tlb) in &self.tlbs {
+            let now = (tlb.edits(), tlb.entries());
+            if let Some((edits, entries)) = self.edits.get(process) {
+                assert!(*edits != now.0 || entries.as_slice() == now.1, "{process:?} の表の変えた回数が {edits} のまま、項目が変わった");
+            }
+            self.edits.insert(*process, (now.0, now.1.to_vec()));
         }
     }
 

@@ -840,6 +840,8 @@ pub struct SoftTlb<W: TlbWord> {
     seen: Option<(InstanceId, MapGen)>,
     /// 書き込みの側が合っているコードの頁の集まりの識別と変更の番号 ([`CodePages::changes`])。分からなければ `None`。
     code_seen: Option<(CodeSet, u64)>,
+    /// 項目を変えた回数 ([`SoftTlb::edits`])。
+    edits: u64,
 }
 
 impl<W: TlbWord> SoftTlb<W> {
@@ -855,7 +857,7 @@ impl<W: TlbWord> SoftTlb<W> {
         if !slots.is_power_of_two() || page.bytes() < 2 {
             return Err(Error::Refused(Refusal::Misaligned));
         }
-        Ok(SoftTlb { process, page, entries: List::filled(TlbEntry::EMPTY, slots)?, origins: List::filled(None, slots)?, dirty: List::new(), seen: None, code_seen: None })
+        Ok(SoftTlb { process, page, entries: List::filled(TlbEntry::EMPTY, slots)?, origins: List::filled(None, slots)?, dirty: List::new(), seen: None, code_seen: None, edits: 0 })
     }
 
     /// このプロセスの表である。
@@ -876,6 +878,27 @@ impl<W: TlbWord> SoftTlb<W> {
     #[must_use]
     pub const fn page(&self) -> PageSize {
         self.page
+    }
+
+    /// 項目を変えた回数。項目を一つでも変えうる操作は数を進め、何も変えなかった `sync`・通知・`drop_range` は
+    /// 進めない。表の写しを持つ実行器は、写した時と同じ数なら写し直さなくてよい。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 項目を変えた回数。同じ数を返した二つの時点の間で、項目は一つも変わっていない @test(a_table_counts_every_edit_of_its_entries)
+    #[must_use]
+    pub const fn edits(&self) -> u64 {
+        self.edits
+    }
+
+    /// 項目を変えたことを数える (一周しない: u64)。
+    ///
+    /// # 契約
+    /// - 前: なし
+    /// - 後: 項目を変えた回数が一つ進む @test(a_table_counts_every_edit_of_its_entries)
+    /// - 変える: self.edits
+    fn edited(&mut self) {
+        self.edits = self.edits.wrapping_add(1);
     }
 
     /// 項目の列。変換したコードは、この列の番地と [`TlbEntry`] の並びを使って直接読む。
@@ -943,8 +966,8 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 前: なし
     /// - 拒む: 基準の経路が拒むなら同じ `Kernel` か `Fault`。表に載せられない頁や、コードの頁への書き込みは `Slow` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(what_the_table_cannot_hold_goes_to_the_slow_path)
     /// - 後: `addr` の頁の項目が、基準の経路と同じ実体の位置へ写り、許された側だけが当たる。コードの頁と、まだ書かれていない頁は書き込みの側が当たらない。書き込みで埋めた頁は書かれた頁に入る @inv(MEM-4) @test(a_filled_page_is_hit_with_the_position_of_the_reference_path) @test(a_page_holding_translated_code_is_never_written_through_the_table)
-    /// - 変える: self.entries, self.origins, self.dirty, self.seen, self.code_seen
-    /// - 失敗: 変えうる self.entries, self.origins, self.seen, self.code_seen — 項目が今のアドレス空間と合っていなかった (通知を取りこぼした、別の実行インスタンス) なら、拒む前に全てを空にしている。コードの頁の変更の番号が違えば、書き込みの側を空けている。合っていたなら何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
+    /// - 変える: self.entries, self.edits, self.origins, self.dirty, self.seen, self.code_seen
+    /// - 失敗: 変えうる self.entries, self.edits, self.origins, self.seen, self.code_seen — 項目が今のアドレス空間と合っていなかった (通知を取りこぼした、別の実行インスタンス) なら、拒む前に全てを空にしている。コードの頁の変更の番号が違えば、書き込みの側を空けている。合っていたなら何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
     /// - 順序: 埋める前に [`SoftTlb::sync`] で今のアドレス空間と合わせる @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
     pub fn fill(&mut self, kernel: &Kernel, layout: &LinearLayout, code: &CodePages, addr: GuestAddr, access: Access) -> Result<TlbEntry<W>, NotFast> {
         // 合わせる (`sync`) のと引くのを、プロセスの一度の引き当てで済ませる。
@@ -975,6 +998,7 @@ impl<W: TlbWord> SoftTlb<W> {
         // 項目の位置は、項目の数より小さい (`slot`)。
         *self.entries.get_mut(slot).ok_or(BROKEN)? = entry;
         *self.origins.get_mut(slot).ok_or(BROKEN)? = Some(origin);
+        self.edited();
         Ok(entry)
     }
 
@@ -1020,7 +1044,7 @@ impl<W: TlbWord> SoftTlb<W> {
     /// - 前: なし
     /// - 拒む: `by` が `Run` で、その実行権をこの `Kernel` が貸していなければ `Kernel(Foreign)` か `Kernel(Refused(StalePermit))`、その実行のプロセスが表のプロセスでなければ `Kernel(Refused(RunOfAnotherProcess))` @test(code_is_protected_only_from_inside_the_one_run_of_its_process)。`by` の実行のほかに実行権を貸していれば `Kernel(Refused(CodeWritersRunning))` @test(code_is_not_protected_while_another_worker_runs) @test(code_is_protected_only_from_inside_the_one_run_of_its_process)。基準の経路が実行を拒むなら同じ `Kernel` か `Fault`。集まりを伸ばせなければ `Kernel(Exhausted(HostMemory))` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 後: `addr` を含む実体の頁が `code` に入り、この表のその頁の書き込みの側は当たらない。その頁を返す @test(a_page_holding_translated_code_is_never_written_through_the_table)
-    /// - 変える: self.entries, self.code_seen, code.pages, code.changes
+    /// - 変える: self.entries, self.edits, self.code_seen, code.pages, code.changes
     /// - 失敗: 何も変えない @test(a_fill_fails_exactly_as_the_reference_path_does) @test(code_is_protected_only_from_inside_the_one_run_of_its_process)
     pub fn protect_code(&mut self, kernel: &Kernel, code: &mut CodePages, addr: GuestAddr, by: Translator<'_>) -> Result<BackingPage, NotFast> {
         let own = match by {
@@ -1056,12 +1080,17 @@ impl<W: TlbWord> SoftTlb<W> {
     /// # 契約
     /// - 前: なし
     /// - 後: `page` と同じバイトを写す項目の書き込みの側が当たらず、読み出しの側と他の項目は変わらない @test(a_table_with_another_page_size_never_writes_to_translated_code) @test(code_pages_refuse_a_page_of_another_granule)
-    /// - 変える: self.entries
+    /// - 変える: self.entries, self.edits
     pub fn bar_writes(&mut self, page: BackingPage) {
+        let mut barred = false;
         for (entry, origin) in self.entries.iter_mut().zip(self.origins.iter()) {
             if origin.is_some_and(|origin| origin.page.overlaps(&page)) {
                 entry.write = W::NEVER;
+                barred = true;
             }
+        }
+        if barred {
+            self.edited();
         }
     }
 
@@ -1073,7 +1102,7 @@ impl<W: TlbWord> SoftTlb<W> {
     /// # 契約
     /// - 前: なし
     /// - 後: 書かれた頁を一度ずつ `visit` へ渡して覚えを空にし、全ての項目の書き込みの側が当たらない @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
-    /// - 変える: self.dirty, self.entries
+    /// - 変える: self.dirty, self.entries, self.edits
     pub fn take_dirty(&mut self, mut visit: impl FnMut(BackingPage)) {
         while let Some(page) = self.dirty.pop() {
             visit(page);
@@ -1081,6 +1110,7 @@ impl<W: TlbWord> SoftTlb<W> {
         for entry in self.entries.iter_mut() {
             entry.write = W::NEVER;
         }
+        self.edited();
     }
 
     /// 項目を `kernel` の今のアドレス空間に合わせる。最後に合わせた (通知を受けた) 実行インスタンスと世代が
@@ -1097,7 +1127,7 @@ impl<W: TlbWord> SoftTlb<W> {
     /// # 契約
     /// - 前: なし
     /// - 後: 項目は `kernel` の今のアドレス空間と合っている。合っていなかった (世代か実行インスタンスが違う、プロセスが無い) なら全ての項目を空にして `Flushed`。`code` の変更の番号が覚えたものと違えば、全ての項目の書き込みの側を空けて番号を覚え、空にしていなければ `WritesBarred`。どちらでもなければ項目を何も変えずに `Unchanged` @test(a_table_that_missed_a_change_empties_itself_before_it_is_used) @test(a_table_notices_code_pages_added_through_another_table)
-    /// - 変える: self.entries, self.origins, self.seen, self.code_seen
+    /// - 変える: self.entries, self.edits, self.origins, self.seen, self.code_seen
     pub fn sync(&mut self, kernel: &Kernel, code: &CodePages) -> Synced {
         let flushed = self.align(kernel.map_generation(self.process).ok().map(|generation| (kernel.instance(), generation)));
         let barred = self.align_code(code);
@@ -1113,7 +1143,7 @@ impl<W: TlbWord> SoftTlb<W> {
     /// # 契約
     /// - 前: なし
     /// - 後: 番号が覚えたものと違えば全ての項目の書き込みの側が当たらず真、同じなら何も変えずに偽。どちらも番号を覚える @test(a_table_notices_code_pages_added_through_another_table)
-    /// - 変える: self.entries, self.code_seen
+    /// - 変える: self.entries, self.edits, self.code_seen
     fn align_code(&mut self, code: &CodePages) -> bool {
         let now = (code.set, code.changes());
         let stale = self.code_seen != Some(now);
@@ -1122,6 +1152,7 @@ impl<W: TlbWord> SoftTlb<W> {
                 entry.write = W::NEVER;
             }
             self.code_seen = Some(now);
+            self.edited();
         }
         stale
     }
@@ -1132,7 +1163,7 @@ impl<W: TlbWord> SoftTlb<W> {
     /// # 契約
     /// - 前: なし
     /// - 後: `now` が覚えたものと違うか `None` なら全ての項目を空にして真、同じなら何も変えずに偽。どちらも `now` を覚える @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
-    /// - 変える: self.entries, self.origins, self.seen
+    /// - 変える: self.entries, self.edits, self.origins, self.seen
     fn align(&mut self, now: Option<(InstanceId, MapGen)>) -> bool {
         let stale = now.is_none() || now != self.seen;
         if stale {
@@ -1148,13 +1179,14 @@ impl<W: TlbWord> SoftTlb<W> {
     /// # 契約
     /// - 前: なし
     /// - 後: 全ての項目が空になり、書かれた頁の覚えは残る。次の [`SoftTlb::sync`] までは、どのアドレス空間に合わせたかを忘れる @test(a_change_of_the_address_space_empties_exactly_the_pages_it_covers)
-    /// - 変える: self.entries, self.origins, self.seen
+    /// - 変える: self.entries, self.edits, self.origins, self.seen
     pub fn flush(&mut self) {
         for (entry, origin) in self.entries.iter_mut().zip(self.origins.iter_mut()) {
             *entry = TlbEntry::EMPTY;
             *origin = None;
         }
         self.seen = None;
+        self.edited();
     }
 
     /// `range` に重なる頁の項目を空にする。
@@ -1162,14 +1194,36 @@ impl<W: TlbWord> SoftTlb<W> {
     /// # 契約
     /// - 前: なし
     /// - 後: `range` に重なる頁の項目だけが空になる @test(a_change_of_the_address_space_empties_exactly_the_pages_it_covers)
-    /// - 変える: self.entries, self.origins
+    /// - 変える: self.entries, self.edits, self.origins
     fn drop_range(&mut self, range: GuestRange) {
         let (first, last) = (self.base(range.start().get()), self.base(range.last().get()));
-        for (entry, origin) in self.entries.iter_mut().zip(self.origins.iter_mut()) {
-            if origin.is_some_and(|origin| first <= origin.guest && origin.guest <= last) {
-                *entry = TlbEntry::EMPTY;
-                *origin = None;
+        let shift = self.page.bytes().trailing_zeros();
+        let pages = last.wrapping_sub(first).wrapping_shr(shift);
+        let mut dropped = false;
+        if usize::try_from(pages).is_ok_and(|pages| pages < self.entries.len()) {
+            // 範囲の頁が項目の数より少なければ、それぞれの頁の項目だけを見る (頁は一つの項目にしか入らない)。
+            for number in first.wrapping_shr(shift)..=last.wrapping_shr(shift) {
+                let guest = number.wrapping_shl(shift);
+                let Some(slot) = self.slot(guest) else { continue };
+                if let (Some(entry), Some(origin)) = (self.entries.get_mut(slot), self.origins.get_mut(slot))
+                    && origin.is_some_and(|origin| origin.guest == guest)
+                {
+                    *entry = TlbEntry::EMPTY;
+                    *origin = None;
+                    dropped = true;
+                }
             }
+        } else {
+            for (entry, origin) in self.entries.iter_mut().zip(self.origins.iter_mut()) {
+                if origin.is_some_and(|origin| first <= origin.guest && origin.guest <= last) {
+                    *entry = TlbEntry::EMPTY;
+                    *origin = None;
+                    dropped = true;
+                }
+            }
+        }
+        if dropped {
+            self.edited();
         }
     }
 }
@@ -1554,6 +1608,51 @@ mod tests {
             assert_eq!(SoftTlb::<u32>::new(process, page, slots).err(), Some(Error::Refused(Refusal::Misaligned)));
         }
         assert!(SoftTlb::<u64>::new(process, PageSize::new(2).unwrap(), 1).is_ok());
+    }
+
+    /// 項目を変えた操作だけが変えた回数を進める。範囲の変更は、項目の数より狭くても広くても、範囲の頁の項目
+    /// だけを空にする (同じ項目に入る別の頁は残す)。
+    #[test]
+    fn a_table_counts_every_edit_of_its_entries() {
+        let (mut kernel, process, backing, layout) = world();
+        let code = kernel.code_pages(page()).unwrap();
+        let mut tlb: SoftTlb<u32> = SoftTlb::new(process, page(), 4).unwrap();
+        assert_eq!(tlb.edits(), 0);
+        map_observed(&mut kernel, &mut tlb, process, range(0x1000, 4 * PAGE), backed(backing, 0), Prot::READ_WRITE).unwrap();
+        map_observed(&mut kernel, &mut tlb, process, range(0x5000, 4 * PAGE), backed(backing, 0), Prot::READ_WRITE).unwrap();
+        assert_eq!(tlb.sync(&kernel, &code), Synced::Flushed);
+        let flushed = tlb.edits();
+        assert_eq!(tlb.sync(&kernel, &code), Synced::Unchanged);
+        assert_eq!(tlb.edits(), flushed);
+        // 0x1000 と 0x5000 は同じ項目に入る (項目 4 つ)。
+        tlb.fill(&kernel, &layout, &code, GuestAddr::new(0x1000), Access::Read).unwrap();
+        tlb.fill(&kernel, &layout, &code, GuestAddr::new(0x2000), Access::Read).unwrap();
+        let filled = tlb.edits();
+        assert_eq!(filled, flushed + 2);
+        // 埋めた頁と同じ項目に入る別の頁の変更は、何も変えない。
+        protect_observed(&mut kernel, &mut tlb, process, range(0x5000, PAGE), Prot::READ).unwrap();
+        assert_eq!(tlb.edits(), filled);
+        assert!(tlb.probe(GuestAddr::new(0x1000), Access::Read).is_some());
+        // 狭い範囲: 範囲の頁の項目だけが空く。
+        protect_observed(&mut kernel, &mut tlb, process, range(0x2000, PAGE), Prot::READ).unwrap();
+        assert_eq!(tlb.edits(), filled + 1);
+        assert_eq!((tlb.probe(GuestAddr::new(0x1000), Access::Read).is_some(), tlb.probe(GuestAddr::new(0x2000), Access::Read)), (true, None));
+        // 項目の数より広い範囲: 全ての項目を見て、範囲の頁だけを空にする。
+        tlb.fill(&kernel, &layout, &code, GuestAddr::new(0x2000), Access::Read).unwrap();
+        let refilled = tlb.edits();
+        protect_observed(&mut kernel, &mut tlb, process, range(0x3000, 6 * PAGE), Prot::READ).unwrap();
+        assert_eq!(tlb.edits(), refilled);
+        protect_observed(&mut kernel, &mut tlb, process, range(0x2000, 7 * PAGE), Prot::READ_WRITE).unwrap();
+        assert_eq!(tlb.edits(), refilled + 1);
+        assert_eq!((tlb.probe(GuestAddr::new(0x1000), Access::Read).is_some(), tlb.probe(GuestAddr::new(0x2000), Access::Read)), (true, None));
+        // 写していない頁の書き込みを閉じても何も変えない。写している頁なら変える。
+        let other = code.page_of(backing, BackingOffset::new(3 * PAGE));
+        tlb.bar_writes(other);
+        assert_eq!(tlb.edits(), refilled + 1);
+        tlb.bar_writes(code.page_of(backing, BackingOffset::new(0)));
+        assert_eq!(tlb.edits(), refilled + 2);
+        tlb.flush();
+        assert_eq!(tlb.edits(), refilled + 3);
     }
 
     #[test]
