@@ -276,3 +276,32 @@ fn a_guard_alias_from_another_file_of_the_crate_still_lends() {
     let apart = facts(&[("crates/g/src/guard.rs", alias), ("crates/h/src/lib.rs", user)], "crates/h/src/lib.rs");
     assert!(!apart[0].contains(" 変える=[self.state] "), "{}", apart[0]);
 }
+
+#[test]
+fn methods_returning_a_type_parameter_take_the_type_from_the_receivers_argument() {
+    let source = "pub struct Ctx<'a, D> { d: &'a mut D }\n\
+        impl<'a, D> Ctx<'a, D> {\n\
+        \x20   pub fn dll(&self) -> &D { &*self.d }\n\
+        \x20   pub fn dll_mut(&mut self) -> &mut D { &mut *self.d }\n\
+        }\n\
+        pub struct G { v: u32 }\n\
+        impl G {\n\
+        \x20   pub fn look(&self) -> u32 { self.v }\n\
+        \x20   pub fn bump(&mut self) { self.v += 1; }\n\
+        }\n\
+        pub struct Other { w: u32 }\n\
+        impl Other {\n\
+        \x20   pub fn look(&mut self) -> u32 { self.w += 1; self.w }\n\
+        }\n\
+        pub fn reads(ctx: &mut Ctx<'_, G>) -> u32 { ctx.dll().look() }\n\
+        pub fn reads_through_unique(ctx: &mut Ctx<'_, G>) -> u32 { ctx.dll_mut().look() }\n\
+        pub fn writes(ctx: &mut Ctx<'_, G>) { ctx.dll_mut().bump(); }\n";
+    let files = [("src/c.rs", source)];
+    // `ctx.dll()` は `Ctx<'_, G>` の `G` の共有の参照: `G::look` は受け手を変えない (同じ名前の `&mut self` の
+    // メソッドが別の型にあっても)。
+    assert_eq!(inferred_frame(&files, "src/c.rs", "reads"), "");
+    // `ctx.dll_mut()` も型は `G`: `&self` のメソッドなら書かない。
+    assert_eq!(inferred_frame(&files, "src/c.rs", "reads_through_unique"), "");
+    // `&mut self` のメソッドは文脈を変える (貸す関数を通した他の呼び出しと同じく、受け手の根に呼んだ関数の欄を付ける)。
+    assert_eq!(inferred_frame(&files, "src/c.rs", "writes"), "ctx.v");
+}
