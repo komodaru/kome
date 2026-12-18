@@ -235,17 +235,38 @@ impl<'a> Flow<'a> {
                 self.funcs.fields_of(&self.func.path, head)?.iter().find(|(field, _)| name == field).map(|(_, ty)| ty.clone())
             }
             syn::Expr::Paren(inner) => self.type_of_expr(&inner.expr),
+            syn::Expr::MethodCall(call) => self.parameter_result(call),
             // 貸す呼び出しの `?` (`self.objects.get_mut(..).ok_or(..)?.waiters`) は、貸す先の型。
             syn::Expr::Try(_) => self.lent_type(expr),
             syn::Expr::Array(_) | syn::Expr::Assign(_) | syn::Expr::Async(_) | syn::Expr::Await(_) | syn::Expr::Binary(_)
                 | syn::Expr::Block(_) | syn::Expr::Break(_) | syn::Expr::Call(_) | syn::Expr::Cast(_) | syn::Expr::Closure(_)
                 | syn::Expr::Const(_) | syn::Expr::Continue(_) | syn::Expr::ForLoop(_) | syn::Expr::Group(_) | syn::Expr::If(_)
                 | syn::Expr::Index(_) | syn::Expr::Infer(_) | syn::Expr::Let(_) | syn::Expr::Lit(_) | syn::Expr::Loop(_)
-                | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::MethodCall(_) | syn::Expr::Range(_)
+                | syn::Expr::Macro(_) | syn::Expr::Match(_) | syn::Expr::Range(_)
                 | syn::Expr::RawAddr(_) | syn::Expr::Reference(_) | syn::Expr::Repeat(_) | syn::Expr::Return(_)
                 | syn::Expr::Struct(_) | syn::Expr::TryBlock(_) | syn::Expr::Tuple(_) | syn::Expr::Unary(_)
                 | syn::Expr::Unsafe(_) | syn::Expr::Verbatim(_) | syn::Expr::While(_) | syn::Expr::Yield(_) | _ => None,
         }
+    }
+
+    /// 型の引数を返すメソッドの呼び出し (`ctx.dll_mut()` が `ctx: &mut Ctx<'_, '_, Gdi>` の `D` を返す) の結果の型。
+    /// 受け手の引数の型の最後の型の引数を、返す型の引数に当てる (共有の参照なら `&` を付けたまま)。
+    /// 返すのが型の引数でないメソッドや、受け手が引数でなければ `None` (分からないまま)。
+    fn parameter_result(&self, call: &syn::ExprMethodCall) -> Option<String> {
+        let callee = self.method_callee(call)?;
+        let returned = callee.returned.as_deref()?;
+        let (shared, bare) = match returned.strip_prefix('&') {
+            Some(bare) => ("&", bare),
+            None => ("", returned),
+        };
+        if !type_parameter(bare) {
+            return None;
+        }
+        let syn::Expr::Path(path) = &*call.receiver else { return None };
+        let name = path.path.get_ident()?.to_string();
+        let at = self.func.params.iter().position(|(param, _, _)| *param == name)?;
+        let argument = last_argument(self.func.full_params.get(at)?)?;
+        Some(format!("{shared}{argument}"))
     }
 
     /// 式の値が書き換えられる参照として指しうる場所。`match` や `if` は枝のどれか、組は要素のどれか。

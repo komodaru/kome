@@ -260,6 +260,7 @@ impl Collect<'_> {
     pub(super) fn push(&mut self, sig: &syn::Signature, attrs: &[syn::Attribute], vis: &syn::Visibility, body: Option<&syn::Block>) {
         let mut receiver = Receiver::None;
         let mut params = Vec::new();
+        let mut full_params = Vec::new();
         let mut shared_params = BTreeSet::new();
         for input in &sig.inputs {
             match input {
@@ -289,6 +290,7 @@ impl Collect<'_> {
                         shared_params.insert(name.clone());
                     }
                     params.push((name, last_name(&typed.ty), unique));
+                    full_params.push(quote::ToTokens::to_token_stream(&typed.ty).to_string());
                 }
             }
         }
@@ -305,6 +307,11 @@ impl Collect<'_> {
             public,
             receiver,
             params,
+            full_params,
+            returned: match &sig.output {
+                syn::ReturnType::Default => None,
+                syn::ReturnType::Type(_, ty) => Some(field_type(ty)),
+            },
             shared_params,
             result: returns(&sig.output, "Result"),
             option: returns(&sig.output, "Option"),

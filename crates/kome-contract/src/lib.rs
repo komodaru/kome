@@ -403,6 +403,10 @@ pub struct Func {
     pub receiver: Receiver,
     /// 引数 (名前と、型の最後の名前と、`&mut` か)。
     pub params: Vec<(String, String, bool)>,
+    /// 引数の型の全体の書き方 (`params` と同じ順)。型の引数 (`Ctx<'_, '_, Gdi>` の `Gdi`) を読むのに使う。
+    pub full_params: Vec<String>,
+    /// 返す型の名前 (`read::field_type` の書き方: 共有の参照なら `&` が付く)。何も返さなければ `None`。
+    pub returned: Option<String>,
     /// 共有の参照 (`&T`) で受け取る引数の名前。そこへ渡したものは、呼んだ関数の中で変わらない。
     pub shared_params: BTreeSet<String>,
     /// `Result` を返すか。
