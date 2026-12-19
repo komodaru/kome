@@ -1865,7 +1865,7 @@ pub(crate) fn contract_files(repo: &Repo) -> Vec<(&str, &str)> {
 fn contracts(repo: &Repo, report: &mut Report) {
     let demands = contract::Demands { invariant_owners: &["Kernel"], ordered_owners: &["Kernel"] };
     let frames = crate::frames::framed_ops(repo);
-    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, demands, frames: contract::Frames { owners: &["Kernel", "Timekeeper"], methods: &frames }, library: &[] };
+    let setting = contract::Setting { ledger: LEDGER, verus: VERUS_TSV, tests: "", demands, frames: contract::Frames { owners: &["Kernel", "Timekeeper"], methods: &frames }, library: &[] };
     contract::check_all(repo, &contract_files(repo), &setting, report);
 }
 
