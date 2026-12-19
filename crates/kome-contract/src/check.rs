@@ -3,9 +3,10 @@
 use super::*;
 
 impl Evidence {
-    /// リポジトリから集める。`ledger` は不変条件の台帳、`verus` は Verus の一覧。
+    /// リポジトリから集める。`ledger` は不変条件の台帳、`verus` は Verus の一覧、`tests` は試験の一覧
+    /// ([`Setting::tests`])。
     #[must_use]
-    pub fn gather(repo: &Repo, ledger: &str, verus: &str, report: &mut Report) -> Evidence {
+    pub fn gather(repo: &Repo, ledger: &str, verus: &str, tests: &str, report: &mut Report) -> Evidence {
         let mut found = Evidence::default();
         for (path, text) in repo.files() {
             if path.ends_with(".rs") {
@@ -37,6 +38,13 @@ impl Evidence {
                         }
                     }
                 }
+            }
+        }
+        for id in repo.text(tests).lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            let Some((_, path)) = id.split_once(' ') else { continue };
+            let name = path.rsplit("::").next().unwrap_or(path);
+            if found.test_ids.insert(id.to_owned()) {
+                found.tests.entry(name.to_owned()).or_default().push(id.to_owned());
             }
         }
         for line in repo.text(verus).lines().filter(|line| !line.starts_with('#')) {
@@ -340,7 +348,7 @@ pub(super) fn check_places(func: &Func, funcs: &Funcs, places: &[Place], line: u
 /// 呼び先の契約は、範囲のファイルと [`Setting::library`] の両方から読む。確かめるのは範囲の関数だけ。
 pub fn check_all(repo: &Repo, files: &[(&str, &str)], setting: &Setting<'_>, report: &mut Report) {
     let funcs = Funcs::read(files.iter().chain(setting.library).copied(), report);
-    let evidence = Evidence::gather(repo, setting.ledger, setting.verus, report);
+    let evidence = Evidence::gather(repo, setting.ledger, setting.verus, setting.tests, report);
     let unique = funcs.unique_methods();
     for func in funcs.funcs.iter().filter(|func| files.iter().any(|(path, _)| *path == func.path)) {
         check_func(&funcs, func, &evidence, setting, &unique, report);

@@ -84,6 +84,7 @@ fn findings_with_k_owning_invariants(source: String) -> Vec<String> {
     let setting = Setting {
         ledger: "",
         verus: "",
+        tests: "",
         demands: Demands { invariant_owners: &["K"], ordered_owners: &[] },
         frames: Frames { owners: &["K"], methods: &methods },
         library: &[],
@@ -304,4 +305,42 @@ fn methods_returning_a_type_parameter_take_the_type_from_the_receivers_argument(
     assert_eq!(inferred_frame(&files, "src/c.rs", "reads_through_unique"), "");
     // `&mut self` のメソッドは文脈を変える (貸す関数を通した他の呼び出しと同じく、受け手の根に呼んだ関数の欄を付ける)。
     assert_eq!(inferred_frame(&files, "src/c.rs", "writes"), "ctx.v");
+}
+
+/// 試験用のリポジトリ: 一つのファイルと、試験の一覧 (`tests.txt`) を持つ。
+struct Listed(&'static str, String, &'static str);
+
+impl Source for Listed {
+    fn files(&self) -> Vec<(&str, &str)> {
+        vec![(self.0, self.1.as_str())]
+    }
+    fn text(&self, path: &str) -> &str {
+        match path {
+            "tests.txt" => self.2,
+            _ if path == self.0 => &self.1,
+            _ => "",
+        }
+    }
+}
+
+/// 証拠が `id` の試験を指す関数を、試験の一覧 `list` (`tests` の置き場) で確かめた違反。
+fn findings_with_test_list(id: &str, list: &'static str, tests: &str) -> Vec<String> {
+    let source = format!("/// 同じ。\n///\n/// # 契約\n/// - 前: なし\n/// - 後: 同じ値 @test({id})\npub fn same(a: u32) -> u32 {{ a }}\n");
+    let repo = Listed("src/same.rs", source, list);
+    let methods = BTreeSet::new();
+    let setting = Setting { ledger: "", verus: "", tests, demands: Demands { invariant_owners: &[], ordered_owners: &[] }, frames: Frames { owners: &[], methods: &methods }, library: &[] };
+    let mut found = Collect(Vec::new());
+    check_all(&repo, &repo.files(), &setting, &mut found);
+    found.0
+}
+
+#[test]
+fn a_test_made_by_a_macro_is_found_through_the_test_list() {
+    let id = "c::generated scenario::matches";
+    let missing = |found: &[String]| found.iter().any(|finding| finding.contains(&format!("試験 `{id}` が無い")));
+    assert!(missing(&findings_with_test_list(id, "c::generated scenario::matches\n", "")));
+    assert!(missing(&findings_with_test_list(id, "c::generated scenario::other\n", "tests.txt")));
+    assert!(!missing(&findings_with_test_list(id, "# 一覧\nc::generated scenario::matches\n", "tests.txt")));
+    // 名前だけでも、一覧の一つの試験を指す。
+    assert!(findings_with_test_list("matches", "c::generated scenario::matches\n", "tests.txt").is_empty());
 }

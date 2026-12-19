@@ -615,6 +615,9 @@ pub struct Setting<'a> {
     pub ledger: &'a str,
     /// Verus が扱う関数の一覧。
     pub verus: &'a str,
+    /// 試験の一覧 (cargo nextest が名乗る識別 `crate::binary module::name` を一行に一つ)。ソースから読めない試験
+    /// (macro が作る試験など) も、ここにあれば `@test(..)` で指せる。空なら、ソースの試験だけ。
+    pub tests: &'a str,
     /// どの条項を求めるか。
     pub demands: Demands<'a>,
     /// 操作ごとの変える範囲の検査が見るメソッド (`@frame`)。
