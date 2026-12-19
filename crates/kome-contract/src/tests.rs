@@ -97,7 +97,7 @@ fn findings_with_k_owning_invariants(source: String) -> Vec<String> {
 #[test]
 fn an_invariant_clause_is_demanded_only_of_owner_methods_that_write_the_owner() {
     let method = |ty: &str, receiver: &str, body: &str, frame: &str| {
-        format!("    /// 名前。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: なし\n    /// - 変える: {frame}\n    pub fn run({receiver}) {{ {body} }}\n").replace("run", &format!("run_{}", ty.to_lowercase()))
+        format!("    /// 名前。\n    ///\n    /// # 契約\n    /// - 後: なし\n    /// - 変える: {frame}\n    pub fn run({receiver}) {{ {body} }}\n").replace("run", &format!("run_{}", ty.to_lowercase()))
     };
     let source = format!(
         "pub struct K {{ a: u32 }}\npub struct S {{ a: u32 }}\nimpl K {{\n{}{}{}}}\nimpl S {{\n{}}}\n",
@@ -120,13 +120,11 @@ fn a_call_to_a_method_without_a_frame_clause_writes_its_receiver() {
         \x20   /// 書く。\n\
         \x20   ///\n\
         \x20   /// # 契約\n\
-        \x20   /// - 前: なし\n\
         \x20   /// - 後: なし\n\
         \x20   fn helper(&mut self) { self.a = 1; }\n\
         \x20   /// 呼ぶ。\n\
         \x20   ///\n\
         \x20   /// # 契約\n\
-        \x20   /// - 前: なし\n\
         \x20   /// - 後: なし\n\
         \x20   /// - 変える: なし\n\
         \x20   pub fn run(&mut self) { self.helper(); }\n\
@@ -169,14 +167,12 @@ fn a_call_to_a_function_without_a_frame_clause_writes_what_it_borrows_mutably() 
         /// 書く。\n\
         ///\n\
         /// # 契約\n\
-        /// - 前: なし\n\
         /// - 後: なし\n\
         fn bump(s: &mut S) { s.a = 1; }\n\
         impl S {\n\
         \x20   /// 呼ぶ。\n\
         \x20   ///\n\
         \x20   /// # 契約\n\
-        \x20   /// - 前: なし\n\
         \x20   /// - 後: なし\n\
         \x20   /// - 変える: なし\n\
         \x20   pub fn run(&mut self) { bump(self); }\n\
@@ -325,7 +321,7 @@ impl Source for Listed {
 
 /// 証拠が `id` の試験を指す関数を、試験の一覧 `list` (`tests` の置き場) で確かめた違反。
 fn findings_with_test_list(id: &str, list: &'static str, tests: &str) -> Vec<String> {
-    let source = format!("/// 同じ。\n///\n/// # 契約\n/// - 前: なし\n/// - 後: 同じ値 @test({id})\npub fn same(a: u32) -> u32 {{ a }}\n");
+    let source = format!("/// 同じ。\n///\n/// # 契約\n/// - 後: 同じ値 @test({id})\npub fn same(a: u32) -> u32 {{ a }}\n");
     let repo = Listed("src/same.rs", source, list);
     let methods = BTreeSet::new();
     let setting = Setting { ledger: "", verus: "", tests, demands: Demands { invariant_owners: &[], ordered_owners: &[] }, frames: Frames { owners: &[], methods: &methods }, library: &[] };
@@ -343,4 +339,23 @@ fn a_test_made_by_a_macro_is_found_through_the_test_list() {
     assert!(!missing(&findings_with_test_list(id, "# 一覧\nc::generated scenario::matches\n", "tests.txt")));
     // 名前だけでも、一覧の一つの試験を指す。
     assert!(findings_with_test_list("matches", "c::generated scenario::matches\n", "tests.txt").is_empty());
+}
+
+/// 「前」の条項 `pre` (無ければ空) を持つ関数の違反。
+fn findings_with_pre(pre: &str) -> Vec<String> {
+    let source = format!("/// 同じ。\n///\n/// # 契約\n{pre}/// - 後: 同じ値 @test(same)\npub fn same(a: u32) -> u32 {{ a }}\n");
+    let repo = Listed("src/same.rs", source, "c::t same\n");
+    let methods = BTreeSet::new();
+    let setting = Setting { ledger: "", verus: "", tests: "tests.txt", demands: Demands { invariant_owners: &[], ordered_owners: &[] }, frames: Frames { owners: &[], methods: &methods }, library: &[] };
+    let mut found = Collect(Vec::new());
+    check_all(&repo, &repo.files(), &setting, &mut found);
+    found.0
+}
+
+#[test]
+fn a_missing_precondition_means_none_and_none_is_not_written() {
+    assert!(findings_with_pre("").is_empty(), "{:?}", findings_with_pre(""));
+    let written = findings_with_pre("/// - 前: なし\n");
+    assert!(written.iter().any(|finding| finding.contains("「前: なし」は書かない")), "{written:?}");
+    assert!(findings_with_pre("/// - 前: `a` は 0 でない @caller\n").is_empty());
 }

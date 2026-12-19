@@ -29,7 +29,6 @@ impl DueEntry {
     /// `other` より先に期限が来るか。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: (時刻, 登録順) が `other` より小さいときちょうど真 @test(the_deadline_heap_keeps_every_booking_at_its_place)
     #[inline(always)]
     pub(crate) fn before(&self, other: &DueEntry) -> bool {
@@ -50,7 +49,6 @@ impl Kernel {
     /// 期限の列に一つ分の席を取る。[`Kernel::due_insert`] は確保しないので、入れる操作が状態を変える前に呼ぶ。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 席が取れなければ `Exhausted(..)` @test(limits_are_refusals)
     /// - 後: 一つを確保なしで入れられる。中身は変えない
     /// - 変える: self.due @capacity
@@ -78,7 +76,6 @@ impl Kernel {
     /// 期限の列から、持ち主が覚えている項目を外す。確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `booking` の位置の項目が (`booking`, `what`) と一致しなければ `Broken(TimeOrder)` @test(a_deadline_record_that_disagrees_is_an_internal_fault)
     /// - 後: その項目が外れ、残りはヒープの順序と位置の記録を保つ。確保しない @test(the_deadline_heap_keeps_every_booking_at_its_place)
     /// - 変える: self.due, self.timers, self.threads
@@ -95,7 +92,6 @@ impl Kernel {
     /// 期限の列の先頭を外して返す。列が空なら `None`。確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 列が食い違えば `Broken(TimeOrder)`
     /// - 後: 最も早い期限を外して返す。残りはヒープの順序と位置の記録を保つ @test(same_instant_deadlines_fire_in_registration_order)
     /// - 変える: self.due, self.timers, self.threads
@@ -111,7 +107,6 @@ impl Kernel {
     /// 最も早い期限の項目。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 列が空なら `None`
     /// - 後: 列の先頭 (最も早い期限)。空なら `None` @test(same_instant_deadlines_fire_in_registration_order)
     pub(crate) fn due_first(&self) -> Option<DueEntry> {
@@ -155,7 +150,6 @@ impl Kernel {
     /// 列の `at` の項目を外して返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `at` が列の外なら `Broken(TimeOrder)`
     /// - 後: `at` の項目を外して返し、末尾から埋めた項目を正しい位置へ動かす
     /// - 変える: self.due, self.timers, self.threads
@@ -187,7 +181,6 @@ impl Kernel {
 /// 列の項目 `entry` が `at` へ動いたとき、その持ち主へ位置を記録する。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: 持ち主に一致する記録が無ければ `Broken(TimeOrder)`
 /// - 後: 持ち主の位置の記録が `at`
 /// - 変える: timers, threads
@@ -218,7 +211,6 @@ fn due_seat(timers: &mut Arena<kind::Timer, Timer>, threads: &mut Arena<kind::Th
 /// 持ち主の記録 `booking` が列の項目 `entry` のものなら、位置を `at` にする。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: 記録の時刻か登録順が `entry` と違えば `Broken(TimeOrder)`
 /// - 後: 記録の位置が `at`
 /// - 変える: booking

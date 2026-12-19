@@ -30,7 +30,6 @@ impl FlatStore {
     /// 空の置き場。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 実体が一つも無い置き場 @test(the_flat_store_keeps_contents_within_each_backing)
     #[must_use]
     pub const fn new() -> FlatStore {
@@ -40,7 +39,6 @@ impl FlatStore {
     /// 0 で埋めた `len` バイトの実体を置く。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `backing` が既にあれば `DUPLICATE`、`len` バイトを確保できなければ `NO_MEMORY`
     /// - 後: 0 で埋めた `len` バイトの `backing` が置かれる @test(the_flat_store_keeps_contents_within_each_backing)
     /// - 変える: self.backings
@@ -60,7 +58,6 @@ impl FlatStore {
     /// 実体を捨てる。あったかを返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `backing` が無くなり、あったときだけ真 @test(the_flat_store_keeps_contents_within_each_backing)
     /// - 変える: self.backings
     pub fn retire(&mut self, backing: BackingId) -> bool {
@@ -70,7 +67,6 @@ impl FlatStore {
     /// 置いてある実体の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 置いてある実体の数 @test(the_flat_store_keeps_contents_within_each_backing)
     #[must_use]
     pub fn len(&self) -> usize {
@@ -80,7 +76,6 @@ impl FlatStore {
     /// 実体が一つも無いか。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 実体が一つも無いとき真 @test(the_flat_store_keeps_contents_within_each_backing)
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -91,7 +86,6 @@ impl FlatStore {
 /// `offset` から `len` バイトの、バイト列の中での範囲。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: 位置か終わりが `usize` に収まらなければ `None`
 /// - 後: `offset` から `len` バイトの範囲 @test(the_flat_store_keeps_contents_within_each_backing)
 fn span(offset: BackingOffset, len: usize) -> Option<core::ops::Range<usize>> {

@@ -182,7 +182,6 @@ impl Clock {
     /// 期限はその時刻から実時間で来る。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 0 から実時間で進む時計 @test(an_idle_worker_wakes_for_the_next_deadline) @test(a_restored_kernel_keeps_its_deadlines_under_the_real_clock)
     #[must_use]
     pub fn elapsed() -> Clock {
@@ -192,7 +191,6 @@ impl Clock {
     /// `start` から、この時計を持つホストの [`Host::advance_clock`] で進めたときだけ進む時計。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 今の時刻が `start` の、ホストが手で進める時計 @test(a_deadline_at_the_current_time_fires_once_without_the_clock_moving) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then) @kani(a_manual_clock_reads_its_time_and_never_goes_back)
     #[must_use]
     pub fn manual(start: Instant) -> Clock {
@@ -202,7 +200,6 @@ impl Clock {
     /// 今の時刻。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 前に返した時刻より前ではない @test(an_idle_worker_wakes_for_the_next_deadline) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end) @kani(a_manual_clock_reads_its_time_and_never_goes_back)
     #[must_use]
     pub fn now(&self) -> Instant {
@@ -219,7 +216,6 @@ impl Clock {
     /// ホストは `Kernel` の時刻を `floor` に渡すので、時計が `Kernel` より遅れたまま期限が止まることは無い。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `floor` 以上で、前に返した時刻より前ではない時刻。時計は返した時刻から進む @test(a_restored_kernel_keeps_its_deadlines_under_the_real_clock) @test(a_restored_kernel_keeps_its_deadlines_under_a_manual_clock) @kani(a_manual_clock_reads_its_time_and_never_goes_back)
     fn at_least(&self, floor: Instant) -> Instant {
         let now = self.now();
@@ -261,7 +257,6 @@ impl<C, P: Personality<C>> State<C, P> {
     /// ホストの段階。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 今の段階。`Failed` なら最初の失敗を持つ @test(a_failed_personality_is_never_called_again)
     #[must_use]
     pub const fn phase(&self) -> Phase {
@@ -271,7 +266,6 @@ impl<C, P: Personality<C>> State<C, P> {
     /// ゲスト OS の側 (Personality) を読む。書き換えはホストだけが、段階が `Failed` でない間に行う。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: Personality への読むだけの参照 @test(workers_run_every_thread_to_its_end)
     #[must_use]
     pub const fn personality(&self) -> &P {
@@ -281,7 +275,6 @@ impl<C, P: Personality<C>> State<C, P> {
     /// `Failed` の後に Personality に渡さなかった頼まれた仕事 (出た順)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 取り出していない、Personality に渡さなかった頼まれた仕事。`Failed` になる前は空 @test(a_failed_personality_is_never_called_again)
     #[must_use]
     pub fn unhandled(&self) -> &[Effect] {
@@ -303,7 +296,6 @@ impl<C, P: Personality<C>> State<C, P> {
     /// Personality の呼び口。段階が `Failed` なら `None` で、ホストは Personality を呼ばない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 段階が `Failed` なら `None` @test(a_failed_personality_is_never_called_again)
     /// - 後: `Kernel`、文脈の置き場、Personality を借りた呼び口 @test(workers_run_every_thread_to_its_end)
     /// - 変える: self.kernel, self.contexts, self.stage
@@ -315,7 +307,6 @@ impl<C, P: Personality<C>> State<C, P> {
     /// 終わるよう求める。開いていれば `Closing` にする。`Closing` と `Failed` は変えない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 段階が `Open` なら `Closing`、他はそのまま @test(workers_run_every_thread_to_its_end) @test(a_failed_host_keeps_its_first_failure)
     /// - 変える: self.stage
     fn close(&mut self) {
@@ -326,7 +317,6 @@ impl<C, P: Personality<C>> State<C, P> {
     /// (`&mut State` は錠の中にしか無い) ので、失敗を見つけた者と同じ錠の中で確定する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 段階が `Failed` でなければ `Failed(fault)`、`Failed` なら最初の失敗のまま。`fault` を返す @test(a_failed_personality_is_never_called_again) @test(a_failing_worker_closes_the_host_for_the_others)
     /// - 変える: self.stage
     fn fail(&mut self, fault: HostFault) -> HostFault {
@@ -339,7 +329,6 @@ impl<C, P: Personality<C>> State<C, P> {
     /// Loom が見つけることを確かめるためだけにある (`scripts/ci/loom.sh`)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `result` の失敗。段階を `Failed` に確定してから返す @test(a_failed_personality_is_never_called_again) @test(kome-host-std::loom a_failed_personality_is_never_called_again_by_another_worker)
     /// - 後: `result` の値
     /// - 変える: self.stage
@@ -404,7 +393,6 @@ impl InterruptSlot {
     /// 何も求められていない置き場。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 何も求めていない置き場。どの実行権にも `requested` は偽 @test(kome-host-std::host an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker) @test(kome-host-std::loom an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
     #[must_use]
     pub fn new() -> InterruptSlot {
@@ -414,7 +402,6 @@ impl InterruptSlot {
     /// 実行 `run` を止めるよう求める ([`Effect::Interrupt`] を受け取ったとき)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: この置き場を見る全ての口で、`run` の実行権にだけ `requested` が真になり、前の求めは消える @test(an_interrupt_reaches_the_running_worker_without_the_lock) @test(kome-host-std::host an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker) @test(kome-host-std::loom an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
     /// - 変える: self.wanted
     pub fn ask(&self, run: RunGen) {
@@ -424,7 +411,6 @@ impl InterruptSlot {
     /// 求めを見る口。実行器に持たせる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: この置き場の求めを、錠を取らずに見る口 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     #[must_use]
     pub fn watch(&self) -> Interrupt {
@@ -448,7 +434,6 @@ impl Interrupt {
     /// この実行権での実行を止めるよう求められているか。前の実行への求めには、偽を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 最後の求めが `permit` の実行を名指すときだけ真 @test(kome-host-std::host an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker) @test(kome-host-std::loom an_interrupt_for_one_run_never_stops_the_next_thread_on_the_same_worker)
     #[must_use]
     pub fn requested(&self, permit: &RunPermit) -> bool {
@@ -595,7 +580,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// 期限を処理するところで `Kernel(Foreign)` で失敗に確定する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 閉じていない、`kernel.limits().workers()` 個の worker の席を持ち、`keeper` で時刻を進めるホスト @test(workers_run_every_thread_to_its_end) @test(the_host_has_as_many_workers_as_the_kernel_allows) @test(a_host_with_another_kernels_keeper_fails_at_its_first_deadline)
     pub fn new(kernel: Kernel, keeper: kome::Timekeeper, personality: P, clock: Clock) -> Host<C, P> {
         let workers = kernel.limits().workers();
@@ -608,7 +592,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// worker の数 (`Kernel` の worker の上限と同じ)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: worker の席の数 @test(the_host_has_as_many_workers_as_the_kernel_allows)
     #[must_use]
     pub fn workers(&self) -> usize {
@@ -676,7 +659,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// worker への割り込みの求めを見る口。実行器に持たせる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `worker` がこのホストに無ければ `NoWorker` @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     /// - 後: `worker` の割り込みの求めを見る口 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     pub fn interrupt(&self, worker: WorkerId) -> Result<Interrupt, HostFault> {
@@ -687,7 +669,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// worker の番号をここだけで確かめる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `worker` がこのホストの worker の数以上なら `NoWorker` @test(every_entry_refuses_a_worker_the_host_does_not_have)
     /// - 後: `worker` の席 @test(an_interrupt_reaches_the_running_worker_without_the_lock)
     fn seat(&self, worker: WorkerId) -> Result<&Seat, HostFault> {
@@ -697,7 +678,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// `worker` の席を取る。既に誰かが [`Host::work`] の中でその席を持っていれば拒む。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `worker` が無ければ `NoWorker`、席が取られていれば `WorkerBusy`。どちらも何も変えない @test(a_worker_number_works_once_at_a_time) @test(every_entry_refuses_a_worker_the_host_does_not_have)
     /// - 後: 席を取った。返した値を落とすと席が空く @test(a_worker_number_works_once_at_a_time)
     /// - 変える: self.inner
@@ -734,7 +714,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// (監査、割り込みの求め。後始末の取り出しは [`Host::take_unhandled`]) が、Personality は呼ばない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 錠が壊れていれば `Poisoned`。後の処理の失敗は `Kernel` か `NoWorker` で、同じ錠の中で `Failed` に確定する @test(a_failing_worker_closes_the_host_for_the_others) @test(a_failing_callback_closes_the_host_through_every_entry)
     /// - 後: `act` を錠の中で一度だけ呼び、頼まれた仕事を処理し (`Failed` なら Personality を呼ばずに)、起きる理由のある者を起こし、`act` の結果を返す @test(workers_run_every_thread_to_its_end) @test(an_idle_worker_is_woken_for_new_work) @test(a_failed_personality_is_never_called_again)
     /// - 順序: `act` の変化は、戻る前に待っている全員から見える。`act` か頼まれた仕事の処理が panic で巻き戻すときも、既に眠っていた worker と待っている者を起こす (錠は壊れ、それぞれ `Poisoned` で戻る) @test(one_worker_and_the_waiter_never_miss_each_other) @test(a_panic_wakes_those_already_asleep_in_every_entry)
@@ -775,7 +754,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// `Failed` でないホストでは、頼まれた仕事は Personality が処理するので、空を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 錠が壊れていれば `Poisoned`。頼まれた仕事の処理の失敗は [`Host::with`] と同じ (同じ錠の中で `Failed` に確定し、何も取り出さない。残りは次の呼び出しで取り出せる) @test(a_failed_host_hands_back_pending_effects_in_one_call)
     /// - 後: 呼び出しの時点で kome が出していた頼まれた仕事を処理し、Personality に渡さなかったものを出た順に返し、`unhandled` は空になる。`Failed` でなければ空を返す @test(a_failed_host_hands_back_pending_effects_in_one_call) @test(a_failed_personality_is_never_called_again)
     /// - 順序: 処理と取り出しは同じ錠の中で起こり、間に別の操作は入らない。後で戻る worker や I/O の仕事は含まない @test(a_failed_host_hands_back_pending_effects_in_one_call)
@@ -801,7 +779,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// `done` が真を返すまで待つ。`done` は錠の中で、状態が変わるたびに呼ばれる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 錠が壊れていれば `Poisoned`
     /// - 後: `done` が真になったか、段階が `Open` でなくなった @test(workers_run_every_thread_to_its_end) @test(the_host_closes_itself_when_the_personality_is_finished)
     /// - 順序: 状態が変わるたびに起こされ、変化を取りこぼさない。`done` が panic で巻き戻すときも、ほかに待っている者と眠っている worker を起こす @test(one_worker_and_the_waiter_never_miss_each_other) @test(a_panic_wakes_those_already_asleep_in_every_entry)
@@ -847,7 +824,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// 見て `Poisoned` で戻る)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 錠が壊れていれば、状態を変えずに待っている全員を起こして `Poisoned` @test(a_poisoned_host_refuses_every_entry) @test(closing_a_poisoned_host_still_wakes_those_already_asleep)
     /// - 後: 段階が `Open` でなくなり (`Failed` なら変えない)、待っている全員が起こされる @test(workers_run_every_thread_to_its_end) @test(a_failed_host_keeps_its_first_failure)
     /// - 順序: 実行中の worker は、ゲストが止まったところで戻る @test(workers_run_every_thread_to_its_end)
@@ -874,7 +850,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// ([`Host::with`] と同じく、`Failed` のホストは期限を処理しない)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 時計が実時間で進むなら、何も変えずに `RealTimeClock` (ホストを閉じない) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)。錠が壊れていれば `Poisoned`。後の処理の失敗は [`Host::with`] と同じ
     /// - 後: 時計の時刻が、前の時刻と `to` の遅くない方になり、段階が `Failed` でなければ kome の時刻がそこまで進んで、その時刻までの期限は残っていない。待っている者は起こされ、期限を処理して貸せるスレッドか最も近い期限が変わったら眠っている worker も起こされている ([`Host::with`] の起こし方) @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
     /// - 順序: 時刻を進めることと期限の処理は同じ錠の中で起こり、錠を放した後に、進めた時刻までの期限を待って眠り続ける worker はいない @test(advancing_a_manual_clock_wakes_the_worker_sleeping_until_then)
@@ -894,7 +869,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// 閉じたときと失敗したときに、待っている全員を起こす。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 眠っている worker と待っている者を全て起こす @test(a_failing_worker_closes_the_host_for_the_others)
     fn wake_everyone(&self) {
         self.inner.work.notify_all();
@@ -937,7 +911,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     /// 渡さない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `worker` がこのホストの worker の数以上なら `NoWorker`、同じ番号の worker が既に `work` の中にいれば `WorkerBusy`。どちらも何も変えない (ホストを閉じない) @test(every_entry_refuses_a_worker_the_host_does_not_have) @test(a_worker_number_works_once_at_a_time)。実行器が panic すれば、その実行を kome から取り戻し、段階を `Failed(ExecutorPanicked)` に確定して `ExecutorPanicked` を返す @test(kome-host-std::host a_panicking_executor_fails_the_host_and_gives_the_run_back) @test(kome-host-std::loom a_panicking_executor_fails_the_host_and_gives_the_run_back)。kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、割り込みの名指しの worker が無ければ `NoWorker` @test(a_failing_worker_closes_the_host_for_the_others)
     /// - 後: ホストが閉じるまで、貸されたスレッドを `executor` で実行して返す @test(workers_run_every_thread_to_its_end) @test(any_schedule_of_the_storm_runs_every_thread_to_its_end)
     /// - 変える: executor, self.inner
@@ -983,7 +956,6 @@ impl<C, P: Personality<C>> Host<C, P> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: kome か Personality の失敗は `Kernel`、錠が壊れていれば `Poisoned`、名指しの worker が無ければ `NoWorker`、実行器が panic すれば `ExecutorPanicked` (実行は取り戻し、`Failed` に確定している)
     /// - 後: 段階が `Open` でなくなるまで、貸されたスレッドを実行して返す @test(workers_run_every_thread_to_its_end)
     /// - 変える: executor, self.inner

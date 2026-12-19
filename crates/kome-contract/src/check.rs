@@ -189,7 +189,11 @@ pub(super) fn check_func(funcs: &Funcs, func: &Func, evidence: &Evidence, settin
         }
         clause
     };
-    let pre = need(Key::Pre, report);
+    // 「前」は呼ぶ側に求めることがあるときだけ書く。無ければ「なし」で、「前: なし」と書く形は一つにするため拒む。
+    let pre = contract.get(Key::Pre).cloned();
+    if let Some(none) = pre.as_ref().filter(|pre| pre.is_none()) {
+        report.add(&func.path, none.line, format!("{}: 「前: なし」は書かない (「前」が無ければ「なし」)", func.shown()));
+    }
     let post = need(Key::Post, report);
     let refuse = if func.result || func.option { need(Key::Refuse, report) } else { contract.get(Key::Refuse).cloned() };
     // 本体の書き込みと、失敗の経路。
@@ -261,7 +265,7 @@ pub(super) fn check_func(funcs: &Funcs, func: &Func, evidence: &Evidence, settin
     if let Some(spec) = &func.flux {
         let inputs = spec.split("->").next().unwrap_or("");
         let narrows = inputs.contains("requires") || inputs.matches('{').count() > 0;
-        if narrows && pre.as_ref().is_some_and(|pre| pre.evidence().iter().all(|(kind, _)| kind != "flux")) {
+        if narrows && !pre.as_ref().is_some_and(|pre| pre.evidence().iter().any(|(kind, _)| kind == "flux")) {
             report.add(&func.path, func.line, format!("{}: 篩型の仕様が入力を絞っているのに、「前」が @flux でそれを指していない", func.shown()));
         }
     }

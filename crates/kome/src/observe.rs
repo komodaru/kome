@@ -20,7 +20,6 @@ impl Kernel {
     /// 保持を確かめずに状態を読む口。試験とモデルの照合だけが使う (Personality とホストは使わない)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: この状態を読む口 @test(reading_a_resource_needs_a_hold_like_naming_it)
     /// - 順序: なし
     #[must_use]
@@ -33,7 +32,6 @@ impl Observe<'_> {
     /// 資源の現在の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`
     /// - 後: 現在の数 @test(reading_a_resource_needs_a_hold_like_naming_it)
     pub fn signal_count(&self, object: ObjectId) -> Result<u64, Error> {
@@ -43,7 +41,6 @@ impl Observe<'_> {
     /// 通信路が持っているバイト数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `channel` が生きていなければ `Stale`/`Foreign`
     /// - 後: 持っているバイト数 @test(reading_a_resource_needs_a_hold_like_naming_it)
     pub fn channel_queued(&self, channel: ChannelId) -> Result<u64, Error> {
@@ -53,7 +50,6 @@ impl Observe<'_> {
     /// 次に受け取るメッセージの長さ。中身が無ければ `None`。流れでは、持っているバイト数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `channel` が生きていなければ `Stale`/`Foreign`
     /// - 後: 先頭のメッセージの長さ (流れでは持っているバイト数)。中身が無ければ `None` @test(reading_a_resource_needs_a_hold_like_naming_it)
     pub fn next_message_len(&self, channel: ChannelId) -> Result<Option<u64>, Error> {
@@ -63,7 +59,6 @@ impl Observe<'_> {
     /// 実体の長さ。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `backing` が無ければ `Stale`/`Foreign`
     /// - 後: 実体の長さ @test(reading_a_resource_needs_a_hold_like_naming_it)
     pub fn backing_len(&self, backing: BackingId) -> Result<u64, Error> {

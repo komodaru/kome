@@ -830,7 +830,7 @@ pub const RULES: &[Rule] = &[
         keeps: &[],
         breaks: &[
             // 覆っていない公開の関数を足す。
-            |repo| repo.append("crates/kome/src/time.rs", "\n/// 誰も確かめない関数。\n///\n/// # 契約\n/// - 前: なし\n/// - 後: 0 @test(a_period_moves_the_deadline_forward)\n#[must_use]\npub const fn nobody_checks_this() -> u64 {\n    0\n}\n"),
+            |repo| repo.append("crates/kome/src/time.rs", "\n/// 誰も確かめない関数。\n///\n/// # 契約\n/// - 後: 0 @test(a_period_moves_the_deadline_forward)\n#[must_use]\npub const fn nobody_checks_this() -> u64 {\n    0\n}\n"),
             // 実在しない証明を挙げる。
             |repo| repo.edit(crate::formal::FORMAL_TSV, |text| text.replacen("\tkani\t", "\tkani\tno_such_proof_", 1)),
             // 項目を呼ばない証明を挙げる。
@@ -1151,7 +1151,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: LOOM_RS, needle: PANICKING_EXECUTOR_TEST, why: "Loom: panic した実行器の実行を取り戻し、別の worker が残りを実行する", broken: "fn a_panicking_executor()" },
             Keep { path: HOST_TESTS_RS, needle: PANICKING_EXECUTOR_TEST, why: "実スレッド: panic した実行器の実行を取り戻し、Failed に確定する", broken: "fn a_panicking_executor()" },
             Keep { path: TESTS_RS, needle: "fn an_abandoned_run_frees_its_thread_and_its_worker() {", why: "取り戻した実行のスレッドと worker が空く試験", broken: "fn an_abandoned_run() {" },
-            Keep { path: SCHED_RS, needle: "    /// - 前: `worker` の実行器は実行 `run` のゲストの命令とメモリへのアクセスを止めていて、再開しない @caller\n", why: "取り戻してよいのは実行器が二度と動かないときだけ (動いている実行の保留を外すと使用中の実体を回収する。レビュー 38ccff8 §A1)", broken: "    /// - 前: なし\n" },
+            Keep { path: SCHED_RS, needle: "    /// - 前: `worker` の実行器は実行 `run` のゲストの命令とメモリへのアクセスを止めていて、再開しない @caller\n", why: "取り戻してよいのは実行器が二度と動かないときだけ (動いている実行の保留を外すと使用中の実体を回収する。レビュー 38ccff8 §A1)", broken: "" },
             Keep { path: SIM_TESTS_RS, needle: "        \"run:abandoned\",\n", why: "決定的シミュレーション: 実行を取り戻す道に到達したことを確かめる", broken: "" },
             Keep { path: "tla/RunPermits.tla", needle: "LostReclaimable == \\A t \\in Threads : lost[t] => ENABLED Abandon(t)\n", why: "モデル: 失った実行権の実行は、貸した側がいつでも取り戻せる", broken: "LostReclaimable == TRUE\n" },
             Keep { path: EXPECT, needle: "RunPermitsNoAbandon.cfg\tRunPermits\tLostReclaimable\n", why: "モデル: 取り戻す手段が無い形で LostReclaimable の反例が出ることを確かめる", broken: "" },
@@ -1416,7 +1416,7 @@ pub const RULES: &[Rule] = &[
             // 挙げる証明を一覧と食い違わせる。
             |repo| repo.edit(KANI_SET, |text| text.replace("\tcancelling_an_interrupt_drops_only_that_request,", "\tpolling_an_interrupt_keeps_its_seat,")),
             // 席の勘定を書き換えるメソッドを、証明なしで足す。
-            |repo| repo.edit(EFFECT_RS, |text| text.replacen("impl Effects {\n", "impl Effects {\n    /// 予約を捨てる。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 予約が 0\n    /// - 変える: self.seats\n    pub(crate) fn drop_promises(&mut self) {\n        self.seats = Seats::new(self.seats.limit());\n    }\n\n", 1)),
+            |repo| repo.edit(EFFECT_RS, |text| text.replacen("impl Effects {\n", "impl Effects {\n    /// 予約を捨てる。\n    ///\n    /// # 契約\n    /// - 後: 予約が 0\n    /// - 変える: self.seats\n    pub(crate) fn drop_promises(&mut self) {\n        self.seats = Seats::new(self.seats.limit());\n    }\n\n", 1)),
             // 集合を増やしたのに下限を上げない (次に外したとき止まらなくなる)。
             |repo| {
                 kani_queued(repo);
@@ -1740,7 +1740,7 @@ pub const RULES: &[Rule] = &[
             // 無い試験の識別で指す (binary が違う)。
             |repo| repo.edit(HOST_RS, |text| text.replacen("@test(kome-host-std::host a_host_finished_from_the_start_lets_its_workers_go)", "@test(kome-host-std::shuttle a_host_finished_from_the_start_lets_its_workers_go)", 1)),
             // 契約が無い。
-            |repo| repo.edit(KERNEL_RS, |text| text.replacen("    /// # 契約\n    /// - 前: なし\n    /// - 後: この状態の実行インスタンス", "    /// - 前: なし\n    /// - 後: この状態の実行インスタンス", 1)),
+            |repo| repo.edit(KERNEL_RS, |text| text.replacen("    /// # 契約\n    /// - 後: この状態の実行インスタンス", "    /// - 後: この状態の実行インスタンス", 1)),
             // 条項が足りない。
             |repo| repo.edit(KERNEL_RS, |text| text.replacen("    /// - 後: この状態の実行インスタンス (復元した状態なら復元先) @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)\n", "", 1)),
             // 変える場所が「変える」に無い。
@@ -1750,7 +1750,7 @@ pub const RULES: &[Rule] = &[
             // 「何も変えない」のに、書き込んでから失敗で抜ける。
             |repo| repo.edit(STORE_RS, |text| text.replacen("        let extra = total.saturating_sub(self.items.len());\n", "        self.items.clear();\n        let extra = total.saturating_sub(self.items.len());\n", 1)),
             // 呼んだ関数の「変える」が、呼んだ側の「変える」に無い。
-            |repo| repo.edit(STORE_RS, |text| text.replacen("    pub(crate) fn len(&self) -> usize {\n        self.items.len()\n    }\n\n    /// 合計", "    pub(crate) fn len(&self) -> usize {\n        self.items.len()\n    }\n\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 空\n    /// - 変える: なし\n    pub(crate) fn emptied(&mut self) {\n        self.clear();\n    }\n\n    /// 合計", 1)),
+            |repo| repo.edit(STORE_RS, |text| text.replacen("    pub(crate) fn len(&self) -> usize {\n        self.items.len()\n    }\n\n    /// 合計", "    pub(crate) fn len(&self) -> usize {\n        self.items.len()\n    }\n\n    /// # 契約\n    /// - 後: 空\n    /// - 変える: なし\n    pub(crate) fn emptied(&mut self) {\n        self.clear();\n    }\n\n    /// 合計", 1)),
             // 失敗で抜けるのに「拒む: なし」。
             |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`\n    /// - 後: あと `extra` 個", "    /// - 拒む: なし\n    /// - 後: あと `extra` 個", 1)),
             // 実在しない試験を証拠にする。
@@ -1825,27 +1825,27 @@ pub const RULES: &[Rule] = &[
             // 範囲の中の型の `remove` (`List::remove`) は、その契約で失敗の前に何も変えないかを決める。
             |repo| repo.edit(STORE_RS, |text| text.replacen("    /// - 拒む: `at` が長さ以上なら `None` で、何も変えない\n", "    /// - 拒む: `at` が長さ以上なら `None`\n", 1)),
             // 空きなら入れる `get_or_insert` は、貸す関数の外では書き込みである。
-            |repo| repo.append(STORE_RS, "struct Lazy { slot: Option<u32> }\nimpl Lazy {\n    /// 埋める。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 埋まる\n    /// - 変える: なし\n    fn fill(&mut self) { self.slot.get_or_insert(0); }\n}"),
+            |repo| repo.append(STORE_RS, "struct Lazy { slot: Option<u32> }\nimpl Lazy {\n    /// 埋める。\n    ///\n    /// # 契約\n    /// - 後: 埋まる\n    /// - 変える: なし\n    fn fill(&mut self) { self.slot.get_or_insert(0); }\n}"),
             // 共有の参照の欄 (`&'a Outside`) の上のメソッドは書かない (「変える」に挙げると古い)。
-            |repo| repo.append(STORE_RS, "struct Peek<'a> { names: &'a Outside, at: usize }\nimpl Peek<'_> {\n    /// 進める。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 一つ進む\n    /// - 変える: self.at, self.names\n    fn step(&mut self) { self.names.look(); self.at = self.at.wrapping_add(1); }\n}"),
+            |repo| repo.append(STORE_RS, "struct Peek<'a> { names: &'a Outside, at: usize }\nimpl Peek<'_> {\n    /// 進める。\n    ///\n    /// # 契約\n    /// - 後: 一つ進む\n    /// - 変える: self.at, self.names\n    fn step(&mut self) { self.names.look(); self.at = self.at.wrapping_add(1); }\n}"),
             // 書き換えられる参照を返す自由関数 (`slot_of(slots)`) を通した書き込みを「変える」から落とす。
-            |repo| repo.append(STORE_RS, "/// 先頭。\n///\n/// # 契約\n/// - 前: なし\n/// - 拒む: 空なら `None`\n/// - 後: 先頭を書き換えられる形で返す\n/// - 変える: slots\nfn slot_of(slots: &mut [u32]) -> Option<&mut u32> { slots.first_mut() }\n/// 立てる。\n///\n/// # 契約\n/// - 前: なし\n/// - 後: 先頭が 1\n/// - 変える: なし\nfn raise(slots: &mut [u32]) { if let Some(slot) = slot_of(slots) { *slot = 1; } }"),
+            |repo| repo.append(STORE_RS, "/// 先頭。\n///\n/// # 契約\n/// - 拒む: 空なら `None`\n/// - 後: 先頭を書き換えられる形で返す\n/// - 変える: slots\nfn slot_of(slots: &mut [u32]) -> Option<&mut u32> { slots.first_mut() }\n/// 立てる。\n///\n/// # 契約\n/// - 後: 先頭が 1\n/// - 変える: なし\nfn raise(slots: &mut [u32]) { if let Some(slot) = slot_of(slots) { *slot = 1; } }"),
             // 開いたファイル (`File::create`) へ書くのに、「変える」に `外のファイル` を挙げない。
-            |repo| repo.append("crates/kome-host-std/src/lib.rs", "/// 残す。\n///\n/// # 契約\n/// - 前: なし\n/// - 後: 書いた\n/// - 変える: なし\nfn keep() { if let Ok(mut file) = std::fs::File::create(\"x\") { let _ = file.write_all(b\"x\"); } }"),
+            |repo| repo.append("crates/kome-host-std/src/lib.rs", "/// 残す。\n///\n/// # 契約\n/// - 後: 書いた\n/// - 変える: なし\nfn keep() { if let Ok(mut file) = std::fs::File::create(\"x\") { let _ = file.write_all(b\"x\"); } }"),
             // 必ず `return` で抜けるのではない枝の書き込みは、その後の失敗の経路へ続く。
-            |repo| repo.append(STORE_RS, "struct Gate { open: bool }\nimpl Gate {\n    /// 通す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: 閉じていれば `None`\n    /// - 後: 通した\n    /// - 変える: self.open\n    /// - 失敗: 何も変えない\n    fn pass(&mut self, now: bool) -> Option<()> { if now { self.open = true; } if !self.open { return None; } Some(()) }\n}"),
+            |repo| repo.append(STORE_RS, "struct Gate { open: bool }\nimpl Gate {\n    /// 通す。\n    ///\n    /// # 契約\n    /// - 拒む: 閉じていれば `None`\n    /// - 後: 通した\n    /// - 変える: self.open\n    /// - 失敗: 何も変えない\n    fn pass(&mut self, now: bool) -> Option<()> { if now { self.open = true; } if !self.open { return None; } Some(()) }\n}"),
             // 錠の guard (`self.value.lock()`) を通して書くのに「変える: なし」(レビュー 21f94c7 §3)。
             // 共有の参照を返すメソッドで受け手の中の原子変数を取り出し、それを通して書き換える (レビュー e1a4c2c §2.7)。
-            |repo| repo.append(HOST_RS, "struct Flagged { flag: AtomicBool }\nimpl Flagged {\n    /// 旗の場所。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 旗\n    fn place(&self) -> &AtomicBool {\n        &self.flag\n    }\n\n    /// 旗を立てる。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 旗が立つ\n    /// - 変える: なし\n    fn raise(&self) {\n        let flag = self.place();\n        flag.store(true, Ordering::SeqCst);\n    }\n}"),
-            |repo| repo.append(HOST_RS, "struct Locked { value: Mutex<u32> }\nimpl Locked {\n    /// 断る。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: いつも `Err`\n    /// - 後: 断った\n    /// - 変える: なし\n    /// - 失敗: 何も変えない\n    fn reject(&self) -> Result<(), &'static str> {\n        let mut guard = self.value.lock().map_err(|_| \"poisoned\")?;\n        *guard = 2;\n        Err(\"rejected\")\n    }\n}"),
+            |repo| repo.append(HOST_RS, "struct Flagged { flag: AtomicBool }\nimpl Flagged {\n    /// 旗の場所。\n    ///\n    /// # 契約\n    /// - 後: 旗\n    fn place(&self) -> &AtomicBool {\n        &self.flag\n    }\n\n    /// 旗を立てる。\n    ///\n    /// # 契約\n    /// - 後: 旗が立つ\n    /// - 変える: なし\n    fn raise(&self) {\n        let flag = self.place();\n        flag.store(true, Ordering::SeqCst);\n    }\n}"),
+            |repo| repo.append(HOST_RS, "struct Locked { value: Mutex<u32> }\nimpl Locked {\n    /// 断る。\n    ///\n    /// # 契約\n    /// - 拒む: いつも `Err`\n    /// - 後: 断った\n    /// - 変える: なし\n    /// - 失敗: 何も変えない\n    fn reject(&self) -> Result<(), &'static str> {\n        let mut guard = self.value.lock().map_err(|_| \"poisoned\")?;\n        *guard = 2;\n        Err(\"rejected\")\n    }\n}"),
             // guard を通して書いた後に失敗で抜けるのに「失敗: 何も変えない」。
-            |repo| repo.append(HOST_RS, "struct Locked { value: Mutex<u32> }\nimpl Locked {\n    /// 断る。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: いつも `Err`\n    /// - 後: 断った\n    /// - 変える: self.value\n    /// - 失敗: 何も変えない\n    fn reject(&self) -> Result<(), &'static str> {\n        let mut guard = self.value.lock().map_err(|_| \"poisoned\")?;\n        *guard = 2;\n        Err(\"rejected\")\n    }\n}"),
+            |repo| repo.append(HOST_RS, "struct Locked { value: Mutex<u32> }\nimpl Locked {\n    /// 断る。\n    ///\n    /// # 契約\n    /// - 拒む: いつも `Err`\n    /// - 後: 断った\n    /// - 変える: self.value\n    /// - 失敗: 何も変えない\n    fn reject(&self) -> Result<(), &'static str> {\n        let mut guard = self.value.lock().map_err(|_| \"poisoned\")?;\n        *guard = 2;\n        Err(\"rejected\")\n    }\n}"),
             // ホストの錠の中身 (`self.lock()?.closed = true`) を変えるのに「変える」から落とす。
             |repo| repo.edit(HOST_RS, |text| text.replacen("    /// - 変える: self.inner\n    /// - 失敗: 変えうる self.inner — 錠の入口の数えだけが進み、段階は変えない @test(a_poisoned_host_refuses_every_entry)\n    pub fn close(", "    pub fn close(", 1)),
             // `pop_if` の述語は要素を `&mut` で受け取り、取り出さずに (`None` で) 書き換えられる (レビュー 21f94c7 §3)。
-            |repo| repo.append(STORE_RS, "struct Stack { items: alloc::vec::Vec<u32> }\nimpl Stack {\n    /// 取り出す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 拒む: 取り出せなければ `None` で、何も変えない\n    /// - 後: 取り出した値\n    /// - 変える: self.items\n    fn take(&mut self) -> Option<u32> {\n        let value = self.items.pop_if(|value| {\n            *value = 2;\n            false\n        })?;\n        Some(value)\n    }\n}"),
+            |repo| repo.append(STORE_RS, "struct Stack { items: alloc::vec::Vec<u32> }\nimpl Stack {\n    /// 取り出す。\n    ///\n    /// # 契約\n    /// - 拒む: 取り出せなければ `None` で、何も変えない\n    /// - 後: 取り出した値\n    /// - 変える: self.items\n    fn take(&mut self) -> Option<u32> {\n        let value = self.items.pop_if(|value| {\n            *value = 2;\n            false\n        })?;\n        Some(value)\n    }\n}"),
             // `iter_mut()` から取り出した要素 (`find`) を通して、入れ物の欄を書く。
-            |repo| repo.append(STORE_RS, "struct Marks { items: Vec<u32> }\nimpl Marks {\n    /// 消す。\n    ///\n    /// # 契約\n    /// - 前: なし\n    /// - 後: 最初の 1 を 0 にする\n    /// - 変える: なし\n    fn clear_one(&mut self) { if let Some(item) = self.items.iter_mut().find(|item| **item == 1) { *item = 0; } }\n}"),
+            |repo| repo.append(STORE_RS, "struct Marks { items: Vec<u32> }\nimpl Marks {\n    /// 消す。\n    ///\n    /// # 契約\n    /// - 後: 最初の 1 を 0 にする\n    /// - 変える: なし\n    fn clear_one(&mut self) { if let Some(item) = self.items.iter_mut().find(|item| **item == 1) { *item = 0; } }\n}"),
         ],
     },
     crate::license::RULE,

@@ -48,7 +48,6 @@ impl SignalSpec {
     /// 0 から始まり `max` を超えない数を持つ資源。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 待機の扱いが `mode`、最初の数が 0、上限が `max` の定義 @test(spec_must_be_consistent)
     #[must_use]
     pub const fn new(mode: SignalMode, max: u64) -> SignalSpec {
@@ -59,7 +58,6 @@ impl SignalSpec {
     /// 二つ並ぶと、取り違えてもコンパイルが通るからである。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 最初の数だけを `initial` にした定義 @test(an_initial_count_may_equal_the_maximum)
     #[must_use]
     pub const fn starting_at(self, initial: u64) -> SignalSpec {
@@ -69,7 +67,6 @@ impl SignalSpec {
     /// 待機が成立したときに数を減らすか。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 待機が成立したときの扱い @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn mode(&self) -> SignalMode {
@@ -79,7 +76,6 @@ impl SignalSpec {
     /// 作った直後の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作った直後の数 @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn initial(&self) -> u64 {
@@ -89,7 +85,6 @@ impl SignalSpec {
     /// 数の上限。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数の上限 @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn max(&self) -> u64 {
@@ -157,7 +152,6 @@ impl Object {
     /// 今の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 今の数
     pub(crate) const fn count(&self) -> u64 {
         self.count
@@ -166,7 +160,6 @@ impl Object {
     /// 数を直に書き換える。検査が、数と待機の食い違いを検出できることを確かめる試験のための入口。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数が `count` になる (待機は直さない)
     /// - 変える: self.count
     #[cfg(test)]
@@ -180,7 +173,6 @@ impl Object {
     /// 外から数を変えられる形で作る入口を無くすためである (レビュー 38ccff8 §E1)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数が `spec` の最初の数で、保持 1、固定 0、待機者の無い、外から数を変えられる資源
     pub(crate) const fn guest(spec: SignalSpec) -> Object {
         Object { mode: spec.mode, count: spec.initial, max: spec.max, handles: 1, pins: 0, driven: false, waiters: Queue::new(), sweep: None, all_waiters: 0 }
@@ -191,7 +183,6 @@ impl Object {
     /// タイマや I/O の通知先としても数を変えられない ([`Refusal::DrivenObject`])。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数が `on` なら 1、でなければ 0 で、上限 1、固定 1 の、kome が数を決める資源
     pub(crate) const fn driven(on: bool) -> Object {
         Object { mode: SignalMode::Keep, count: if on { 1 } else { 0 }, max: 1, handles: 0, pins: 1, driven: true, waiters: Queue::new(), sweep: None, all_waiters: 0 }
@@ -213,7 +204,6 @@ impl Object {
     /// 固定を一つ外し、保持も固定も無くなったか (破棄すべきか) を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 固定の数が 0 なら `Broken(ObjectRefs)` で、何も変えない
     /// - 後: 固定が一つ減る。保持も固定も無くなればちょうど真 @test(a_closed_object_lives_until_its_waiters_leave)
     /// - 変える: self.pins
@@ -226,7 +216,6 @@ impl Object {
     /// 待機の固定をまとめて外す)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 固定の数が `count` より少なければ `Broken(ObjectRefs)` で、何も変えない
     /// - 後: 固定が `count` 減る。保持も固定も無くなればちょうど真 @test(a_closed_object_lives_until_its_waiters_leave) @test(a_satisfied_wait_leaves_every_queue_while_blocked_ones_keep_their_order)
     /// - 変える: self.pins
@@ -241,7 +230,6 @@ impl Kernel {
     /// 待機可能な資源を作る。`process` が最初の保持者になる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 上限が 0 か最初の数が上限を超えれば `Refused(BadSignalSpec)`。`process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。保持の割り当て・資源の表・`Effect` の席が尽きれば `Exhausted(..)` @test(spec_must_be_consistent) @test(limits_are_refusals)
     /// - 後: `process` が一つ保持する、数が最初の数の新しい資源を返す @test(a_satisfied_wait_does_not_register)
     /// - 変える: self.objects, self.processes, self.effects
@@ -266,7 +254,6 @@ impl Kernel {
     /// `process` の保持を一つ増やす。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `object` か `process` が生きていなければ `Stale`/`Foreign`。保持の数が `u32` を超えれば `Refused(HoldOverflow)`。`process` の割り当てが尽きれば `Exhausted(..)`
     /// - 後: `process` の保持と資源の保持の数が一つずつ増える @test(exit_signal_outlives_the_thread_while_someone_holds_it)
     /// - 変える: self.objects, self.processes
@@ -286,7 +273,6 @@ impl Kernel {
     /// `process` の保持を一つ減らす。保持も固定も無くなれば破棄する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `object` か `process` が生きていなければ `Stale`/`Foreign`。`process` が `object` を保持していなければ `Refused`
     /// - 後: 保持が一つ減る。保持も固定も無くなれば資源を破棄し、`ObjectReclaimed` を出す @test(a_closed_object_lives_until_its_waiters_leave)
     /// - 変える: self.objects, self.processes, self.effects
@@ -303,7 +289,6 @@ impl Kernel {
     /// 数を変更し、成立した待機を登録順に確定する。変更前の数を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `object` か `process` が生きていなければ `Stale`/`Foreign`。`process` が `object` を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)。kome が数を決める資源なら `Refused(DrivenObject)`。新しい数が上限を超えれば `Refused(SignalOverflow)` @test(limits_are_refusals)
     /// - 後: 変更前の数を返し、数を変え、成立した待機を登録順に確定する @test(waiters_are_woken_in_registration_order) @test(wait_all_takes_everything_at_once_or_nothing)
     /// - 変える: self.objects, self.threads, self.due, self.effects, self.timers
@@ -330,7 +315,6 @@ impl Kernel {
     /// 現在の数。読むだけでも、名指したプロセスが保持している資源に限る (自前レビュー e1d5472 §S2)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`、`process` が生きていなければ `Stale`/`Foreign`、`process` が `object` を保持していなければ `Refused(NotHeld)` @test(reading_a_resource_needs_a_hold_like_naming_it)
     /// - 後: 現在の数 @test(a_satisfied_wait_does_not_register)
     /// - 順序: なし
@@ -343,7 +327,6 @@ impl Kernel {
     /// 現在の数。保持を確かめない ([`crate::Observe`] だけが使う)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`
     /// - 後: 現在の数 @test(reading_a_resource_needs_a_hold_like_naming_it)
     /// - 順序: なし
@@ -357,7 +340,6 @@ impl Kernel {
     /// 必要なら settle を呼ぶ)。確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `object` が無ければ `Broken(WaitOnce)`。待機列のスレッドが無いか、数が 0 の対象の数が溢れれば `Broken(WaitOnce)`
     /// - 後: 数が `next` になり、この資源を対象に含む登録中の「すべて」の待機の、数が 0 の対象の数が今の数と合う @test(a_waiter_for_all_counts_its_unset_targets) @test(counted_rechecks_wake_exactly_like_full_rechecks)
     /// - 変える: self.objects, self.threads
@@ -420,7 +402,6 @@ impl Kernel {
     /// `extra` 個の固定を追加できるか。受理前の検査。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`。固定の数が `u32` を超えるなら `Exhausted(Pins)`
     /// - 後: `extra` 個の固定を足せる
     pub(crate) fn can_pin(&self, process: ProcessId, object: ObjectId, extra: u32) -> Result<(), Error> {
@@ -432,7 +413,6 @@ impl Kernel {
     /// `process` が持つ `object` の保持の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` か `object` が生きていなければ `Stale`/`Foreign`
     /// - 後: `process` が持つ `object` の保持の数 (持っていなければ 0) @test(only_a_holder_may_name_a_resource)
     /// - 順序: なし
@@ -445,7 +425,6 @@ impl Kernel {
     /// 数を kome が決める資源 (終了の通知、通信路の通知) は、通知先にできない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `object` が生きていなければ `Stale`/`Foreign`。kome が数を決める資源なら `Refused(DrivenObject)`。固定の数が `u32` を超えるなら `Exhausted(Pins)`
     /// - 後: `object` を kome が数を増やす通知先にでき、`extra` 個の固定を足せる
     pub(crate) fn can_notify(&self, process: ProcessId, object: ObjectId, extra: u32) -> Result<(), Error> {

@@ -37,7 +37,6 @@ impl InstanceId {
     /// 識別の数値。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作ったときの数値を返す @test(accessors_return_what_was_stored)
     #[must_use]
     pub const fn get(self) -> u64 {
@@ -61,7 +60,6 @@ impl Census {
     /// プロセスの数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数えたときに生きていたプロセスの数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn processes(&self) -> u32 {
@@ -71,7 +69,6 @@ impl Census {
     /// スレッドの数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数えたときに生きていたスレッドの数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn threads(&self) -> u32 {
@@ -81,7 +78,6 @@ impl Census {
     /// 待機可能な資源の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数えたときに生きていた待機可能な資源の数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn objects(&self) -> u32 {
@@ -91,7 +87,6 @@ impl Census {
     /// メモリの実体の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数えたときに生きていたメモリの実体の数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn backings(&self) -> u32 {
@@ -101,7 +96,6 @@ impl Census {
     /// タイマの数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数えたときに生きていたタイマの数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn timers(&self) -> u32 {
@@ -111,7 +105,6 @@ impl Census {
     /// I/O 要求の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数えたときに生きていた I/O 要求の数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn ios(&self) -> u32 {
@@ -121,7 +114,6 @@ impl Census {
     /// 通信路の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数えたときに生きていた通信路の数 @test(the_census_counts_every_kind_of_resource)
     #[must_use]
     pub const fn channels(&self) -> u32 {
@@ -196,7 +188,6 @@ impl Kernel {
     /// 空の状態を作る。`Effect` のキューと実行権の表は、ここで上限ぶんを確保する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `limits` の時間片が 0 なら `Refused(BadLimits)`。実行権の表か `Effect` のキューを上限ぶん確保できなければ `Exhausted(HostMemory)` @test(limits_are_refusals)
     /// - 後: 資源も貸し出しも無く、時刻 0 で、実行インスタンスが `instance` の状態と、その時刻を進める唯一の権利 @test(the_census_counts_every_kind_of_resource) @test(only_the_keeper_of_a_kernel_moves_its_time)
     /// - 順序: なし
@@ -232,7 +223,6 @@ impl Kernel {
     /// この状態の実行インスタンス。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: この状態の実行インスタンス (復元した状態なら復元先) @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)
     /// - 順序: なし
     #[must_use]
@@ -243,7 +233,6 @@ impl Kernel {
     /// 上限。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作ったときの上限。操作で変わらない @test(a_permit_of_another_kernel_never_runs_and_comes_back_whole)
     /// - 順序: なし
     #[must_use]
@@ -254,7 +243,6 @@ impl Kernel {
     /// 現在の仮想時刻。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 最後に `advance` で進めた仮想時刻 (初めは 0) @test(a_wait_times_out_exactly_once_at_its_deadline)
     /// - 順序: 値は減らない @test(every_property_holds_for_any_operation_sequence)
     #[must_use]
@@ -265,7 +253,6 @@ impl Kernel {
     /// 生きている資源の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 種類ごとの生きている資源の数 (表の数と一致する) @test(the_census_counts_every_kind_of_resource)
     /// - 順序: なし
     #[must_use]
@@ -288,7 +275,6 @@ impl Kernel {
     /// 型の誤りになる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `Kernel` の欄の全てを宣言の順に一度ずつ挙げ、写しと等しくない欄だけが `true` @test(changed_fields_name_every_field_once_and_flag_only_the_moved_ones)
     /// - 順序: なし
     #[must_use]
@@ -320,7 +306,6 @@ impl Kernel {
     /// 状態の写しを取る。確保に失敗したら `Exhausted(HostMemory)` を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 写しを確保できなければ `Exhausted(HostMemory)` @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)
     /// - 後: 元の状態と等しい写し (`kernel == snapshot`) @test(a_snapshot_differs_from_a_state_that_moved_on)
     /// - 順序: 写しを取った後の操作は写しに入らない @test(a_snapshot_differs_from_a_state_that_moved_on)
@@ -389,7 +374,6 @@ impl Kernel {
     /// 取り出されていない `Effect` の `at` 番目 (0 が次に取り出すもの) を、取り出さずに見る。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `at` 番目が無ければ `None`
     /// - 後: 取り出していない `Effect` の `at` 番目 (0 が次に取り出すもの)。状態は変えない @test(peeking_shows_the_queue_without_taking_from_it)
     /// - 不変: 見た `Effect` の位置は、取り出すか、実行が終わるまでしか保たれない。実行が終わると (返す、取り戻す、手放す) その実行への `Effect::Interrupt` は列から外れ、後ろの `Effect` が前へ詰まる。他の `Effect` は外れない @inv(FX-1) @test(a_peeked_interrupt_is_withdrawn_when_its_run_ends)
@@ -402,7 +386,6 @@ impl Kernel {
     /// 外へ求める処理を、出した順に一つ取り出す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 取り出していない `Effect` が無ければ `None` で、何も変えない
     /// - 後: 出した順で最も古い `Effect` を返し、キューから除く。`Effect::Interrupt` 以外なら席を一つ空ける。`Effect::Interrupt` の席はスレッドの予約に残り (スレッドが終わるまで持つ)、空かない @test(apply_is_the_same_as_calling_the_method) @test(an_interrupt_left_in_the_queue_is_dropped_when_its_run_ends)
     /// - 変える: self.effects
@@ -415,7 +398,6 @@ impl Kernel {
     /// 取り出されていない `Effect` の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 取り出していない `Effect` の数 @test(peeking_shows_the_queue_without_taking_from_it)
     /// - 順序: なし
     #[must_use]
@@ -426,7 +408,6 @@ impl Kernel {
     /// 次の登録順の番号。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 前に返したどの値より大きい番号を返す (上限では止まる)
     /// - 変える: self.seq
     /// - 不変: 期限の列の同時刻の順序を一意に決める @inv(TIME-1)
@@ -457,7 +438,6 @@ impl Snapshot {
     /// 写しを取った実行インスタンス。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 写しを取った実行インスタンス @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)
     #[must_use]
     pub const fn instance(&self) -> InstanceId {
@@ -481,7 +461,6 @@ impl Snapshot {
     /// 復元した状態では資源を指さない ([`Error::Stale`]。発行元は祖先なので別インスタンスとは扱わない)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `instance` が写しか祖先と同じなら `Refused(SameInstance)`、実行権を貸していれば `Refused(PermitsLent)`、応答待ちの I/O があれば `Refused(IoInFlight)`、確保に失敗すれば `Exhausted(HostMemory)` @test(a_snapshot_is_restored_only_as_another_instance_with_nothing_lent)
     /// - 後: 写しと同じ資源・時刻・取り出していない `Effect` を持ち、実行インスタンスが `instance` の状態と、その時刻を進める唯一の権利 (写しの元の権利では進められない) @test(a_restored_state_behaves_like_the_original) @test(only_the_keeper_of_a_kernel_moves_its_time)
     pub fn restore(&self, instance: InstanceId) -> Result<(Kernel, Timekeeper), Error> {

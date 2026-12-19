@@ -30,7 +30,6 @@ pub enum Start {
 
 impl TryClone for Run {
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 待機の対象の列を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 等しい実行の状態
     fn try_clone(&self) -> Result<Run, Error> {
@@ -47,7 +46,6 @@ impl TryClone for Run {
 
 impl TryClone for Thread {
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 待機の対象の列を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 使い回しの列の容量の他は等しい記録 (使い回しの列は空)
     fn try_clone(&self) -> Result<Thread, Error> {
@@ -130,7 +128,6 @@ impl Kernel {
     /// 待つプロセスへは [`Kernel::retain_object`] で保持を渡す (保持していない資源の待機は `Refused(NotHeld)`)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。プロセスのスレッドが割り当てに達していれば `Exhausted(ProcessThreads)`。表・実行待ちの列・`Effect` の席が取れなければ `Exhausted(..)` @test(limits_are_refusals) @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
     /// - 後: `process` に属する新しいスレッドと、終了時に数が 1 になる、kome が数を決める資源を返す @test(an_exit_signal_moves_only_with_the_exit)。`Start::Ready` なら実行待ちの列に入り、`Start::Suspended` なら停止要求を一つ持つ @test(process_is_created_run_exited_and_reclaimed) @test(suspension_combines_with_every_run_state)
     /// - 変える: self.processes, self.threads, self.objects, self.ready, self.seq, self.effects
@@ -178,7 +175,6 @@ impl Kernel {
     /// サービス中のスレッドを実行待ちへ戻す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、サービス中でなければ `Refused(NotServicing)` @test(continue_requires_a_servicing_thread)
     /// - 後: スレッドが実行待ちになり、停止要求が無ければ列の末尾に入る @test(continue_requires_a_servicing_thread) @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
     /// - 変える: self.threads, self.ready, self.seq
@@ -199,7 +195,6 @@ impl Kernel {
     /// 実行中のスレッドには中断を要求する。止まるのは実行権が返った時点である。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、停止要求の数が溢れれば `Refused(SuspendOverflow)` @test(a_foreign_id_is_refused_in_every_position)
     /// - 後: 増やす前の数を返し、停止要求が一つ増える。実行待ちなら列から外れ、実行中なら中断を一度だけ要求する @test(suspension_combines_with_every_run_state) @test(a_second_suspension_of_a_waiting_to_run_thread_only_counts)
     /// - 変える: self.threads, self.ready, self.effects
@@ -222,7 +217,6 @@ impl Kernel {
     /// 停止要求を一つ減らす。減らす前の数を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`、停止要求が無ければ `Refused(NotSuspended)` @test(suspension_combines_with_every_run_state)
     /// - 後: 減らす前の数を返し、停止要求が一つ減る。0 になった実行待ちのスレッドは列の末尾に入る @test(suspension_combines_with_every_run_state) @test(threads_held_back_by_old_runs_return_in_their_original_order)
     /// - 変える: self.threads, self.ready, self.seq
@@ -244,7 +238,6 @@ impl Kernel {
     /// プロセスの最後のスレッドが終了すると、プロセスも同じ終了コードで終了する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign` @test(a_foreign_id_is_refused_in_every_position)
     /// - 後: 実行中でなければすぐ終わり、待機・列から外れ、終了の資源の数が 1 になり `ThreadExited` を出す。最後のスレッドならプロセスも同じ終了コードで終わる。実行中なら終了を要求し、中断を一度だけ求める @test(terminating_a_blocked_thread_removes_its_wait) @test(process_is_created_run_exited_and_reclaimed) @test(each_stop_reason_decides_where_the_thread_goes)
     /// - 変える: self.threads, self.processes, self.objects, self.ready, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
@@ -265,7 +258,6 @@ impl Kernel {
     /// スレッドの実行の状態。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
     /// - 後: 実行の状態 (実行待ち・実行中・サービス中・待機中) @test(suspension_combines_with_every_run_state)
     /// - 順序: なし
@@ -282,7 +274,6 @@ impl Kernel {
     /// 停止要求の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
     /// - 後: 停止要求の数 @test(a_second_suspension_of_a_waiting_to_run_thread_only_counts)
     /// - 順序: なし
@@ -293,7 +284,6 @@ impl Kernel {
     /// スレッドが所属するプロセス。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
     /// - 後: スレッドが所属するプロセス @test(continue_requires_a_servicing_thread)
     /// - 順序: なし
@@ -304,7 +294,6 @@ impl Kernel {
     /// スレッドが実行した量の累計。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `thread` が生きていなければ `Stale`/`Foreign`
     /// - 後: 実行した量の累計 @test(threads_run_in_fifo_order_and_a_preempted_thread_goes_to_the_back)
     /// - 順序: 値は減らない @test(every_property_holds_for_any_operation_sequence)
