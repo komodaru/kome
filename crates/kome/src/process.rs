@@ -26,7 +26,6 @@ impl ExitCode {
     /// 数値から作る。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 数値が `value` の終了コード @test(process_is_created_run_exited_and_reclaimed)
     #[must_use]
     pub const fn new(value: u64) -> ExitCode {
@@ -36,7 +35,6 @@ impl ExitCode {
     /// 終了コードの数値。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作ったときの数値 @test(process_is_created_run_exited_and_reclaimed)
     #[must_use]
     pub const fn get(self) -> u64 {
@@ -75,7 +73,6 @@ struct Held<K: Kind> {
 
 impl<K: Kind> TryClone for Held<K> {
     /// # 契約
-    /// - 前: なし
     /// - 拒む: なし
     /// - 後: 等しい写し
     fn try_clone(&self) -> Result<Held<K>, Error> {
@@ -85,7 +82,6 @@ impl<K: Kind> TryClone for Held<K> {
 
 impl<K: Kind> TryClone for Holdings<K> {
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 一覧を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 等しい写し @test(holdings_notice_a_zero_count_and_a_wrong_order)
     fn try_clone(&self) -> Result<Holdings<K>, Error> {
@@ -116,7 +112,6 @@ pub(crate) enum Sender {
 
 impl<K: Kind> Holdings<K> {
     /// # 契約
-    /// - 前: なし
     /// - 後: 空の一覧。確保しない @test(holdings_notice_a_zero_count_and_a_wrong_order)
     pub(crate) const fn new() -> Holdings<K> {
         Holdings { list: List::new(), carried: 0 }
@@ -125,7 +120,6 @@ impl<K: Kind> Holdings<K> {
     /// 上限に数える量: 一覧の種類数と、運ばれている資源の数の和。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 種類数と運ばれている数の和 (溢れれば `u64::MAX`) @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
     pub(crate) fn used(&self) -> u64 {
         u64::try_from(self.list.len()).unwrap_or(u64::MAX).saturating_add(u64::from(self.carried))
@@ -143,7 +137,6 @@ impl<K: Kind> Holdings<K> {
     /// 上限を超えれば拒む。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 種類数と運ばれている数の和が一つ増えて `ceiling` を超えるか、一つ分の容量が取れなければ `Exhausted(..)` @test(holdings_limit_counts_kinds_not_references)
     /// - 後: 新しい種類を一つ確保なしで入れられる。中身は変えない
     /// - 変える: self.list @capacity
@@ -157,7 +150,6 @@ impl<K: Kind> Holdings<K> {
     /// 参照を一つ増やす。失敗したら何も変えない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 数が `u32` を超えれば `Refused(HoldOverflow)`、新しい種類が `ceiling` を超えるか容量が取れなければ `Exhausted(Holdings)` @test(holdings_limit_counts_kinds_not_references)
     /// - 後: `id` の数が一つ増え、一覧は ID の昇順のまま @test(holdings_count_and_stay_sorted)
     /// - 変える: self.list, self.carried
@@ -172,7 +164,6 @@ impl<K: Kind> Holdings<K> {
     /// 新しい種類を入れる場所の確保は別で、増えなくても場所は確保する。失敗したら何も変えない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 数が `u32` を超えれば `Refused(HoldOverflow)`。送り手が自分で運ばれている数が 0 なら `Broken(ChannelKept)`。全体の前後で和が増え、後の和が `ceiling` を超えれば `Exhausted(Holdings)`。新しい種類の場所が取れなければ `Exhausted(HostMemory)` @test(a_lowered_holdings_quota_refuses_only_growth_of_the_whole_operation) @test(holdings_limit_counts_kinds_not_references)
     /// - 後: `id` の数が一つ増え、送り手が自分なら運ばれている数が一つ減る。一覧は ID の昇順のまま @test(a_lowered_holdings_quota_refuses_only_growth_of_the_whole_operation)
     /// - 変える: self.list, self.carried
@@ -216,7 +207,6 @@ impl<K: Kind> Holdings<K> {
     /// 参照を一つ減らす。持っていなければ拒否する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `id` を持っていなければ `Refused(NotHeld)` @test(holdings_count_and_stay_sorted)
     /// - 後: `id` の数が一つ減り、0 になれば一覧から外れる @test(holdings_count_and_stay_sorted)
     /// - 変える: self.list
@@ -236,7 +226,6 @@ impl<K: Kind> Holdings<K> {
     /// 上限が今の和より小さくても拒まない (レビュー 3d324ba §1)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `id` を持っていなければ `Refused(NotHeld)`。運ばれている数が溢れるか、和が増えて後の和が `ceiling` を超えれば `Exhausted(Holdings)` @test(a_carried_resource_counts_against_the_holdings_of_its_sender) @test(a_lowered_holdings_quota_refuses_only_growth_of_the_whole_operation)
     /// - 後: [`Holdings::depart`] が同じ `id` で失敗しない
     pub(crate) fn can_depart(&self, id: Id<K>, ceiling: Ceiling) -> Result<(), Error> {
@@ -267,7 +256,6 @@ impl<K: Kind> Holdings<K> {
     /// 運ばれていた資源が届いたか捨てられたので、運ばれている数を一つ減らす。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 運ばれている数が 0 なら `Broken(ChannelKept)` で、何も変えない
     /// - 後: 運ばれている数が一つ減る @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
     /// - 変える: self.carried
@@ -280,7 +268,6 @@ impl<K: Kind> Holdings<K> {
     /// 運ばれている数を一つ減らせるか ([`Holdings::landed`] の前の検査)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 運ばれている数が 0 なら `Broken(ChannelKept)` @test(holdings_refuse_to_count_carried_resources_past_zero_or_max)
     /// - 後: `landed` が失敗しない
     pub(crate) fn can_land(&self) -> Result<(), Error> {
@@ -294,7 +281,6 @@ impl<K: Kind> Holdings<K> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: このプロセスが送って、通信路が運んでいる資源の数 @test(a_carried_resource_counts_against_the_holdings_of_its_sender)
     pub(crate) const fn carried(&self) -> u32 {
         self.carried
@@ -303,7 +289,6 @@ impl<K: Kind> Holdings<K> {
     /// 参照を一つ取り出して記録から消す。終了処理で使う。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 一覧が空なら `None` で、何も変えない
     /// - 後: 最後の項目の ID を返し、その数を一つ減らし、0 になれば外す @test(holdings_count_and_stay_sorted)
     /// - 変える: self.list
@@ -330,7 +315,6 @@ impl<K: Kind> Holdings<K> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: `id` の数。持っていなければ 0 @test(holdings_count_and_stay_sorted)
     pub(crate) fn count_of(&self, id: Id<K>) -> u32 {
         self.find(id).ok().and_then(|at| self.list.get(at)).map_or(0, |held| held.count)
@@ -340,7 +324,6 @@ impl<K: Kind> Holdings<K> {
     /// 名指したプロセスの保持を確かめるのに使う (レビュー 38ccff8 §7.3)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 持っていなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)
     /// - 後: `id` を一つ以上持っている
     pub(crate) fn require(&self, id: Id<K>) -> Result<(), Error> {
@@ -348,7 +331,6 @@ impl<K: Kind> Holdings<K> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 何も持っていないときちょうど真 @test(holdings_count_and_stay_sorted)
     pub(crate) fn is_empty(&self) -> bool {
         self.list.is_empty()
@@ -357,7 +339,6 @@ impl<K: Kind> Holdings<K> {
     /// 昇順で、数が 0 の項目が無いか。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: ID が狭義の昇順で、数が 0 の項目が無いときちょうど真 @test(holdings_notice_a_zero_count_and_a_wrong_order)
     pub(crate) fn well_formed(&self) -> bool {
         let list = self.list.as_slice();
@@ -367,7 +348,6 @@ impl<K: Kind> Holdings<K> {
 
 impl TryClone for Process {
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 一覧やアドレス空間を写す容量が取れなければ `Exhausted(..)`
     /// - 後: 等しい写し @test(a_restored_state_behaves_like_the_original)
     fn try_clone(&self) -> Result<Process, Error> {
@@ -416,7 +396,6 @@ impl Process {
     /// 通信路のどちらかの端を保持しているか。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: どちらの端も保持していなければ `Refused(NotHeld)` @test(reading_a_resource_needs_a_hold_like_naming_it)
     /// - 後: どちらかの端を保持している
     pub(crate) fn require_end(&self, channel: ChannelId) -> Result<(), Error> {
@@ -528,7 +507,6 @@ impl Ceiling {
     /// Kani の証明だけが、任意の上限から作る。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 上限 `limit` @kani(a_ceiling_refuses_only_growth_past_it)
     #[cfg(kani)]
     pub(crate) const fn of(limit: u64) -> Ceiling {
@@ -539,7 +517,6 @@ impl Ceiling {
     /// 超えるときだけ拒む。同じか減らす操作は、上限が今の数より小さくても拒まない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `after > before` かつ `after` が上限を超えるときだけ真 @test(a_lowered_mapping_quota_refuses_only_growth) @kani(a_ceiling_refuses_only_growth_past_it)
     pub(crate) fn refuses(self, before: u64, after: u64) -> bool {
         after > before && after > self.0
@@ -548,7 +525,6 @@ impl Ceiling {
     /// [`Ceiling::refuses`] が真なら `Exhausted(over)`。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `after > before` かつ `after` が上限を超えれば `Exhausted(over)` @test(a_lowered_quota_refuses_only_operations_that_grow_the_count)
     /// - 後: 拒まなければ `Ok`
     pub(crate) fn admit(self, before: u64, after: u64, over: Resource) -> Result<(), Error> {
@@ -559,7 +535,6 @@ impl Ceiling {
 /// 数の幅を揃える (`usize` は 64 ビットを超えない機械でだけ動かすが、超えても上へ丸めて比べる)。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: `count` を `u64` で表した値。表せなければ `u64::MAX` @test(a_lowered_quota_refuses_only_operations_that_grow_the_count)
 pub(crate) fn wide(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
@@ -590,7 +565,6 @@ impl Kernel {
     /// プロセスへの割り当てを変える。変える前の値を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`
     /// - 後: 変える前の割り当てを返し、割り当てが `quota` になる。既にあるものは取り上げない @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
     /// - 変える: self.processes
@@ -605,7 +579,6 @@ impl Kernel {
     /// プロセスへの割り当て。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`
     /// - 後: いまの割り当て @test(a_quota_bounds_one_process_and_leaves_the_others_alone)
     /// - 順序: なし
@@ -617,7 +590,6 @@ impl Kernel {
     /// 終了していないプロセス。終了を求められたプロセスには、新しい資源も操作も受け付けない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が無ければ `Stale`/`Foreign`、終了が決まっていれば `Refused(ProcessExiting)` @test(exit_process_waits_for_running_threads_to_stop)
     /// - 後: 生きているプロセスの記録
     pub(crate) fn alive(&self, process: ProcessId) -> Result<&Process, Error> {
@@ -631,7 +603,6 @@ impl Kernel {
     /// [`Kernel::alive`] の、書き換えられる版。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `Kernel::alive` と同じ
     /// - 後: 生きているプロセスの記録への書き換えられる参照
     /// - 変える: self.processes
@@ -647,7 +618,6 @@ impl Kernel {
     /// として扱う。割り当てを読むのはここだけで、比べ方は [`Ceiling::refuses`] の一つだけになる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `what` の上限 (保持の種類数とマッピング数は、状態全体の上限との小さい方) @test(a_quota_bounds_one_process_and_leaves_the_others_alone) @test(a_lowered_quota_refuses_only_operations_that_grow_the_count)
     pub(crate) fn ceiling(&self, process: ProcessId, what: Metered) -> Ceiling {
         let quota = self.processes.get(process).map_or(Quota::UNLIMITED, |entry| entry.quota);
@@ -670,7 +640,6 @@ impl Kernel {
     /// [`Kernel::retain_object`] で保持する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 表か `Effect` の席が取れなければ `Exhausted(..)` @test(limits_are_refusals)
     /// - 後: スレッドも保持も無い生きたプロセスと、誰も保持していない、kome が数を決める終了の資源を返す @test(process_is_created_run_exited_and_reclaimed) @test(an_exit_signal_moves_only_with_the_exit)
     /// - 変える: self.processes, self.objects, self.effects
@@ -704,7 +673,6 @@ impl Kernel {
     /// 実行権を返した時点で終了する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が無ければ `Stale`/`Foreign`、既に終了が決まっていれば `Refused(ProcessExiting)` @test(exit_process_waits_for_running_threads_to_stop)
     /// - 後: 終了が決まる。実行中でないスレッドはここで終わり、実行中のスレッドには終了と中断を求める。スレッドが残らなければ資源を手放して `ProcessExited` を出す @test(exit_process_waits_for_running_threads_to_stop) @test(process_exit_releases_holds_and_mappings) @test(process_exit_closes_its_ends)
     /// - 変える: self.processes, self.threads, self.objects, self.ready, self.due, self.effects, self.ios, self.channels, self.channel_bytes, self.backings, self.backing_bytes, self.timers
@@ -748,7 +716,6 @@ impl Kernel {
     /// プロセスの寿命の段階。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が無ければ `Stale`/`Foreign`
     /// - 後: 寿命の段階 @test(process_exit_drains_in_flight_io_before_reclaim)
     /// - 順序: 段階は 生きている → 終了待ち → 終端待ち の順にだけ進む @tla(ProcessExit:ExitFinishes)
@@ -764,7 +731,6 @@ impl Kernel {
     /// プロセスに所属するスレッドの数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が無ければ `Stale`/`Foreign`
     /// - 後: 所属するスレッドの数 @test(exit_process_waits_for_running_threads_to_stop)
     /// - 順序: なし
@@ -822,7 +788,6 @@ impl Kernel {
     /// 未完了 I/O が無くなった `Draining` のプロセスを回収する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が無ければ `Broken(ProcessTree)`
     /// - 後: 終端待ちで I/O が無ければ記録を消して `ProcessReclaimed` を出す。そうでなければ何もしない @test(process_exit_drains_in_flight_io_before_reclaim)
     /// - 変える: self.processes, self.effects

@@ -32,7 +32,6 @@ impl Waiting {
     /// `other` より先に貸すか。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `lent_before` で `self` を `other` より先に貸すときちょうど真
     pub(crate) const fn ahead_of(&self, other: &Waiting) -> bool {
         lent_before((self.priority, self.turn), (other.priority, other.turn))
@@ -43,7 +42,6 @@ impl Waiting {
 /// 先に実行待ちになった方。整数だけで決まり、どの二つも必ず順序が付く (Kani が全ての値で示す)。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: 優先度が高いか、同じで順番が小さいときちょうど真。どの二つにも順序が付き、推移的で、自分より先ではない @kani(the_lending_order_is_a_strict_total_order)
 pub(crate) const fn lent_before(a: (Priority, u64), b: (Priority, u64)) -> bool {
     a.0.get() > b.0.get() || (a.0.get() == b.0.get() && a.1 < b.1)
@@ -103,7 +101,6 @@ impl Kernel {
     /// 列の `at` の席を取り除いて返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 列が空か `at` が列の外なら `Broken(RunQueue)`
     /// - 後: `at` の席を取り除いて返し、席のスレッドの位置の記録を消し、残りを並べ直す
     /// - 変える: self.ready, self.threads
@@ -215,7 +212,6 @@ impl Kernel {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が無ければ `Broken(ProcessTree)`
     /// - 後: `process` の `at` 番目のスレッド。無ければ `Ok(None)`
     fn member(&self, process: ProcessId, at: usize) -> Result<Option<ThreadId>, Error> {
@@ -227,7 +223,6 @@ impl Kernel {
 /// 列の席が `at` へ動いたとき、そのスレッドへ位置を記録する。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: 席のスレッドが無ければ `Broken(RunQueue)`
 /// - 後: 席のスレッドの位置の記録が `at`
 /// - 変える: threads

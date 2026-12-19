@@ -129,7 +129,6 @@ impl<K: Kind> Id<K> {
     /// スロット番号。記録と診断のための値で、ここから ID は作れない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 資源のスロット番号。ここから ID は作れない @test(a_resource_id_from_another_kernel_is_foreign)
     #[must_use]
     pub const fn slot(self) -> u32 {
@@ -139,7 +138,6 @@ impl<K: Kind> Id<K> {
     /// 世代番号。記録と診断のための値。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 世代番号 (0 にならない) @test(a_resource_id_from_another_kernel_is_foreign)
     #[must_use]
     pub const fn generation(self) -> u32 {
@@ -149,7 +147,6 @@ impl<K: Kind> Id<K> {
     /// この ID を発行した実行インスタンス。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: この ID を発行した実行インスタンス @test(a_restored_state_keeps_the_ids_issued_before_the_snapshot_only)
     #[must_use]
     pub const fn issuer(self) -> InstanceId {
@@ -243,14 +240,12 @@ pub(crate) struct Lineage {
 
 impl Lineage {
     /// # 契約
-    /// - 前: なし
     /// - 後: 祖先の無い、実行インスタンス `instance` の系列
     pub(crate) const fn new(instance: InstanceId) -> Lineage {
         Lineage { instance, ancestors: List::new() }
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: この系列の実行インスタンス
     pub(crate) const fn instance(&self) -> InstanceId {
         self.instance
@@ -275,7 +270,6 @@ impl Lineage {
     /// 同じ系列の写し。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 祖先の列を写せなければ `Exhausted(HostMemory)`
     /// - 後: この系列と等しい写し
     pub(crate) fn same(&self) -> Result<Lineage, Error> {
@@ -285,7 +279,6 @@ impl Lineage {
     /// `issuer` が、この実行インスタンスか、その祖先か。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `issuer` がこの実行インスタンスか祖先のときちょうど真
     pub(crate) fn includes(&self, issuer: InstanceId) -> bool {
         issuer == self.instance || self.ancestors.iter().any(|ancestor| *ancestor == issuer)
@@ -333,7 +326,6 @@ impl<K: Kind, T: Eq> Eq for Arena<K, T> {}
 
 impl<K: Kind, T> Arena<K, T> {
     /// # 契約
-    /// - 前: なし
     /// - 後: 空で、上限が `limit`、発行元が `issuer` の表 @flux
     #[cfg_attr(flux, flux::spec(fn(issuer: InstanceId, limit: u32) -> Arena<K, T>[0, limit]))]
     pub(crate) const fn new(issuer: InstanceId, limit: u32) -> Arena<K, T> {
@@ -343,7 +335,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 新しいスロットの最初の世代を指定して作る。世代の使い切りを試験・証明するための入口。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 空で、上限が `limit`、新しいスロットの最初の世代が `first_generation` の表 @flux
     #[cfg_attr(flux, flux::spec(fn(issuer: InstanceId, limit: u32, first_generation: NonZeroU32) -> Arena<K, T>[0, limit]))]
     pub(crate) const fn starting_at(issuer: InstanceId, limit: u32, first_generation: NonZeroU32) -> Arena<K, T> {
@@ -354,7 +345,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 既にある資源の発行元は変えない (それらの ID は復元の前に配られている)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: これから作る資源の発行元が `issuer`。既にある資源の発行元は変わらない
     /// - 変える: self.issuer
     pub(crate) const fn reissue(&mut self, issuer: InstanceId) {
@@ -362,7 +352,6 @@ impl<K: Kind, T> Arena<K, T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 生きている資源の数 (上限以下) @flux
     #[cfg_attr(flux, flux::spec(fn(&Arena<K, T>[@arena]) -> u32[arena.live]))]
     pub(crate) fn len(&self) -> u32 {
@@ -372,7 +361,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 次の [`Arena::insert`] が成功することを保証する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 上限に達していれば `Exhausted(K::RESOURCE)`、スロット番号が尽きていれば `Exhausted(Identifiers)`、確保に失敗すれば `Exhausted(HostMemory)`
     /// - 後: 次の `insert` が成功する @flux
     /// - 変える: self.slots, self.free @capacity
@@ -395,7 +383,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 続く `count` 回の [`Arena::insert`] が成功することを保証する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 生きている数と `count` の和が上限を超えれば `Exhausted(K::RESOURCE)`、スロット番号が足りなければ `Exhausted(Identifiers)`、確保に失敗すれば `Exhausted(HostMemory)`
     /// - 後: 続く `count` 回の `insert` が成功する @flux
     /// - 変える: self.slots, self.free @capacity
@@ -414,7 +401,6 @@ impl<K: Kind, T> Arena<K, T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `reserve` と同じ条件で `Exhausted(..)`。空きスロットの列が実在しないスロットを指していれば `Broken(IdFresh)`
     /// - 後: `value` を指す新しい ID を返し、生きている数が一つ増える。返した ID の世代は、そのスロットのどの古い ID とも違う @flux @kani(a_removed_id_never_resolves_again)
     /// - 変える: self.slots, self.free, self.live
@@ -449,7 +435,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 二か所に分かれ、片方を誤っても結果が変わらない。自前レビュー 282563c の週次の変異試験)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 空きのスロットがあるか、確保なしで新しいスロットとその空きの列の場所を足せるときちょうど真 @test(an_insert_into_a_reserved_place_never_fails_but_an_unreserved_one_is_broken) @test(a_reserved_place_needs_both_a_slot_and_room_in_the_free_list)
     fn has_room(&self) -> bool {
         let fresh = self.slots.len() < self.slots.capacity()
@@ -462,7 +447,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// (確保もしない) ので、作る操作は、予約の後の挿入で失敗しない (レビュー e1a4c2c §2.7)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 場所を取っていなければ、何も変えずに `Broken(IdFresh)`。空きスロットの列が実在しないスロットを指していれば `Broken(IdFresh)` @test(an_insert_into_a_reserved_place_never_fails_but_an_unreserved_one_is_broken)
     /// - 後: [`Arena::insert`] と同じ。確保しない @test(an_insert_into_a_reserved_place_never_fails_but_an_unreserved_one_is_broken)
     /// - 変える: self.slots, self.free, self.live
@@ -483,7 +467,6 @@ impl<K: Kind, T> Arena<K, T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: スロットが無いか、世代か発行元が違えば `None`
     /// - 後: `id` のスロット (資源が生きているとは限らない)
     fn slot(&self, id: Id<K>) -> Option<&Slot<T>> {
@@ -495,7 +478,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// [`Error::Stale`] と [`Error::Foreign`] に分ける。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `id` が生きている資源を指さなければ、発行元がこの系列なら `Stale`、そうでなければ `Foreign`
     /// - 後: `id` の資源への参照
     pub(crate) fn find<'a>(&'a self, id: Id<K>, lineage: &Lineage) -> Result<&'a T, Error> {
@@ -505,7 +487,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// [`Arena::find`] の、書き換えられる版。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `id` が生きている資源を指さなければ、発行元がこの系列なら `Stale`、そうでなければ `Foreign`
     /// - 後: `id` の資源への書き換えられる参照。生きている資源の集まりは変えない
     /// - 変える: self.slots
@@ -517,7 +498,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 公開の操作が受け取った ID の資源を取り除く。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `id` が生きている資源を指さなければ、発行元がこの系列なら `Stale`、そうでなければ `Foreign`
     /// - 後: `id` の資源を取り除いて返す (`remove` と同じ)
     /// - 変える: self.slots, self.free, self.live
@@ -527,7 +507,6 @@ impl<K: Kind, T> Arena<K, T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `id` が生きている資源を指さなければ `None`
     /// - 後: `id` の資源への参照
     pub(crate) fn get(&self, id: Id<K>) -> Option<&T> {
@@ -538,7 +517,6 @@ impl<K: Kind, T> Arena<K, T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `id` が生きている資源を指さなければ `None` で、何も変えない @test(stale_id_resolves_nothing_after_reuse)
     /// - 後: `id` の資源への書き換えられる参照。生きている資源の集まりは変えない
     /// - 変える: self.slots
@@ -554,7 +532,6 @@ impl<K: Kind, T> Arena<K, T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: `id` が生きている資源を指すときちょうど真
     pub(crate) fn contains(&self, id: Id<K>) -> bool {
         self.get(id).is_some()
@@ -563,7 +540,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 資源を取り除く。スロットの世代を進め、進められなければ退役させる。確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `id` が生きている資源を指さなければ `None` で、何も変えない @test(a_retired_slot_stays_retired_in_a_copy) @rollback(a_refused_remove_puts_back_what_it_took_out)
     /// - 後: 資源を返し、生きている数が一つ減る。スロットの世代を進め (使い切ったら退役させ)、`id` は二度と資源を指さない。確保しない @flux @kani(a_removed_id_never_resolves_again) @kani(an_exhausted_slot_is_retired)
     /// - 変える: self.slots, self.free, self.live
@@ -595,7 +571,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 生きている資源をスロット順に返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 生きている資源をスロット順に、ID と組で返す @test(iter_is_in_slot_order)
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Id<K>, &T)> {
         self.iter_from(0)
@@ -604,7 +579,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// スロット番号が `first` 以上の生きている資源をスロット順に返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: スロット番号が `first` 以上の生きている資源をスロット順に返す @test(iteration_can_start_at_a_slot)
     pub(crate) fn iter_from(&self, first: u32) -> impl Iterator<Item = (Id<K>, &T)> {
         let skipped = usize::try_from(first).unwrap_or(usize::MAX);
@@ -619,7 +593,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 取り除いたスロットの番号を戻すための容量があるか。[`Arena::remove`] は確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 空きスロットの列が、全てのスロットを戻せる容量を持つときちょうど真
     pub(crate) fn reserved(&self) -> bool {
         self.free.capacity() >= self.slots.len()
@@ -640,7 +613,6 @@ impl<K: Kind, T> Arena<K, T> {
     /// 表の内部が一貫しているか。空きスロットの列と生存数を数え直す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 空きスロットの列が空きのスロットをちょうど一度ずつ指し、生きている数が数え直した数と一致し、上限以下のときちょうど真 @test(audit_detects_a_corrupt_free_list)
     pub(crate) fn consistent(&self) -> bool {
         let mut live = 0u32;

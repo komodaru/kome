@@ -180,7 +180,6 @@ impl Kernel {
     /// 一つの操作を適用する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: その操作のメソッドが拒むときと同じ値。実行権の返却の拒否は失敗ではなく `Returned` で返す @test(apply_is_the_same_as_calling_the_method)
     /// - 後: その操作のメソッドを呼んだのと同じ状態と返答 (`Receive` は渡したバッファへ書く) @test(apply_is_the_same_as_calling_the_method)
     /// - 変える: self

@@ -71,7 +71,6 @@ impl LinearOffset {
     /// 数値から作る。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `get` が `value` を返す位置 @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     #[must_use]
     pub const fn new(value: u64) -> LinearOffset {
@@ -81,7 +80,6 @@ impl LinearOffset {
     /// 先頭からのバイト数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作った数値 @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     #[must_use]
     pub const fn get(self) -> u64 {
@@ -129,7 +127,6 @@ impl LinearLayout {
     /// `capacity` バイトの領域の台帳を作る。位置と長さは `align` に揃える。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 大きさ `capacity`、粒度 `align` の、何も置いていない台帳 @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     #[must_use]
     pub const fn new(capacity: u64, align: PageSize) -> LinearLayout {
@@ -139,7 +136,6 @@ impl LinearLayout {
     /// 領域の大きさ。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作る時に渡した大きさ @test(what_the_table_cannot_hold_goes_to_the_slow_path)
     #[must_use]
     pub const fn capacity(&self) -> u64 {
@@ -150,7 +146,6 @@ impl LinearLayout {
     /// [`LinearContents::zero`])。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 置いてあれば `Twice`、長さが 0 か揃えると溢れれば `BadLength`、連続した空きが無ければ `Full`、台帳を伸ばせなければ `HostMemory`
     /// - 後: 粒度に揃った、他のどの実体とも重ならず領域に収まる最も前の位置へ置き、その位置を返す @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     /// - 変える: self.placed, self.by_backing
@@ -184,7 +179,6 @@ impl LinearLayout {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `backing` を置いていなければ `None`
     /// - 後: `backing` の置き場所
     fn find(&self, backing: BackingId) -> Option<&Placed> {
@@ -195,7 +189,6 @@ impl LinearLayout {
     /// `backing` の位置と長さ。置いていなければ `None`。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `backing` を置いていなければ `None` @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     /// - 後: `backing` を置いた位置と、実体の長さ (揃える前) @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     #[must_use]
@@ -206,7 +199,6 @@ impl LinearLayout {
     /// `backing` を外す。[`crate::Effect::BackingReclaimed`] を受けたホストが呼ぶ。置いていた位置を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `backing` を置いていなければ `None` で、何も変えない @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     /// - 後: `backing` を外し、置いていた位置を返す。空いた場所は次に置く実体が使える @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     /// - 変える: self.placed, self.by_backing
@@ -222,7 +214,6 @@ impl LinearLayout {
     /// 置いてある実体の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 置いてある実体の数 @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     #[must_use]
     pub fn len(&self) -> usize {
@@ -232,7 +223,6 @@ impl LinearLayout {
     /// 何も置いていないか。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 置いてある実体が無いとき真 @test(the_layout_places_first_fit_on_the_alignment_and_reuses_a_gap)
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -242,7 +232,6 @@ impl LinearLayout {
     /// `backing` の `offset` から `len` バイトが、領域のどこにあるか。実体の外へ出るなら `None`。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `backing` を置いていないか、`offset` から `len` バイトが実体の外へ出るか、位置が `usize` に収まらなければ `None`
     /// - 後: その範囲の、領域の中の位置 @test(linear_contents_read_and_write_inside_the_backing_only)
     fn within(&self, backing: BackingId, offset: BackingOffset, len: usize) -> Option<core::ops::Range<usize>> {
@@ -280,7 +269,6 @@ impl<'a> LinearContents<'a> {
     /// `backing` の内容を 0 にする。置いた直後に呼ぶ (前に置いてあった実体の内容が残っている)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `backing` を置いていないか、実体が `bytes` の外へ出れば `OUTSIDE`
     /// - 後: `backing` の内容の全てが 0 になる @test(linear_contents_read_and_write_inside_the_backing_only)
     /// - 変える: self.bytes
@@ -324,7 +312,6 @@ pub trait TlbWord: Copy + Eq + core::fmt::Debug + sealed::Sealed {
     /// `value` がこの幅に収まれば、その値。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `value` がこの幅に収まらなければ `None`
     /// - 後: `value` と同じ値 @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
     fn narrow(value: u64) -> Option<Self>;
@@ -332,14 +319,12 @@ pub trait TlbWord: Copy + Eq + core::fmt::Debug + sealed::Sealed {
     /// `u64` へ広げる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 同じ値の `u64`。`narrow` の逆である @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
     fn widen(self) -> u64;
 
     /// 折り返しの足し算。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: この幅で折り返した和 @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
     #[must_use]
     fn wrapping_add(self, other: Self) -> Self;
@@ -347,7 +332,6 @@ pub trait TlbWord: Copy + Eq + core::fmt::Debug + sealed::Sealed {
     /// 折り返しの引き算。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: この幅で折り返した差 @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
     #[must_use]
     fn wrapping_sub(self, other: Self) -> Self;
@@ -429,7 +413,6 @@ impl<W: TlbWord> TlbEntry<W> {
     /// 読める頁の先頭の番地。読めなければ [`TlbWord::NEVER`]。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 読める頁の先頭の番地か `NEVER` @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
     #[must_use]
     pub const fn read(&self) -> W {
@@ -439,7 +422,6 @@ impl<W: TlbWord> TlbEntry<W> {
     /// 速い経路で書ける頁の先頭の番地。書けなければ [`TlbWord::NEVER`]。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 速い経路で書ける頁の先頭の番地か `NEVER` @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
     #[must_use]
     pub const fn write(&self) -> W {
@@ -449,7 +431,6 @@ impl<W: TlbWord> TlbEntry<W> {
     /// 線形領域の中の位置から、ゲストの番地を引いたもの (折り返し)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 頁の線形領域の中の位置から、頁の先頭の番地を引いたもの (折り返し) @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
     #[must_use]
     pub const fn addend(&self) -> W {
@@ -460,7 +441,6 @@ impl<W: TlbWord> TlbEntry<W> {
 /// `addr` を含む頁の先頭の番地。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: `addr` を含む `page` の区切りの先頭 @kani(a_code_page_is_the_one_granule_that_holds_the_byte)
 pub(crate) const fn page_base(page: PageSize, addr: u64) -> u64 {
     addr & !page.bytes().wrapping_sub(1)
@@ -478,7 +458,6 @@ impl<W: TlbWord> TlbPage<W> {
     /// 大きさ `page` の頁で、先頭の番地 `guest` が線形領域の位置 `position` にあるもの。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `guest` が `page` に揃っていないか、`guest` か頁の全体の位置 (`position` から `position + page - 1`) が語に収まらなければ `None` @test(a_table_page_is_made_only_from_an_aligned_page_that_fits_the_word) @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
     /// - 後: 先頭の番地と位置を語にしたもの @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
     pub(crate) fn new(page: PageSize, guest: u64, position: u64) -> Option<TlbPage<W>> {
@@ -495,7 +474,6 @@ impl<W: TlbWord> TlbPage<W> {
 /// `tag` と同じなら、`addr` のバイトの位置を返す。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: `addr` の頁の先頭が `tag` と違うか、`addr` がこの幅に収まらなければ `None`
 /// - 後: `addr` に `addend` を足した、線形領域の中の位置 @kani(a_tlb_entry_of_u32_hits_exactly_its_page) @kani(a_tlb_entry_of_u64_hits_exactly_its_page)
 pub(crate) fn landing<W: TlbWord>(page: PageSize, tag: W, addend: W, addr: u64) -> Option<W> {
@@ -522,7 +500,6 @@ impl BackingPage {
     /// 実体。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 頁を含む実体 @test(a_page_holding_translated_code_is_never_written_through_the_table)
     #[must_use]
     pub const fn backing(&self) -> BackingId {
@@ -532,7 +509,6 @@ impl BackingPage {
     /// 頁の先頭の、実体の中の位置。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 頁の先頭の、実体の中の位置。作った集まりの粒度の倍数である @test(a_page_holding_translated_code_is_never_written_through_the_table)
     #[must_use]
     pub const fn offset(&self) -> BackingOffset {
@@ -542,7 +518,6 @@ impl BackingPage {
     /// 頁の大きさ (作った集まりの粒度)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 頁を作った集まりか表の粒度 @test(code_pages_refuse_a_page_of_another_granule)
     #[must_use]
     pub const fn granule(&self) -> PageSize {
@@ -552,7 +527,6 @@ impl BackingPage {
     /// `other` と同じ実体の同じバイトを一つでも含むか。粒度が違ってもよい。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 同じ実体で、`[at, at + 粒度)` が重なるとき真 @test(code_pages_refuse_a_page_of_another_granule) @kani(pages_of_any_granules_overlap_exactly_when_they_share_a_byte)
     #[must_use]
     pub fn overlaps(&self, other: &BackingPage) -> bool {
@@ -628,7 +602,6 @@ impl Kernel {
     /// 識別を持つ (表は、合わせた集まりと違う集まりを渡されたことに気づく。レビュー 3d324ba §2)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 発行した数が `u64` で表せなくなれば `Exhausted(Identifiers)` @test(a_table_notices_a_code_set_swapped_for_another_with_the_same_change_number)
     /// - 後: 粒度 `granule` の空の集まり。識別は、この実行インスタンスと、それまでに発行した数より一つ大きい通し番号 @test(a_table_notices_a_code_set_swapped_for_another_with_the_same_change_number)
     /// - 変える: self.code_sets
@@ -646,7 +619,6 @@ impl CodePages {
     /// Kani の証明だけが、識別を問わない集まりを作る (頁の区切り方だけを示す)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 粒度 `granule` の空の集まり @kani(a_code_page_is_the_one_granule_that_holds_the_byte)
     #[cfg(kani)]
     pub(crate) const fn of(granule: PageSize) -> CodePages {
@@ -657,7 +629,6 @@ impl CodePages {
     /// 覚えた番号と合わなくなることはない (外すだけで、書き込みの側を空ける必要は無い)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 頁が一つも無く、識別と変更の番号は変わらない。確保しない @test(clearing_code_pages_keeps_their_identity_and_change_number)
     /// - 変える: self.pages
     pub fn clear(&mut self) {
@@ -667,7 +638,6 @@ impl CodePages {
     /// 頁の大きさ (粒度)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作る時に渡した粒度 @test(a_table_with_another_page_size_never_writes_to_translated_code)
     #[must_use]
     pub const fn granule(&self) -> PageSize {
@@ -677,7 +647,6 @@ impl CodePages {
     /// 実体の中の位置 `offset` のバイトを含む頁。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `offset` のバイトを含む、粒度で区切った頁。同じバイトを含むときだけ等しい @kani(a_code_page_is_the_one_granule_that_holds_the_byte)
     #[must_use]
     pub const fn page_of(&self, backing: BackingId, offset: BackingOffset) -> BackingPage {
@@ -688,7 +657,6 @@ impl CodePages {
     /// 飛ばして頁を加えさせない。自前レビュー 282563c §N1)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `page` の粒度がこの集まりの粒度と違えば `Refused(Misaligned)` @test(code_pages_refuse_a_page_of_another_granule)。集まりを伸ばせなければ `Exhausted(HostMemory)`。変更の番号が溢れれば `Refused(CodeChangesOverflow)` @test(a_table_notices_code_pages_added_through_another_table)
     /// - 後: `page` が入り、新しく入れたときだけ真で、そのとき変更の番号が一つ進む @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(a_table_notices_code_pages_added_through_another_table)
     /// - 変える: self.pages, self.changes
@@ -708,7 +676,6 @@ impl CodePages {
     /// 頁を加えた回数 (変更の番号)。表はこれを覚えて、増えたことに気づく。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 新しく頁を加えた回数 @test(a_table_notices_code_pages_added_through_another_table)
     #[must_use]
     pub const fn changes(&self) -> u64 {
@@ -718,7 +685,6 @@ impl CodePages {
     /// `page` を外す (その頁のコードを全て捨てた後)。入っていたら `true`。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `page` が外れ、入っていたときだけ真。粒度の違う頁は入っていないので、何も外さず偽 @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(code_pages_refuse_a_page_of_another_granule)
     /// - 変える: self.pages
     pub fn release(&mut self, page: BackingPage) -> bool {
@@ -731,7 +697,6 @@ impl CodePages {
     /// `backing` の頁を全て外す ([`crate::Effect::BackingReclaimed`] を受けた後)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `backing` の頁が一つも残らず、他の頁は残る @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 変える: self.pages
     pub fn forget(&mut self, backing: BackingId) {
@@ -743,7 +708,6 @@ impl CodePages {
     /// (粒度の大きな頁には、入っている小さな頁のどれかと重なれば真)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `page` と同じバイトを含む頁が入っているとき真 @test(a_page_holding_translated_code_is_never_written_through_the_table) @test(code_pages_refuse_a_page_of_another_granule)
     #[must_use]
     pub fn holds(&self, page: BackingPage) -> bool {
@@ -756,7 +720,6 @@ impl CodePages {
     /// 入っている頁の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 入っている頁の数 @test(a_page_holding_translated_code_is_never_written_through_the_table)
     #[must_use]
     pub fn len(&self) -> usize {
@@ -766,7 +729,6 @@ impl CodePages {
     /// 空か。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 入っている頁が無いとき真 @test(a_page_holding_translated_code_is_never_written_through_the_table)
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -850,7 +812,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// `slots` は 2 の冪、`page` は 2 バイト以上でなければならない (`Refused(Misaligned)`)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `slots` が 2 の冪でないか、`page` が 2 バイトより小さければ `Refused(Misaligned)`。項目を確保できなければ `Exhausted(HostMemory)` @test(what_the_table_cannot_hold_goes_to_the_slow_path)
     /// - 後: 全ての項目が空で、書かれた頁の覚えも空の表 @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
     pub fn new(process: ProcessId, page: PageSize, slots: usize) -> Result<SoftTlb<W>, Error> {
@@ -863,7 +824,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// このプロセスの表である。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作る時に渡したプロセス @test(a_change_of_the_address_space_empties_exactly_the_pages_it_covers)
     #[must_use]
     pub const fn process(&self) -> ProcessId {
@@ -873,7 +833,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 頁の大きさ。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作る時に渡した頁の大きさ @test(a_table_with_another_page_size_never_writes_to_translated_code)
     #[must_use]
     pub const fn page(&self) -> PageSize {
@@ -884,7 +843,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 進めない。表の写しを持つ実行器は、写した時と同じ数なら写し直さなくてよい。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 項目を変えた回数。同じ数を返した二つの時点の間で、項目は一つも変わっていない @test(a_table_counts_every_edit_of_its_entries)
     #[must_use]
     pub const fn edits(&self) -> u64 {
@@ -894,7 +852,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 項目を変えたことを数える (一周しない: u64)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 項目を変えた回数が一つ進む @test(a_table_counts_every_edit_of_its_entries)
     /// - 変える: self.edits
     fn edited(&mut self) {
@@ -904,7 +861,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 項目の列。変換したコードは、この列の番地と [`TlbEntry`] の並びを使って直接読む。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 項目の列。数と番地は作った時から変わらない @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
     #[must_use]
     pub fn entries(&self) -> &[TlbEntry<W>] {
@@ -914,7 +870,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// `addr` を含む頁の先頭の番地。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `addr` を含む表の頁の先頭 @kani(a_code_page_is_the_one_granule_that_holds_the_byte)
     const fn base(&self, addr: u64) -> u64 {
         page_base(self.page, addr)
@@ -925,7 +880,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// (Wasm32) にも必ず収まる。先に `usize` へ移すと、32 ビットを超える頁の番号の下位が失われる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 項目の数から 1 を引いた値が `u64` に収まらなければ `None` (`usize` が 64 ビットを超える対象だけ)
     /// - 後: 項目の数より小さい、`addr` の頁の番号の下位。変換したコードが使う公開した式と同じ値 @test(the_slot_is_the_published_formula_even_above_four_gigabytes) @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
     fn slot(&self, addr: u64) -> Option<usize> {
@@ -938,7 +892,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 実行のためのアクセスは、表では扱わない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 実行のためのアクセスか、`addr` の頁の項目の `access` の側が当たらなければ `None` @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
     /// - 後: 基準の経路が `addr` に届ける実体の位置の、線形領域の中の位置 @inv(MEM-4) @test(every_property_holds_for_any_operation_sequence)
     #[must_use]
@@ -963,7 +916,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 見分けられないからである。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 基準の経路が拒むなら同じ `Kernel` か `Fault`。表に載せられない頁や、コードの頁への書き込みは `Slow` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(what_the_table_cannot_hold_goes_to_the_slow_path)
     /// - 後: `addr` の頁の項目が、基準の経路と同じ実体の位置へ写り、許された側だけが当たる。コードの頁と、まだ書かれていない頁は書き込みの側が当たらない。書き込みで埋めた頁は書かれた頁に入る @inv(MEM-4) @test(a_filled_page_is_hit_with_the_position_of_the_reference_path) @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 変える: self.entries, self.edits, self.origins, self.dirty, self.seen, self.code_seen
@@ -1005,7 +957,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// `addr` を含む頁の元と、頁の先頭の線形領域の中の位置。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 基準の経路が拒むなら同じ `Kernel` か `Fault`。頁の全体が一つのマッピングと線形領域の一つの実体の中に無ければ `Slow`
     /// - 後: `addr` の頁の元と、頁の先頭の線形領域の中の位置 @test(a_fill_fails_exactly_as_the_reference_path_does) @test(what_the_table_cannot_hold_goes_to_the_slow_path)
     fn resolve(&self, layout: &LinearLayout, addr: GuestAddr, mapping: MappingInfo) -> Result<(Origin, u64), NotFast> {
@@ -1041,7 +992,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// (自前レビュー 282563c §N1)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `by` が `Run` で、その実行権をこの `Kernel` が貸していなければ `Kernel(Foreign)` か `Kernel(Refused(StalePermit))`、その実行のプロセスが表のプロセスでなければ `Kernel(Refused(RunOfAnotherProcess))` @test(code_is_protected_only_from_inside_the_one_run_of_its_process)。`by` の実行のほかに実行権を貸していれば `Kernel(Refused(CodeWritersRunning))` @test(code_is_not_protected_while_another_worker_runs) @test(code_is_protected_only_from_inside_the_one_run_of_its_process)。基準の経路が実行を拒むなら同じ `Kernel` か `Fault`。集まりを伸ばせなければ `Kernel(Exhausted(HostMemory))` @test(a_fill_fails_exactly_as_the_reference_path_does) @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 後: `addr` を含む実体の頁が `code` に入り、この表のその頁の書き込みの側は当たらない。その頁を返す @test(a_page_holding_translated_code_is_never_written_through_the_table)
     /// - 変える: self.entries, self.edits, self.code_seen, code.pages, code.changes
@@ -1078,7 +1028,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// `page` の粒度が表の頁の大きさと違っても、重なる項目を全て空ける。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `page` と同じバイトを写す項目の書き込みの側が当たらず、読み出しの側と他の項目は変わらない @test(a_table_with_another_page_size_never_writes_to_translated_code) @test(code_pages_refuse_a_page_of_another_granule)
     /// - 変える: self.entries, self.edits
     pub fn bar_writes(&mut self, page: BackingPage) {
@@ -1100,7 +1049,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 遅い経路 ([`crate::guest_write`]) で書いた範囲は、ここには入らない (呼んだホストが知っている)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 書かれた頁を一度ずつ `visit` へ渡して覚えを空にし、全ての項目の書き込みの側が当たらない @test(a_filled_page_is_hit_with_the_position_of_the_reference_path)
     /// - 変える: self.dirty, self.entries, self.edits
     pub fn take_dirty(&mut self, mut visit: impl FnMut(BackingPage)) {
@@ -1125,7 +1073,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 引数に取るので、コードの頁の集まりを渡し忘れることはできない (自前レビュー 538391c S5)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 項目は `kernel` の今のアドレス空間と合っている。合っていなかった (世代か実行インスタンスが違う、プロセスが無い) なら全ての項目を空にして `Flushed`。`code` の変更の番号が覚えたものと違えば、全ての項目の書き込みの側を空けて番号を覚え、空にしていなければ `WritesBarred`。どちらでもなければ項目を何も変えずに `Unchanged` @test(a_table_that_missed_a_change_empties_itself_before_it_is_used) @test(a_table_notices_code_pages_added_through_another_table)
     /// - 変える: self.entries, self.edits, self.origins, self.seen, self.code_seen
     pub fn sync(&mut self, kernel: &Kernel, code: &CodePages) -> Synced {
@@ -1141,7 +1088,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 書き込みの側を `code` の今の変更の番号に合わせる。違えば全ての項目の書き込みの側を空ける。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 番号が覚えたものと違えば全ての項目の書き込みの側が当たらず真、同じなら何も変えずに偽。どちらも番号を覚える @test(a_table_notices_code_pages_added_through_another_table)
     /// - 変える: self.entries, self.edits, self.code_seen
     fn align_code(&mut self, code: &CodePages) -> bool {
@@ -1161,7 +1107,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 合っていなかったら全てを空にして真。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `now` が覚えたものと違うか `None` なら全ての項目を空にして真、同じなら何も変えずに偽。どちらも `now` を覚える @test(a_table_that_missed_a_change_empties_itself_before_it_is_used)
     /// - 変える: self.entries, self.edits, self.origins, self.seen
     fn align(&mut self, now: Option<(InstanceId, MapGen)>) -> bool {
@@ -1177,7 +1122,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// 書かれた頁の覚えは残す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 全ての項目が空になり、書かれた頁の覚えは残る。次の [`SoftTlb::sync`] までは、どのアドレス空間に合わせたかを忘れる @test(a_change_of_the_address_space_empties_exactly_the_pages_it_covers)
     /// - 変える: self.entries, self.edits, self.origins, self.seen
     pub fn flush(&mut self) {
@@ -1192,7 +1136,6 @@ impl<W: TlbWord> SoftTlb<W> {
     /// `range` に重なる頁の項目を空にする。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `range` に重なる頁の項目だけが空になる @test(a_change_of_the_address_space_empties_exactly_the_pages_it_covers)
     /// - 変える: self.entries, self.edits, self.origins
     fn drop_range(&mut self, range: GuestRange) {

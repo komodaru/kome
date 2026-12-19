@@ -81,7 +81,6 @@ impl<C, P: Personality<C>> Behind<C, P> {
     /// ホストの段階。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 今の段階 @test(a_failed_personality_is_never_called_again) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     pub(crate) const fn phase(&self) -> Phase {
         self.state.stage.phase()
@@ -90,7 +89,6 @@ impl<C, P: Personality<C>> Behind<C, P> {
     /// 最も近い期限 (起こす理由を決めるために読む)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: なし
     /// - 後: kome の最も近い期限 @test(an_idle_worker_wakes_for_the_next_deadline) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
@@ -111,7 +109,6 @@ impl<C, P: Personality<C>> Behind<C, P> {
     /// 終わるよう求める。開いていれば `Closing` にする。`Closing` と `Failed` は変えない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 段階が `Open` なら `Closing`、他はそのまま @test(workers_run_every_thread_to_its_end) @test(a_failed_host_keeps_its_first_failure) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     /// - 変える: self.state
     pub(crate) fn close(&mut self) {
@@ -121,7 +118,6 @@ impl<C, P: Personality<C>> Behind<C, P> {
     /// 失敗を確定する。最初の失敗だけを残し、渡された失敗をそのまま返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 段階が `Failed` でなければ `Failed(fault)`、`Failed` なら最初の失敗のまま。`fault` を返す @test(kome-host-std::host a_panicking_executor_fails_the_host_and_gives_the_run_back) @kani(a_lock_state_wakes_sleepers_only_for_a_reason)
     /// - 変える: self.state
     pub(crate) fn fail(&mut self, fault: HostFault) -> HostFault {
@@ -189,7 +185,6 @@ impl<C, P: Personality<C>> Behind<C, P> {
     /// 試験だけが、追いついていない状態を読む。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 状態への読むだけの参照 @test(one_settle_fires_at_most_one_batch_of_deadlines)
     #[cfg(test)]
     pub(crate) const fn peek(&self) -> &State<C, P> {
@@ -201,7 +196,6 @@ impl<'a, C, P> Caught<'a, C, P> {
     /// 追いついた印を手放して錠に戻す (錠を放すか、眠るため)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 同じ錠 @test(workers_run_every_thread_to_its_end)
     pub(crate) fn release(self) -> Guard<'a, C, P> {
         self.guard
@@ -210,7 +204,6 @@ impl<'a, C, P> Caught<'a, C, P> {
     /// 錠の中身 (起こす理由を読むため)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 錠の中身への読むだけの参照 @test(workers_run_every_thread_to_its_end)
     pub(crate) fn behind(&self) -> &Behind<C, P> {
         &self.guard
@@ -235,7 +228,6 @@ impl<'a, C, P: Personality<C>> Caught<'a, C, P> {
     /// 一度の譲りで settle を二度呼んでいた分 (422b015 で参照ホストの譲りが 1.26 倍遅くなった) をここで省く。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 頼まれた仕事も今の kome の時刻以前の期限も無く、段階が `Open` で Personality が終わったのでもなければ `Caught`、そうでなければ同じ錠の `Behind` @test(a_personality_that_leaves_work_is_caught_up_again) @test(workers_run_every_thread_to_its_end)
     pub(crate) fn still(mut self) -> Still<'a, C, P> {
         let state = &mut self.guard.state;

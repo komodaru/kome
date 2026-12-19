@@ -15,7 +15,6 @@ use crate::error::{Error, Invariant, Resource};
 /// 入れ物は `Clone` を実装しない。入れ物を持つ型は、この trait でだけ複製できる。
 pub(crate) trait TryClone: Sized {
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 写しの確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: `self` と等しく、確保済みの容量も同じ以上の写し
     fn try_clone(&self) -> Result<Self, Error>;
@@ -48,7 +47,6 @@ pub(crate) const MOVE_BYTES: usize = 1024;
 /// 写し元と写し先が要素の大きさだけ離れているので、距離が短くならない)。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: 1 以上で、要素が [`MOVE_BYTES`] より小さければ、その数の要素の大きさの和は [`MOVE_BYTES`] 以下
 pub(crate) const fn move_window<T>() -> usize {
     match MOVE_BYTES.checked_div(core::mem::size_of::<T>()) {
@@ -62,7 +60,6 @@ pub(crate) const fn move_window<T>() -> usize {
 /// (kome-lint の `short-moves`)。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: `moved` が [`move_window`] 以下のときちょうど真
 const fn within_window<T>(moved: usize) -> bool {
     moved <= move_window::<T>()
@@ -73,7 +70,6 @@ const fn within_window<T>(moved: usize) -> bool {
 /// 回す。この判定は速さだけを決め、どちらの道でも結果は同じ (docs/mutants-equivalent.tsv)。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: `capacity` か `near` が [`move_window`] 以下のときちょうど真 @test(the_move_window_is_the_largest_count_within_the_bytes)
 const fn fits_one_copy<T>(capacity: usize, near: usize) -> bool {
     within_window::<T>(capacity) || within_window::<T>(near)
@@ -87,7 +83,6 @@ const SWAPPED: usize = 24;
 /// 先頭の要素を末尾へ回し、残りを一つずつ前へ詰める。一度に写すのは [`move_window`] 個まで。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: 元の 0 番目が末尾にあり、元の i 番目 (i ≥ 1) が i - 1 番目にある。一度の写しは [`MOVE_BYTES`] 以下 @test(shifting_in_windows_matches_one_rotation)
 /// - 変える: slice
 fn rotate_one_left<T>(slice: &mut [T]) {
@@ -110,7 +105,6 @@ fn rotate_one_left<T>(slice: &mut [T]) {
 /// 末尾の要素を先頭へ回し、残りを一つずつ後ろへずらす。一度に写すのは [`move_window`] 個まで。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: 元の末尾が 0 番目にあり、元の i 番目 (末尾より前) が i + 1 番目にある。一度の写しは [`MOVE_BYTES`] 以下 @test(shifting_in_windows_matches_one_rotation)
 /// - 変える: slice
 fn rotate_one_right<T>(slice: &mut [T]) {
@@ -132,7 +126,6 @@ fn rotate_one_right<T>(slice: &mut [T]) {
 /// `front` に `back` を続けた並びで、先頭を末尾へ回す (両端キューの二つの切れ目)。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: 続けた並びで、元の 0 番目が末尾にあり、残りが一つずつ前へ詰まる @test(shifting_in_windows_matches_one_rotation)
 /// - 変える: front, back
 fn rotate_one_left_split<T>(front: &mut [T], back: &mut [T]) {
@@ -146,7 +139,6 @@ fn rotate_one_left_split<T>(front: &mut [T], back: &mut [T]) {
 /// `front` に `back` を続けた並びで、末尾を先頭へ回す (両端キューの二つの切れ目)。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: 続けた並びで、元の末尾が 0 番目にあり、残りが一つずつ後ろへずれる @test(shifting_in_windows_matches_one_rotation)
 /// - 変える: front, back
 fn rotate_one_right_split<T>(front: &mut [T], back: &mut [T]) {
@@ -160,7 +152,6 @@ fn rotate_one_right_split<T>(front: &mut [T], back: &mut [T]) {
 /// `at` 番目から末尾までを貸す。`at` が長さ以上なら空の並び。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: `at` 番目から末尾までの並び (`at` が長さ以上なら空)
 /// - 変える: items
 fn tail_from<T>(items: &mut [T], at: usize) -> &mut [T] {
@@ -171,7 +162,6 @@ fn tail_from<T>(items: &mut [T], at: usize) -> &mut [T] {
 /// 両端キューの、先頭から `from` 番目から `to` 番目の手前までを、二つの切れ目の対として貸す。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: 二つを続けた並びが、範囲の中の要素を順に並べたもの (範囲が長さを超える部分は含まない)
 /// - 変える: なし
 fn split_range<T>(items: &mut VecDeque<T>, from: usize, to: usize) -> (&mut [T], &mut [T]) {
@@ -186,7 +176,6 @@ fn split_range<T>(items: &mut VecDeque<T>, from: usize, to: usize) -> (&mut [T],
 /// 一度に [`move_window`] 個まで、二つの切れ目をまたがない区間ずつ写す。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: `to` が `from` 以上か、範囲が並びを超えれば `None` (途中まで写していることがある。呼び出し側が先に範囲を確かめる)
 /// - 後: 続けた並びの `to..to + count` が、元の `from..from + count` になる。一度の写しは [`MOVE_BYTES`] 以下 @test(closing_a_gap_keeps_the_order_of_the_rest)
 /// - 変える: front, back
@@ -229,7 +218,6 @@ fn move_toward_front<T: Copy>(front: &mut [T], back: &mut [T], from: usize, to: 
 /// 一度に [`move_window`] 個まで、二つの切れ目をまたがない区間ずつ写す。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: `to` が `from` 以下か、範囲が並びを超えれば `None` (途中まで写していることがある。呼び出し側が先に範囲を確かめる)
 /// - 後: 続けた並びの `to..to + count` が、元の `from..from + count` になる。一度の写しは [`MOVE_BYTES`] 以下 @test(closing_a_gap_keeps_the_order_of_the_rest)
 /// - 変える: front, back
@@ -277,7 +265,6 @@ pub(crate) struct List<T> {
 
 impl<T> List<T> {
     /// # 契約
-    /// - 前: なし
     /// - 後: 空で、容量 0 の列
     pub(crate) const fn new() -> List<T> {
         List { items: Vec::new() }
@@ -286,7 +273,6 @@ impl<T> List<T> {
     /// `count` 個の `value` を並べた列。この後に要素を足さなければ、列の番地は変わらない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `count` 個を確保できなければ `Exhausted(HostMemory)`
     /// - 後: 長さも容量も `count` で、全ての要素が `value` の列
     pub(crate) fn filled(value: T, count: usize) -> Result<List<T>, Error>
@@ -300,14 +286,12 @@ impl<T> List<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 要素の数
     pub(crate) fn len(&self) -> usize {
         self.items.len()
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 要素が無いときちょうど真
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
@@ -316,7 +300,6 @@ impl<T> List<T> {
     /// あと `extra` 個を確保なしで入れられるようにする。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: あと `extra` 個を確保なしで追加できる。要素は変わらない
     /// - 変える: self.items @capacity
@@ -328,7 +311,6 @@ impl<T> List<T> {
     /// 合計 `total` 個を確保なしで持てるようにする。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: 容量が `total` 以上。要素は変わらない
     /// - 変える: self.items @capacity
@@ -340,7 +322,6 @@ impl<T> List<T> {
     /// 確保済みの容量。検査が、予約した容量が残っていることを確かめるのに使う。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 確保済みの容量 (長さ以上)
     pub(crate) fn capacity(&self) -> usize {
         self.items.capacity()
@@ -353,7 +334,6 @@ impl<T> List<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: `value` が末尾に一つ増える
     /// - 変える: self.items
@@ -367,7 +347,6 @@ impl<T> List<T> {
     /// 確保済みの容量の中でだけ追加する。容量が無ければ値を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 容量が尽きていれば `Err(value)` を返し、何も足さない
     /// - 後: `value` が末尾に一つ増える。確保しない
     /// - 変える: self.items
@@ -384,7 +363,6 @@ impl<T> List<T> {
     /// `at` の位置へ挿入する。`at` が長さを超えるのは呼び出し側の不変条件 `owner` の違反。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `at` が長さを超えれば `Broken(owner)`。確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: `at` 番目が `value` で、元の `at` 番目以降が一つずつ後ろへずれる
     /// - 変える: self.items
@@ -414,7 +392,6 @@ impl<T> List<T> {
     /// 確保済みの容量の中でだけ、`at` の位置へ挿入する。前もって [`List::reserve`] で場所を取った後に呼ぶ。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `at` が長さを超えるか、容量が尽きていれば、何も変えずに `Broken(owner)` @test(insert_within_never_grows)
     /// - 後: `at` 番目が `value` で、元の `at` 番目以降が一つずつ後ろへずれる。確保しない @test(insert_within_never_grows)
     /// - 変える: self.items
@@ -430,7 +407,6 @@ impl<T> List<T> {
     /// 確保済みの容量の中でだけ末尾へ追加する。前もって [`List::reserve`] で場所を取った後に呼ぶ。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 容量が尽きていれば、何も変えずに `Broken(owner)` @test(insert_within_never_grows)
     /// - 後: `value` が末尾に一つ増える。確保しない @test(insert_within_never_grows)
     /// - 変える: self.items
@@ -446,7 +422,6 @@ impl<T> List<T> {
     /// 全ての要素を取り除く。容量は残す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 要素が無い。容量は残る
     /// - 変える: self.items
     pub(crate) fn clear(&mut self) {
@@ -454,7 +429,6 @@ impl<T> List<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `at` が長さ以上なら `None` で、何も変えない
     /// - 後: `at` 番目を返し、後ろを一つずつ前へ詰める。確保しない
     /// - 変える: self.items
@@ -474,7 +448,6 @@ impl<T> List<T> {
     /// (外す要素ごとに探し直して詰めると二乗になる)。確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `keep` を満たす要素だけが元の順に残り、確保は変わらない @test(retaining_keeps_the_order_of_the_rest)
     /// - 変える: self.items
     pub(crate) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
@@ -484,7 +457,6 @@ impl<T> List<T> {
     /// 二つの位置の要素を入れ替える。どちらかが範囲の外なら何もせず `None`。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: どちらかが長さ以上なら `None` で、何も変えない
     /// - 後: `a` 番目と `b` 番目が入れ替わる
     /// - 変える: self.items
@@ -499,7 +471,6 @@ impl<T> List<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 空なら `None`
     /// - 後: 末尾を返して取り除く
     /// - 変える: self.items
@@ -508,7 +479,6 @@ impl<T> List<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `at` が長さ以上なら `None`
     /// - 後: `at` 番目への参照
     pub(crate) fn get(&self, at: usize) -> Option<&T> {
@@ -516,7 +486,6 @@ impl<T> List<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `at` が長さ以上なら `None`
     /// - 後: `at` 番目への書き換えられる参照。長さは変えない
     /// - 変える: self.items
@@ -525,14 +494,12 @@ impl<T> List<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 先頭から順に全ての要素を返す
     pub(crate) fn iter(&self) -> core::slice::Iter<'_, T> {
         self.items.iter()
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 先頭から順に全ての要素を書き換えられる参照で返す。長さは変えない
     /// - 変える: self.items
     pub(crate) fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
@@ -540,7 +507,6 @@ impl<T> List<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: `from` から後ろの要素の並び (並べ替えられる)。`from` が長さを超えていれば空の並び
     /// - 変える: self.items
     pub(crate) fn tail_mut(&mut self, from: usize) -> &mut [T] {
@@ -551,7 +517,6 @@ impl<T> List<T> {
     /// 長さを `len` まで縮める。`len` が今の長さ以上なら何もしない。容量は変えない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 長さは `len` 以下で、残った要素とその順序、容量は変わらない
     /// - 変える: self.items
     pub(crate) fn truncate(&mut self, len: usize) {
@@ -559,14 +524,12 @@ impl<T> List<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 全ての要素の並び
     pub(crate) fn as_slice(&self) -> &[T] {
         &self.items
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 合う要素が無ければ `None`
     /// - 後: `found` が真になる最初の位置
     pub(crate) fn position(&self, found: impl FnMut(&T) -> bool) -> Option<usize> {
@@ -576,7 +539,6 @@ impl<T> List<T> {
     /// 条件に合う最初の要素を取り除く。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 合う要素が無ければ `None` で、何も変えない
     /// - 後: `found` が真になる最初の要素を取り除いて返す
     /// - 変える: self.items
@@ -606,14 +568,12 @@ pub(crate) struct Queue<T> {
 
 impl<T> Queue<T> {
     /// # 契約
-    /// - 前: なし
     /// - 後: 空で、容量 0 の列
     pub(crate) const fn new() -> Queue<T> {
         Queue { items: VecDeque::new() }
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 要素の数
     pub(crate) fn len(&self) -> usize {
         self.items.len()
@@ -622,7 +582,6 @@ impl<T> Queue<T> {
     /// 合計 `total` 個を確保なしで持てるようにする。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: 容量が `total` 以上。要素は変わらない
     /// - 変える: self.items @capacity
@@ -635,7 +594,6 @@ impl<T> Queue<T> {
     /// 後から `extra` 個を確保せずに末尾へ足せるだけの容量を取る。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: 容量が長さ + `extra` 以上。要素は変わらない @test(a_queue_keeps_its_order_when_the_front_and_the_middle_leave)
     /// - 変える: self.items @capacity
@@ -647,7 +605,6 @@ impl<T> Queue<T> {
     /// 確保済みの容量。検査が、予約した容量が残っていることを確かめるのに使う。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 確保済みの容量 (長さ以上)
     pub(crate) fn capacity(&self) -> usize {
         self.items.capacity()
@@ -662,7 +619,6 @@ impl<T> Queue<T> {
     /// 確保済みの容量の中でだけ末尾へ追加する。容量が無ければ値を返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 容量が尽きていれば `Err(value)` を返し、何も足さない
     /// - 後: `value` が末尾に一つ増える。確保しない
     /// - 変える: self.items
@@ -689,7 +645,6 @@ impl<T> Queue<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 要素が無いときちょうど真
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
@@ -698,7 +653,6 @@ impl<T> Queue<T> {
     /// 全て取り除く。確保しない。容量は残る。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 要素が無い。容量は残る。確保しない
     /// - 変える: self.items
     pub(crate) fn clear(&mut self) {
@@ -706,7 +660,6 @@ impl<T> Queue<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 空なら `None`
     /// - 後: 先頭を返して取り除く
     /// - 変える: self.items
@@ -718,7 +671,6 @@ impl<T> Queue<T> {
     /// 作らない)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: どちらかが長さ以上なら `Broken(owner)` で、何も変えない @test(closing_a_gap_keeps_the_order_of_the_rest)
     /// - 後: `a` 番目と `b` 番目が入れ替わる。長さと他の要素は変わらない。確保しない @test(closing_a_gap_keeps_the_order_of_the_rest) @test(counted_rechecks_wake_exactly_like_full_rechecks)
     /// - 変える: self.items
@@ -733,7 +685,6 @@ impl<T> Queue<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `at` が長さ以上なら `None`
     /// - 後: 先頭から `at` 番目への参照
     pub(crate) fn get(&self, at: usize) -> Option<&T> {
@@ -741,7 +692,6 @@ impl<T> Queue<T> {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 後: 先頭から順に全ての要素を返す
     pub(crate) fn iter(&self) -> alloc::collections::vec_deque::Iter<'_, T> {
         self.items.iter()
@@ -750,7 +700,6 @@ impl<T> Queue<T> {
     /// `matches` を満たす最初の要素を取り除いて返す。他の要素の順序は変えない。確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 満たす要素が無ければ `None` で、何も変えない
     /// - 後: 先頭から見て最初に `matches` を満たす要素を取り除いて返す。他の要素とその順序は変わらない。確保しない @test(remove_first_keeps_the_order_of_the_rest) @kani(a_queue_removes_only_the_first_match)
     /// - 変える: self.items
@@ -784,7 +733,6 @@ impl<T> Queue<T> {
     /// `keep` を満たさない要素を一度の走査で全て取り除き、取り除いた数を返す。残る要素の順序は変えない。確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: `keep` を満たす要素だけが元の順に残り、取り除いた数を返す。確保しない @test(retain_keeps_the_order_of_the_rest)
     /// - 変える: self.items
     pub(crate) fn retain(&mut self, keep: impl FnMut(&T) -> bool) -> usize {
@@ -799,7 +747,6 @@ impl<T: Copy> Queue<T> {
     /// 確保しない (一度の走査で外した要素の跡を、まとめて閉じる)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `from` が `to` より後か、`to` が長さより後なら `Broken(owner)` で、何も変えない
     /// - 後: 長さが `to - from` 減り、`from` より前と `to` から後の要素は順序を保って残る。確保しない @test(closing_a_gap_keeps_the_order_of_the_rest)
     /// - 変える: self.items
@@ -835,7 +782,6 @@ impl<T: Copy> Queue<T> {
     /// 確保済みの容量の中でだけ、末尾へ並べて追加する。入り切らなければ何も足さない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 確保済みの容量に全ては入らなければ `Err(())` で、一つも足さない
     /// - 後: `values` が順に末尾へ並ぶ。確保しない
     /// - 変える: self.items
@@ -853,7 +799,6 @@ impl<T: Copy> Queue<T> {
     /// 先頭から `out` に入るぶんを写して取り除く。写した数を返す。確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 先頭の `min(len, out.len())` 個を順に `out` の先頭へ写して取り除き、その数を返す。確保しない
     /// - 変える: out, self.items
     pub(crate) fn drain_into(&mut self, out: &mut [T]) -> usize {

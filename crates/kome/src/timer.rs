@@ -48,7 +48,6 @@ impl Advanced {
     /// この呼び出しで処理した期限の数 (周期タイマの過ぎた周期は一周期ずつ数える。`u32` を超えれば `u32::MAX`)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: この呼び出しで処理した期限の数 @test(deadlines_of_one_instant_are_never_split) @test(catching_up_a_timer_set_in_the_past_takes_one_step)
     #[must_use]
     pub const fn fired(&self) -> u32 {
@@ -59,7 +58,6 @@ impl Advanced {
     /// 見た分 (列の長さの 8 分の 1) を足した数。目安 ([`crate::Limits::advance_batch`]) はこの数に掛かる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 取り出した項目の数に、列の全体を見た分を足した数 @test(splitting_an_advance_changes_no_outcome) @test(out_of_phase_timers_catch_up_in_one_step)
     #[must_use]
     pub const fn taken(&self) -> u32 {
@@ -69,7 +67,6 @@ impl Advanced {
     /// 進んだ先の仮想時刻。[`Advanced::more`] が偽なら、渡した時刻と同じ。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 進んだ先の仮想時刻。`more` が偽なら渡した時刻 @test(catching_up_a_timer_set_in_the_past_takes_one_step)
     #[must_use]
     pub const fn reached(&self) -> Instant {
@@ -79,7 +76,6 @@ impl Advanced {
     /// 渡した時刻までに処理する期限が、まだ残っているか。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 渡した時刻までの期限がまだ残っているときちょうど真 @test(splitting_an_advance_changes_no_outcome)
     #[must_use]
     pub const fn more(&self) -> bool {
@@ -140,7 +136,6 @@ impl Timekeeper {
     /// 進めてよい `Kernel` の実行インスタンス。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作ったときの `Kernel` の実行インスタンス @test(only_the_keeper_of_a_kernel_moves_its_time)
     #[must_use]
     pub const fn instance(&self) -> InstanceId {
@@ -164,7 +159,6 @@ impl Timekeeper {
     /// `Kernel::coast_all`) で、過ぎた周期の数にはよらないがタイマの数にはよる。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `kernel` がこの権利の実行インスタンスでなければ `Foreign` @test(only_the_keeper_of_a_kernel_moves_its_time)。`to` が現在より前なら `Refused(TimeReversed)` @test(a_wait_times_out_exactly_once_at_its_deadline)
     /// - 後: `to` までの期限を (時刻, 登録順) の順に処理する。待機は時間切れで確定し、タイマは通知して周期があれば次回を登録する。仕事の量が目安に達したら同じ時刻を処理し終えて `more` を真で返し、そうでなければ時刻が `to` になる @test(splitting_an_advance_changes_no_outcome) @test(a_long_jump_returns_after_a_bounded_amount_of_work) @test(coasting_matches_one_deadline_at_a_time_in_any_small_world) @test(a_period_that_leaves_the_time_range_stops_the_timer)
     /// - 変える: kernel.now, kernel.due, kernel.seq, kernel.timers, kernel.threads, kernel.objects, kernel.effects
@@ -184,7 +178,6 @@ impl Kernel {
     /// `object` へ通知するタイマを、止まった状態で作る。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。`process` のタイマの数が割り当てに達していれば `Exhausted(Timers)` @test(a_quota_bounds_the_timers_and_bytes_a_process_creates)。`object` が生きていないか kome が数を決める資源なら拒み、`process` が `object` を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)、固定の数が溢れれば `Exhausted(Pins)`。表が尽きれば `Exhausted(..)` @test(limits_are_refusals)
     /// - 後: `object` を固定した、止まったタイマを返す @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 変える: self.timers, self.objects, self.processes
@@ -209,7 +202,6 @@ impl Kernel {
     /// 設定済みなら置き換える。`at` が現在以前なら、次の [`Timekeeper::advance`] で通知する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `timer` が生きていなければ `Stale`/`Foreign`、周期が `min_period` より短ければ `Refused(PeriodTooShort)`。期限の列の席が取れなければ `Exhausted(..)` @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 後: 前の設定を外し、`at` と新しい登録順で期限の列へ入る。`at` が現在以前なら次の `advance` で通知する @test(a_timer_set_in_the_past_fires_at_the_current_time) @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 変える: self.timers, self.due, self.seq, self.threads
@@ -235,7 +227,6 @@ impl Kernel {
     /// タイマを止める。設定されていたかを返す。既に増やした数は戻さない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `timer` が生きていなければ `Stale`/`Foreign`
     /// - 後: 設定されていたかを返し、期限の列から外れる。増やした数は戻さない @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 変える: self.timers, self.due, self.threads
@@ -253,7 +244,6 @@ impl Kernel {
     /// タイマを破棄する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `timer` が生きていなければ `Stale`/`Foreign` @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 後: タイマが消え、期限の列から外れ、通知先の固定が外れる。固定も保持も無くなった資源は破棄される @test(periodic_timer_refires_and_stops_when_disarmed)
     /// - 変える: self.timers, self.due, self.objects, self.effects, self.processes, self.threads
@@ -274,7 +264,6 @@ impl Kernel {
     /// [`Timekeeper::advance`] の中身 (権利の確かめを済ませた後)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `to` が現在より前なら `Refused(TimeReversed)` @test(a_wait_times_out_exactly_once_at_its_deadline)
     /// - 後: `to` までの期限を (時刻, 登録順) の順に処理する。待機は時間切れで確定し、タイマは通知して周期があれば次回を登録する。仕事の量が目安に達したら同じ時刻を処理し終えて `more` を真で返し、そうでなければ時刻が `to` になる @test(splitting_an_advance_changes_no_outcome) @test(a_long_jump_returns_after_a_bounded_amount_of_work) @test(coasting_matches_one_deadline_at_a_time_in_any_small_world) @test(a_period_that_leaves_the_time_range_stops_the_timer) @kani(a_period_moves_the_deadline_forward)
     /// - 変える: self.now, self.due, self.seq, self.timers, self.threads, self.objects, self.effects
@@ -336,7 +325,6 @@ impl Kernel {
     /// 最も早い期限。無ければ `None`。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 期限が無ければ `None`
     /// - 後: 最も早い期限の時刻 @test(same_instant_deadlines_fire_in_registration_order)
     /// - 順序: なし
@@ -377,7 +365,6 @@ impl Kernel {
     /// 起きるまで変わらない: 待機は `advance` の途中で増えず、数は待機が起きたときにしか減らない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `timer` かその通知先が無ければ `Broken(TimeOrder)`
     /// - 後: `timer` の通知先の数が 0 でないか、通知先の待機列が空か @test(a_timer_coasts_only_while_its_notice_wakes_no_one)
     fn quiet(&self, timer: TimerId) -> Result<bool, Error> {
@@ -389,7 +376,6 @@ impl Kernel {
     /// `entry` が、`stop` (まとめて進める範囲を止める期限) より前に来る、`to` までの静かなタイマの期限か。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: タイマかその通知先が無ければ `Broken(TimeOrder)`
     /// - 後: `entry` がタイマの期限で、`to` 以前で、`stop` より先に来て、静かか @test(a_timer_coasts_only_while_its_notice_wakes_no_one)
     fn coasts(&self, entry: DueEntry, stop: Option<DueEntry>, to: Instant) -> Result<bool, Error> {
@@ -579,7 +565,6 @@ impl Kernel {
     /// `timer` の設定を、期限の列から外した (または先頭にある) `entry` と照らして返す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `timer` が無いか、設定が `entry` の時刻・登録順と食い違えば `Broken(TimeOrder)`
     /// - 後: `timer` の設定 @test(periodic_timer_refires_and_stops_when_disarmed)
     fn booked(&self, timer: TimerId, entry: DueEntry) -> Result<Armed, Error> {
@@ -631,7 +616,6 @@ struct Coasted {
 /// 周期が無ければ、追加は 0 で、最後は `at`。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: 最後の周期の時刻が表せなければ `None` (範囲の中の周期なので、起きない)
 /// - 後: `at + i × period` (i ≥ 1) のうち範囲に入る数と、その最後の時刻 (一つも無ければ `at`) @test(periods_within_a_bound_are_counted_exactly)
 fn last_period(limit: Bound, at: Instant, period: Option<Period>) -> Option<(u64, Instant)> {
@@ -648,7 +632,6 @@ fn last_period(limit: Bound, at: Instant, period: Option<Period>) -> Option<(u64
 /// 最後の周期が初めの期限そのもの (追加の周期が無い) なら、元の登録順だけで並ぶ。
 ///
 /// # 契約
-/// - 前: なし
 /// - 後: 上の鍵。タイマやその設定が無い項目には、時刻と登録順だけの鍵を返す (呼ぶ側が後で `Broken` にする) @test(coasted_timers_meet_at_an_instant_in_the_order_of_their_last_periods)
 fn coast_key(timers: &Arena<kind::Timer, Timer>, limit: Bound, entry: DueEntry) -> (Instant, bool, Reverse<u64>, Reverse<Instant>, u64) {
     let plain = (entry.at, false, Reverse(0), Reverse(Instant::ZERO), entry.seq);
@@ -673,7 +656,6 @@ impl Bound {
     /// `at` の後、`at + i × period` (i ≥ 1) のうち範囲に入る周期の数。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 範囲に入る周期の数。範囲が `at` 以前なら 0 @test(periods_within_a_bound_are_counted_exactly)
     pub(crate) fn periods_after(self, at: Instant, period: Period) -> u64 {
         let step = period.get().nanos();

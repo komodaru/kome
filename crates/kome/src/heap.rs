@@ -14,7 +14,6 @@ pub(crate) trait Ordered: Copy {
     const BROKEN: Error;
 
     /// # 契約
-    /// - 前: なし
     /// - 後: `self` を `other` より先に置くか。どの二つにも順序が付き、推移的で、自分より先ではない (狭義の全順序)
     fn precedes(&self, other: &Self) -> bool;
 }
@@ -32,7 +31,6 @@ impl Ordered for u16 {
 /// 列の `a` の項目を `b` の項目より先に置くか。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: どちらかが列の外なら `Broken(..)` (`T::BROKEN`)
 /// - 後: `a` の項目を `b` の項目より先に置くか
 #[inline(always)]
@@ -45,7 +43,6 @@ fn ahead<T: Ordered>(items: &List<T>, a: usize, b: usize) -> Result<bool, Error>
 /// `at` の項目の持ち主へ、位置 `at` を知らせる。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: `at` が列の外か、`seat` が拒めば `Broken(..)` (`T::BROKEN`、または `seat` の誤り)
 /// - 後: `seat` が `at` の項目と位置 `at` で一度呼ばれた
 /// - 変える: seat
@@ -136,7 +133,6 @@ pub(crate) fn place<T: Ordered>(items: &mut List<T>, at: usize, seat: &mut impl 
 /// 命令の数が元の二つの列の手順と変わらない)。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: `at` が列の外なら `Broken(..)` (`T::BROKEN`)
 /// - 後: 外した項目と、末尾から埋めた位置 (埋めなければ `None`)。埋めた位置のほかはヒープの順序を保つ @kani(a_heap_keeps_its_order_and_every_seat)
 /// - 変える: items
@@ -153,7 +149,6 @@ pub(crate) fn detach<T: Ordered>(items: &mut List<T>, at: usize) -> Result<(T, O
 /// 順序を崩した列の全体をヒープの順序に並べ直し、全ての項目の持ち主へ位置を知らせる。手数は列の長さに比例する。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: 持ち主の記録が食い違えば `Broken(..)`
 /// - 後: 列全体がヒープの順序で、全ての項目の持ち主が位置を知る @kani(rebuilding_puts_any_order_into_a_heap)
 /// - 変える: items, seat

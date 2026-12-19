@@ -31,7 +31,6 @@ impl HostError {
     /// 数値から作る。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 番号が `value` の失敗 @test(a_second_or_late_or_foreign_completion_changes_nothing)
     #[must_use]
     pub const fn new(value: u32) -> HostError {
@@ -41,7 +40,6 @@ impl HostError {
     /// 失敗の番号。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 作ったときの番号 @test(a_second_or_late_or_foreign_completion_changes_nothing)
     #[must_use]
     pub const fn get(self) -> u32 {
@@ -97,7 +95,6 @@ pub(crate) enum IoState {
 
 impl IoState {
     /// # 契約
-    /// - 前: なし
     /// - 後: 中身を除いた進行状態
     pub(crate) const fn phase(self) -> IoPhase {
         match self {
@@ -112,7 +109,6 @@ impl IoState {
     /// ホストの応答 (完了通知) を待っているか。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 発行済みか取消要求済みのときちょうど真 @test(promises_cover_every_emission)
     pub(crate) const fn awaits_host(self) -> bool {
         match self {
@@ -124,7 +120,6 @@ impl IoState {
     /// この状態で予約している `Effect` の席 (開始と取消)。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: この状態から出しうる `Effect` の数 (準備中 2、発行済み 1、他 0) @test(promises_cover_every_emission)
     pub(crate) const fn promises(self) -> u32 {
         match self {
@@ -155,7 +150,6 @@ pub(crate) enum IoEmit {
 /// I/O の遷移規則。状態と出来事だけで決まる。`tla/IoLifecycle.tla` の `Next` と対応する。
 ///
 /// # 契約
-/// - 前: なし
 /// - 拒む: 準備中への完了は `IoNotIssued`、発行後の発行は `IoAlreadyIssued`、確定前や公開後の公開は `IoNotPublishable`、確定後の発行・取消・完了は `IoSettled` @test(completion_is_accepted_only_while_in_flight)
 /// - 後: 遷移した状態と出す `Effect` の種類。終端は一度だけ確定し、状態は戻らない @test(the_tla_table_is_io_step) @test(the_lean_table_is_io_step) @lean(an_io_settles_at_most_once) @lean(an_io_never_goes_back)
 pub(crate) const fn io_step(state: IoState, event: IoEvent) -> Result<(IoState, IoEmit), Refusal> {
@@ -216,7 +210,6 @@ impl IoLinks {
     /// 要求の対象 (ファイルなど) を表す資源を固定する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 対象だけを `target` にした組 @test(distinct_io_links_are_pinned_once_each)
     #[must_use]
     pub const fn with_target(mut self, target: ObjectId) -> IoLinks {
@@ -227,7 +220,6 @@ impl IoLinks {
     /// [`Kernel::publish_io`] で数を増やす通知先を固定する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 後: 通知先だけを `notify` にした組 @test(distinct_io_links_are_pinned_once_each)
     #[must_use]
     pub const fn with_notify(mut self, notify: ObjectId) -> IoLinks {
@@ -238,7 +230,6 @@ impl IoLinks {
     /// 固定する、要求の対象を表す資源。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 対象が無ければ `None`
     /// - 後: 固定する対象 @test(distinct_io_links_are_pinned_once_each)
     #[must_use]
@@ -249,7 +240,6 @@ impl IoLinks {
     /// 固定する通知先。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 通知先が無ければ `None`
     /// - 後: 固定する通知先 @test(distinct_io_links_are_pinned_once_each)
     #[must_use]
@@ -274,7 +264,6 @@ impl Kernel {
     /// I/O 要求を準備する。`links` の資源は要求が回収されるまで破棄されない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused(ProcessExiting)`。I/O の数が割り当てを超えれば `Exhausted(ProcessIos)`。資源が生きていないか通知先にできなければ拒み、`process` が対象か通知先を保持していなければ `Refused(NotHeld)` @test(only_a_holder_may_name_a_resource)、固定の数が溢れれば `Exhausted(Pins)`。表か `Effect` の席が取れなければ `Exhausted(..)` @test(process_exit_drains_in_flight_io_before_reclaim) @test(limits_are_refusals)
     /// - 後: 準備中の要求を返し、対象と通知先を一度ずつ固定し、開始と取消の席を予約する @test(io_keeps_its_target_and_notify_alive) @test(distinct_io_links_are_pinned_once_each)
     /// - 変える: self.ios, self.objects, self.processes, self.effects
@@ -311,7 +300,6 @@ impl Kernel {
     /// 準備した要求をホストへ出す。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`、準備中でなければ `Refused(..)` @test(completion_is_accepted_only_while_in_flight)
     /// - 後: 発行済みになり、予約した席で `IoSubmit` を出す @test(completion_wakes_the_waiter_only_after_publication)
     /// - 変える: self.ios, self.effects
@@ -325,7 +313,6 @@ impl Kernel {
     /// 取消を要求する。発行前なら取消として終端を確定する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`、確定済みなら `Refused(IoSettled)` @test(cancel_after_issue_is_a_request_not_an_outcome)
     /// - 後: 準備中なら取消として確定して `Withdrawn`、発行済みなら `IoCancel` を出して `Requested`、取消要求済みなら `AlreadyRequested` @test(cancel_after_issue_is_a_request_not_an_outcome)
     /// - 変える: self.ios, self.effects
@@ -350,7 +337,6 @@ impl Kernel {
     /// いずれも状態を変えない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: 別のインスタンスの通知なら `Foreign`、回収済みなら `Stale`、発行していないか確定済みなら `Refused(..)` @test(a_second_or_late_or_foreign_completion_changes_nothing)
     /// - 後: 終端を確定する。持ち主が終端待ちなら要求を回収して `Orphaned`、そうでなければ `Held` @test(completion_wakes_the_waiter_only_after_publication) @test(process_exit_drains_in_flight_io_before_reclaim)
     /// - 変える: self.ios, self.processes, self.objects, self.effects
@@ -404,7 +390,6 @@ impl Kernel {
     /// 要求を回収する。ホストの応答を待っている間は拒否する。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`、ホストの応答を待っていれば `Refused(IoInFlight)` @test(process_exit_drains_in_flight_io_before_reclaim)
     /// - 後: 要求の記録を消し、残った席と固定を返す @test(io_keeps_its_target_and_notify_alive)
     /// - 変える: self.ios, self.processes, self.objects, self.effects
@@ -422,7 +407,6 @@ impl Kernel {
     /// I/O の進行状態。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`
     /// - 後: 進行状態 @test(cancel_after_issue_is_a_request_not_an_outcome)
     /// - 順序: 状態は戻らない @lean(an_io_never_goes_back)
@@ -433,7 +417,6 @@ impl Kernel {
     /// 確定済みの終端結果。未確定なら `None`。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`
     /// - 後: 確定済みなら終端結果、そうでなければ `None` @test(cancel_after_issue_is_a_request_not_an_outcome)
     /// - 順序: 一度確定した結果は変わらない @test(a_settled_outcome_never_changes)
@@ -445,7 +428,6 @@ impl Kernel {
     }
 
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `io` が無ければ `Stale`/`Foreign`、遷移の規則が拒めば `Refused(..)`。席の数が食い違えば `Broken(EffectsKept)`
     /// - 後: `io_step` の遷移をし、その `Effect` を予約した席で出し、使わなくなった席を返す @test(promises_cover_every_emission)
     /// - 変える: self.ios, self.effects
@@ -478,7 +460,6 @@ impl Kernel {
     /// 要求の記録を消し、席と固定を返す。確保しない。
     ///
     /// # 契約
-    /// - 前: なし
     /// - 拒む: `io` が無ければ `Broken(IoOnce)`、持ち主の記録が食い違えば `Broken(ProcessTree)`。他は呼んだ関数の `Broken`
     /// - 後: 記録を消し、残った席と固定を返し、持ち主の I/O の数を一つ減らす。確保しない @test(io_keeps_its_target_and_notify_alive)
     /// - 変える: self.ios, self.processes, self.objects, self.effects
