@@ -4257,13 +4257,18 @@ fn unmapping_the_same_backing_again_and_again_holds_it_once() {
     }
     // マッピングも保持も無くしても、古い世代の実行が残る間は解放しない。
     ok!(k, k.unmap(p, range(0x1000, PAGE)));
-    ok!(k, k.release_backing(p, b));
-    assert_eq!(drain(&mut k), vec![Effect::Interrupt { worker: W0, thread: t, run: lent.run() }]);
-    assert_eq!(k.observe().backing_len(b), Ok(PAGE));
-    // 最後の古い実行権が返ると、保留が外れて解放される。
+    held_until_the_old_run_returns(&mut k, p, t, lent, b);
+}
+
+/// `backing` を外して保持も手放した後: 中断の要求が出ていて、古い世代の実行 `lent` が残る間は解放せず、
+/// 返ると保留が外れて解放される。
+fn held_until_the_old_run_returns(k: &mut Kernel, p: ProcessId, t: ThreadId, lent: RunPermit, backing: BackingId) {
+    ok!(k, k.release_backing(p, backing));
+    assert_eq!(drain(k), vec![Effect::Interrupt { worker: W0, thread: t, run: lent.run() }]);
+    assert_eq!(k.observe().backing_len(backing), Ok(PAGE));
     assert_eq!(ok!(k, k.relinquish(lent, Stop::Yielded, Budget::new(1))), ThreadFate::Ready);
-    assert_eq!(drain(&mut k), vec![Effect::BackingReclaimed { backing: b }]);
-    assert_eq!(k.observe().backing_len(b), Err(Error::Stale(Tag::Backing)));
+    assert_eq!(drain(k), vec![Effect::BackingReclaimed { backing }]);
+    assert_eq!(k.observe().backing_len(backing), Err(Error::Stale(Tag::Backing)));
     assert!(k.processes.get(p).unwrap().space.limbo.is_empty());
 }
 
@@ -4380,6 +4385,153 @@ fn only_a_change_that_takes_a_permission_away_stops_running_threads() {
     ok!(k, k.protect(p, range(0x1000, PAGE), Prot::NONE.with(Access::Write).with(Access::Execute)));
     assert_eq!(drain(&mut k), vec![Effect::Interrupt { worker: W0, thread: t, run: lent.run() }]);
     assert_eq!(ok!(k, k.relinquish(lent, Stop::Yielded, Budget::new(1))), ThreadFate::Ready);
+}
+
+// ---- 見張りの頁と書き込み時の複製 ----
+
+#[test]
+fn guarded_and_copy_on_write_pages_fault_with_their_own_kinds() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let b = ok!(k, k.create_backing(p, 2 * PAGE));
+    ok!(k, k.map(p, range(0x1000, PAGE), backed(b, 0), Prot::READ_WRITE.guarded()));
+    ok!(k, k.map(p, range(0x2000, PAGE), backed(b, PAGE), Prot::READ_EXECUTE.copy_on_write()));
+    let kind = |k: &Kernel, addr, access| k.translate(p, range(addr, 1), access).unwrap().map(|span| span.offset().get()).map_err(|fault| fault.kind());
+    // 見張りは、どのアクセスも先に止める。
+    for access in [Access::Read, Access::Write, Access::Execute] {
+        assert_eq!(kind(&k, 0x1000, access), Err(MemFaultKind::Guarded), "{access:?}");
+    }
+    // 書き込み時の複製は、読み出しと実行を通し、書き込みだけを複製の失敗にする。
+    assert_eq!(kind(&k, 0x2000, Access::Read), Ok(PAGE));
+    assert_eq!(kind(&k, 0x2000, Access::Execute), Ok(PAGE));
+    assert_eq!(kind(&k, 0x2000, Access::Write), Err(MemFaultKind::CopyOnWrite));
+    // 見張りを外すのは権限を足す変更なので、実行中のスレッドを止めない。
+    let (_, _) = thread(&mut k, p);
+    let lent = ok!(k, k.grant(W0)).unwrap();
+    ok!(k, k.protect(p, range(0x1000, PAGE), Prot::READ_WRITE.guarded().unguarded()));
+    assert!(drain(&mut k).is_empty());
+    assert_eq!(kind(&k, 0x1000, Access::Write), Ok(0));
+    // 見張りを付けるのは全ての権限を外す変更なので、止める。
+    ok!(k, k.protect(p, range(0x1000, PAGE), Prot::READ.guarded()));
+    assert_eq!(drain(&mut k).len(), 1);
+    assert_eq!(ok!(k, k.relinquish(lent, Stop::Yielded, Budget::new(1))), ThreadFate::Ready);
+}
+
+#[test]
+fn privatizing_replaces_exactly_the_range_and_keeps_the_rest() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let a = ok!(k, k.create_backing(p, 4 * PAGE));
+    let n = ok!(k, k.create_backing(p, 3 * PAGE));
+    let copy = Prot::READ_EXECUTE.copy_on_write();
+    ok!(k, k.map(p, range(0x10000, 4 * PAGE), backed(a, 0), copy));
+    let mapped = k.mapped_bytes(p).unwrap();
+    let before = k.map_generation(p).unwrap();
+    // 一つのマッピングの内側: 左右は元の実体の位置のまま残り、真ん中は新しい実体を書ける権限で見せる。
+    let generation = ok!(k, k.privatize(p, range(0x11000, 2 * PAGE), n, BackingOffset::new(PAGE)));
+    assert_eq!(generation, k.map_generation(p).unwrap());
+    assert!(generation > before);
+    assert_eq!(k.mapping_count(p), Ok(3));
+    assert_eq!(k.mapped_bytes(p), Ok(mapped));
+    let middle = k.mapping_at(p, GuestAddr::new(0x12fff)).unwrap().unwrap();
+    assert_eq!((middle.range(), middle.prot(), middle.source()), (range(0x11000, 2 * PAGE), copy.copied(), backed(n, PAGE)));
+    assert_eq!(copy.copied(), Prot::READ_WRITE.with(Access::Execute));
+    assert_eq!(read(&k, p, 0x10fff, 1).unwrap().offset().get(), PAGE - 1);
+    assert_eq!(read(&k, p, 0x13000, 1).unwrap().offset().get(), 3 * PAGE);
+    let write = |k: &Kernel, addr| k.translate(p, range(addr, 1), Access::Write).unwrap().map(|span| (span.backing(), span.offset().get())).map_err(|fault| fault.kind());
+    assert_eq!(write(&k, 0x11000), Ok((n, PAGE)));
+    assert_eq!(write(&k, 0x10000), Err(MemFaultKind::CopyOnWrite));
+    assert_eq!(write(&k, 0x13000), Err(MemFaultKind::CopyOnWrite));
+    assert_eq!((k.backings.get(a).unwrap().maps, k.backings.get(n).unwrap().maps), (2, 1));
+    assert_eq!(k.backings.get(n).unwrap().executable, 1);
+    // 二つのマッピングにまたがる範囲は、一つのマッピングになる (左の端を分割し、右は全て覆う)。
+    ok!(k, k.privatize(p, range(0x10000, PAGE), n, BackingOffset::new(0)));
+    assert_eq!(k.mapping_count(p), Ok(3));
+    ok!(k, k.map(p, range(0x20000, PAGE), backed(a, 0), copy));
+    ok!(k, k.map(p, range(0x21000, PAGE), backed(n, 0), copy));
+    let fresh = ok!(k, k.create_backing(p, 2 * PAGE));
+    ok!(k, k.privatize(p, range(0x20000, 2 * PAGE), fresh, BackingOffset::new(0)));
+    let joined = k.mapping_at(p, GuestAddr::new(0x20000)).unwrap().unwrap();
+    assert_eq!((joined.range(), joined.source()), (range(0x20000, 2 * PAGE), backed(fresh, 0)));
+    assert_eq!(k.mapped_bytes(p), Ok(mapped + 2 * PAGE));
+}
+
+#[test]
+fn privatizing_refuses_what_is_not_copy_on_write_without_changing_state() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (q, _) = process(&mut k);
+    let a = ok!(k, k.create_backing(p, 4 * PAGE));
+    let n = ok!(k, k.create_backing(p, PAGE));
+    let theirs = ok!(k, k.create_backing(q, PAGE));
+    let copy = Prot::READ.copy_on_write();
+    ok!(k, k.map(p, range(0x1000, PAGE), backed(a, 0), copy));
+    ok!(k, k.map(p, range(0x3000, PAGE), MapSource::Reserved, Prot::NONE));
+    ok!(k, k.map(p, range(0x4000, PAGE), backed(a, PAGE), Prot::READ));
+    ok!(k, k.map(p, range(0x5000, PAGE), backed(a, 2 * PAGE), copy));
+    ok!(k, k.map(p, range(0x6000, PAGE), backed(a, 3 * PAGE), Prot::READ_EXECUTE.copy_on_write()));
+    let before = k.snapshot().unwrap();
+    let mut bytes = Bytes::default();
+    bytes.0.insert(a, vec![7; 4 * SIZE]);
+    bytes.0.insert(n, vec![0; SIZE]);
+    let mut seen = Seen::default();
+    for (start, len, backing, offset, refusal) in [
+        (0x1000, 2 * PAGE, n, 0, Error::Refused(Refusal::NotMapped)),
+        (0x3000, PAGE, n, 0, Error::Refused(Refusal::NotBacked)),
+        (0x4000, PAGE, n, 0, Error::Refused(Refusal::NotCopyOnWrite)),
+        (0x5000, 2 * PAGE, n, 0, Error::Refused(Refusal::NotCopyOnWrite)),
+        (0x1000, PAGE, a, 0, Error::Refused(Refusal::SameBacking)),
+        (0x1000, PAGE, n, 1, Error::Refused(Refusal::Misaligned)),
+        (0x1000, PAGE, n, PAGE, Error::Refused(Refusal::BeyondBacking)),
+        (0x1000, PAGE, theirs, 0, Error::Refused(Refusal::NotHeld)),
+        (0x1001, PAGE, n, 0, Error::Refused(Refusal::Misaligned)),
+    ] {
+        let offset = BackingOffset::new(offset);
+        assert_eq!(k.prepare_privatize(p, range(start, len), backing, offset), Err(refusal), "{start:#x}");
+        assert_eq!(k.privatize(p, range(start, len), backing, offset), Err(refusal), "{start:#x}");
+        let observed = privatize_observed(&mut k, &mut bytes, &mut seen, p, range(start, len), backing, offset);
+        assert_eq!(observed, Err(PrivatizeError::Kernel(refusal)), "{start:#x}");
+        assert_eq!(k, before);
+    }
+    // 拒まれる差し替えでは、新しい実体へ何も書かず、何も知らせない。
+    assert_eq!(bytes.0[&n], vec![0; SIZE]);
+    assert!(seen.changes.is_empty());
+    // マッピングの数の割り当てが、端の分割を拒む (今は 5 個。内側を差し替えると 7 個になる)。
+    let big = ok!(k, k.create_backing(p, 3 * PAGE));
+    ok!(k, k.unmap(p, range(0x1000, PAGE)));
+    ok!(k, k.map(p, range(0x10000, 3 * PAGE), backed(big, 0), copy));
+    ok!(k, k.set_quota(p, Quota::UNLIMITED.with_mappings(6)));
+    let full = k.snapshot().unwrap();
+    assert_eq!(k.privatize(p, range(0x11000, PAGE), n, BackingOffset::new(0)), Err(Error::Exhausted(Resource::Mappings)));
+    assert_eq!(k.prepare_privatize(p, range(0x11000, PAGE), n, BackingOffset::new(0)), Err(Error::Exhausted(Resource::Mappings)));
+    // 割り当てで拒まれる差し替えでも、内容を写す前に拒むので、新しい実体へ何も書かない。
+    bytes.0.insert(big, vec![9; 3 * SIZE]);
+    let observed = privatize_observed(&mut k, &mut bytes, &mut seen, p, range(0x11000, PAGE), n, BackingOffset::new(0));
+    assert_eq!(observed, Err(PrivatizeError::Kernel(Error::Exhausted(Resource::Mappings))));
+    assert_eq!(bytes.0[&n], vec![0; SIZE]);
+    assert!(seen.changes.is_empty());
+    assert_eq!(k, full);
+    // 端を分割しない差し替えは、数を増やさないので通る。
+    let whole = ok!(k, k.create_backing(p, 3 * PAGE));
+    ok!(k, k.privatize(p, range(0x10000, 3 * PAGE), whole, BackingOffset::new(0)));
+    assert_eq!(k.mapping_count(p), Ok(5));
+}
+
+#[test]
+fn privatizing_stops_running_threads_and_holds_the_old_backing() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (t, _) = thread(&mut k, p);
+    let a = ok!(k, k.create_backing(p, PAGE));
+    let n = ok!(k, k.create_backing(p, PAGE));
+    ok!(k, k.map(p, range(0x1000, PAGE), backed(a, 0), Prot::READ.copy_on_write()));
+    let lent = ok!(k, k.grant(W0)).unwrap();
+    // 実行中のスレッドは差し替えた範囲を古い実体で見ているかもしれないので、中断を求める。
+    ok!(k, k.privatize(p, range(0x1000, PAGE), n, BackingOffset::new(0)));
+    assert_eq!(k.processes.get(p).unwrap().space.limbo.as_slice(), &[a]);
+    assert_eq!(read(&k, p, 0x1000, 1).unwrap().backing(), n);
+    // 保持を手放しても、古い世代の実行が残る間は古い実体を解放しない。
+    held_until_the_old_run_returns(&mut k, p, t, lent, a);
 }
 
 // ---- 権限とアクセスの全ての組 (レビュー 4.1) ----
@@ -4592,6 +4744,10 @@ fn a_foreign_id_is_refused_in_every_position() {
         Input::Map(p, page, backed(fb, 0), Prot::READ),
         Input::Unmap(fp, range(0x1000, PAGE)),
         Input::Protect(fp, range(0x1000, PAGE), Prot::READ_WRITE),
+        Input::Privatize(fp, range(0x1000, PAGE), b, BackingOffset::new(0)),
+        Input::Privatize(p, range(0x1000, PAGE), fb, BackingOffset::new(0)),
+        Input::PreparePrivatize(fp, range(0x1000, PAGE), b, BackingOffset::new(0)),
+        Input::PreparePrivatize(p, range(0x1000, PAGE), fb, BackingOffset::new(0)),
         Input::CreateChannel(fp, pipe),
         Input::RetainChannel(fp, c, End::Send),
         Input::RetainChannel(p, fc, End::Send),
@@ -5509,6 +5665,12 @@ fn a_backing_counts_the_mappings_that_may_run_it() {
     assert_eq!(executable(&k), 1);
     assert_eq!(k.executable_views(b, BackingOffset::new(0), 4 * PAGE, |_, _| seen += 1), Ok(()));
     assert_eq!(seen, 1);
+    // 見張りを付けても実行の許可は残り、見張りが外れれば同じ中身を実行できるので、数も見せ方も変わらない。
+    ok!(k, k.protect(q, range(0x8000, PAGE), Prot::READ_EXECUTE.guarded()));
+    assert_eq!(executable(&k), 1);
+    assert_eq!(k.executable_views(b, BackingOffset::new(0), 4 * PAGE, |_, _| seen += 1), Ok(()));
+    assert_eq!(seen, 2);
+    k.audit().unwrap();
     ok!(k, k.exit_process(q, ExitCode::new(0)));
     let _ = drain(&mut k);
     assert_eq!(executable(&k), 0);
@@ -5894,6 +6056,45 @@ impl CodeCache for Seen {
     fn forget(&mut self, process: ProcessId) {
         self.gone.push(process);
     }
+}
+
+#[test]
+fn privatize_observed_copies_then_replaces_and_tells_once() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let a = ok!(k, k.create_backing(p, 2 * PAGE));
+    let b = ok!(k, k.create_backing(p, PAGE));
+    let n = ok!(k, k.create_backing(p, 4 * PAGE));
+    let mut bytes = Bytes::default();
+    bytes.0.insert(a, (0..2 * SIZE).map(|at| u8::try_from(at % 251).unwrap()).collect());
+    bytes.0.insert(b, vec![0xbb; SIZE]);
+    bytes.0.insert(n, vec![0; 4 * SIZE]);
+    let copy = Prot::READ.copy_on_write();
+    // 0x1000 は a の 2 ページ目から 1 ページ、0x2000 は b。差し替える範囲は 0x1800 から 0x2fff まで。
+    ok!(k, k.map(p, range(0x1000, PAGE), backed(a, PAGE), copy));
+    ok!(k, k.map(p, range(0x2000, PAGE), backed(b, 0), copy));
+    let mut seen = Seen::default();
+    let wanted = GuestRange::spanning(GuestAddr::new(0x1000), GuestAddr::new(0x2fff)).unwrap();
+    let generation = privatize_observed(&mut k, &mut bytes, &mut seen, p, wanted, n, BackingOffset::new(PAGE)).unwrap();
+    k.audit().unwrap();
+    // 新しい実体の位置 PAGE から先に、差し替えの前に範囲が見せていた内容がある。
+    assert_eq!(&bytes.0[&n][SIZE..2 * SIZE], &bytes.0[&a][SIZE..2 * SIZE]);
+    assert_eq!(&bytes.0[&n][2 * SIZE..3 * SIZE], &vec![0xbb; SIZE][..]);
+    assert_eq!(&bytes.0[&n][..SIZE], &vec![0; SIZE][..]);
+    assert_eq!(seen.changes, vec![(p, generation, MapChange::Privatized { range: wanted, source: backed(n, PAGE), prot: copy.copied() })]);
+    // 書けるようになった範囲へのゲストの書き込みは、新しい実体へ届き、古い実体は変わらない。
+    assert_eq!(guest_write(&k, &mut bytes, p, GuestAddr::new(0x1fff), b"zz"), Ok(()));
+    assert_eq!((&bytes.0[&n][2 * SIZE - 1..2 * SIZE + 1], bytes.0[&b][0]), (&b"zz"[..], 0xbb));
+    // 内容を写せなければ差し替えない (kernel も受け取り手も変わらない)。
+    let c = ok!(k, k.create_backing(p, PAGE));
+    let lost = ok!(k, k.create_backing(p, PAGE));
+    ok!(k, k.map(p, range(0x5000, PAGE), backed(c, 0), copy));
+    bytes.0.insert(c, vec![1; SIZE]);
+    let before = k.snapshot().unwrap();
+    let mut quiet = Seen::default();
+    assert_eq!(privatize_observed(&mut k, &mut bytes, &mut quiet, p, range(0x5000, PAGE), lost, BackingOffset::new(0)), Err(PrivatizeError::Host(HostError::new(2))));
+    assert_eq!(k, before);
+    assert!(quiet.changes.is_empty());
 }
 
 #[test]

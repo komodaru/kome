@@ -11,7 +11,7 @@
 //! 変えないので、ここには無い。`&mut self` をとる公開の操作が全てここにあることは、lint
 //! `operations-covered` が確かめる。
 
-use crate::addr::{AddrWidth, GuestRange, PageSize, Prot};
+use crate::addr::{AddrWidth, BackingOffset, GuestRange, PageSize, Prot};
 use crate::effect::{Completion, Effect};
 use crate::error::Error;
 use crate::fast::CodePages;
@@ -105,6 +105,11 @@ pub enum Input<'a> {
     Unmap(ProcessId, GuestRange),
     /// [`Kernel::protect`]
     Protect(ProcessId, GuestRange, Prot),
+    /// [`Kernel::privatize`] (内容は写さない。ホストは [`crate::privatize_observed`] で写してから差し替える。
+    /// 記録の再生は kome の状態だけを作り直すので、内容を写さない)
+    Privatize(ProcessId, GuestRange, BackingId, BackingOffset),
+    /// [`Kernel::prepare_privatize`]
+    PreparePrivatize(ProcessId, GuestRange, BackingId, BackingOffset),
     /// [`Kernel::create_channel`]
     CreateChannel(ProcessId, ChannelSpec),
     /// [`Kernel::retain_channel`]
@@ -241,6 +246,8 @@ impl Kernel {
             Input::Map(process, range, source, prot) => Reply::Generation(self.map(process, range, source, prot)?),
             Input::Unmap(process, range) => Reply::Count(self.unmap(process, range)?),
             Input::Protect(process, range, prot) => Reply::Generation(self.protect(process, range, prot)?),
+            Input::Privatize(process, range, backing, offset) => Reply::Generation(self.privatize(process, range, backing, offset)?),
+            Input::PreparePrivatize(process, range, backing, offset) => self.prepare_privatize(process, range, backing, offset).map(|()| Reply::Done)?,
             Input::CreateChannel(process, spec) => Reply::Channel(self.create_channel(process, spec)?),
             Input::RetainChannel(process, channel, end) => {
                 self.retain_channel(process, channel, end).map(|()| Reply::Done)?

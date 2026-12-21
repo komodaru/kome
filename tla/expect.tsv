@@ -71,3 +71,4 @@ Mappings.cfg	Mappings	ok
 MappingsCountSplits.cfg	Mappings	AdmittedByResult
 MappingsMergeBeyond.cfg	Mappings	KeptBeyond
 MappingsUnmapNoSplit.cfg	Mappings	NoGrowthPastQuota
+MappingsPrivatizeNoSplit.cfg	Mappings	NoGrowthPastQuota

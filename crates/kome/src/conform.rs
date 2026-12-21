@@ -2011,20 +2011,19 @@ enum MapOp {
     Protect(u64, u64, u8),
     /// マッピングの数の割り当てを設定する。
     Set(u32),
+    /// 頁 `.0` から `.1` までの書き込み時の複製を、自分だけの実体 (見せ方 3) へ差し替える。
+    Privatize(u64, u64),
 }
 
-/// モデルの権限の番号 (0 なし、1 読む、2 読み書き)。
+/// モデルの権限の番号 (0 なし、1 読む、2 読み書き、3 読むだけの書き込み時の複製)。
+const MAP_PROTS: [Prot; 4] = [Prot::NONE, Prot::READ, Prot::READ_WRITE, Prot::READ.copy_on_write()];
+
 fn map_prot(number: u8) -> Prot {
-    match number {
-        0 => Prot::NONE,
-        1 => Prot::READ,
-        2 => Prot::READ_WRITE,
-        other => panic!("モデルに無い権限 {other}"),
-    }
+    *MAP_PROTS.get(usize::from(number)).unwrap_or_else(|| panic!("モデルに無い権限 {number}"))
 }
 
 fn map_prot_number(prot: Prot) -> u8 {
-    [Prot::NONE, Prot::READ, Prot::READ_WRITE].iter().position(|known| *known == prot).and_then(|at| u8::try_from(at).ok()).unwrap_or_else(|| panic!("モデルに無い権限 {prot:?}"))
+    MAP_PROTS.iter().position(|known| *known == prot).and_then(|at| u8::try_from(at).ok()).unwrap_or_else(|| panic!("モデルに無い権限 {prot:?}"))
 }
 
 fn page_range(first: u64, last: u64) -> GuestRange {
@@ -2043,10 +2042,11 @@ impl Driven for Mappings {
         let mut ops = Vec::new();
         for &(first, last) in &ranges {
             for source in 0..3 {
-                ops.extend([1, 2].map(|prot| MapOp::Map(first, last, source, prot)));
+                ops.extend([1, 2, 3].map(|prot| MapOp::Map(first, last, source, prot)));
             }
             ops.push(MapOp::Unmap(first, last));
-            ops.extend([1, 2].map(|prot| MapOp::Protect(first, last, prot)));
+            ops.extend([1, 2, 3].map(|prot| MapOp::Protect(first, last, prot)));
+            ops.push(MapOp::Privatize(first, last));
         }
         ops.extend((0..=MAP_QUOTA).map(MapOp::Set));
         ops
@@ -2057,6 +2057,8 @@ impl Driven for Mappings {
         let p = process(&mut k);
         // 実体は、見せ方 2 で最後の頁まで見せられる長さ。
         let backing = k.create_backing(p, (MAP_PAGES + 1) * PAGE).unwrap();
+        // 書き込み時の複製を写す先 (見せ方 3)。実体の頁 = アドレスの頁。
+        let private = k.create_backing(p, MAP_PAGES * PAGE).unwrap();
         drain(&mut k);
         // 最後に行った操作 (モデルの done)。
         let done = match path.last() {
@@ -2065,6 +2067,7 @@ impl Driven for Mappings {
             Some(MapOp::Unmap(first, end)) => [2, *first, *end, 0, 0],
             Some(MapOp::Protect(first, end, prot)) => [3, *first, *end, u64::from(*prot), 0],
             Some(MapOp::Set(quota)) => [4, u64::from(*quota), 0, 0, 0],
+            Some(MapOp::Privatize(first, end)) => [5, *first, *end, 0, 0],
         };
         let mut generation: MapGen = k.map_generation(p).unwrap();
         for (op, last) in path.iter().zip((1..=path.len()).rev().map(|left| left == 1)) {
@@ -2083,10 +2086,11 @@ impl Driven for Mappings {
                     let now = k.quota(p).unwrap().with_mappings(quota);
                     k.set_quota(p, now).map(|_| ())
                 }
+                MapOp::Privatize(first, end) => privatize_both_ways(&mut k, p, page_range(first, end), private, BackingOffset::new(first.checked_mul(PAGE).unwrap())),
             };
             let accepted = match result {
                 Ok(()) => true,
-                Err(Error::Exhausted(Resource::Mappings) | Error::Refused(Refusal::Overlap | Refusal::NotMapped | Refusal::NotBacked)) => false,
+                Err(Error::Exhausted(Resource::Mappings) | Error::Refused(Refusal::Overlap | Refusal::NotMapped | Refusal::NotBacked | Refusal::NotCopyOnWrite | Refusal::SameBacking)) => false,
                 Err(other) => panic!("{op:?} が {other:?} で失敗した"),
             };
             if !accepted {
@@ -2110,6 +2114,10 @@ impl Driven for Mappings {
                 let (first, end) = (mapping.start / PAGE, mapping.last / PAGE);
                 let source = match mapping.source {
                     MapSource::Reserved => 0,
+                    MapSource::Backing { backing: shown, offset } if shown == private => {
+                        assert_eq!(offset.get() / PAGE, first, "自分だけの実体は、アドレスの頁と同じ頁を見せる");
+                        3
+                    }
                     MapSource::Backing { offset, .. } => (offset.get() / PAGE).checked_add(1).and_then(|page| page.checked_sub(first)).unwrap(),
                 };
                 format!("<<{first}, {end}, {}, {source}>>", map_prot_number(mapping.prot))
@@ -2125,6 +2133,55 @@ impl Driven for Mappings {
             format!("done = <<{}>>", done.map(|value| value.to_string()).join(", ")),
         ]))
     }
+}
+
+/// 中身が全て 0 の内容の置き場 (書いたものは捨てる)。突き合わせは内容を見ない。
+struct Zeros;
+
+impl Contents for Zeros {
+    fn read(&self, _: BackingId, _: BackingOffset, out: &mut [u8]) -> Result<(), HostError> {
+        out.fill(0);
+        Ok(())
+    }
+
+    fn write(&mut self, _: BackingId, _: BackingOffset, _: &[u8]) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+/// 知らされた変更の数。
+#[derive(Default)]
+struct Told(usize);
+
+impl SpaceObserver for Told {
+    fn changed(&mut self, _: ProcessId, _: MapGen, _: MapChange) {
+        self.0 = self.0.checked_add(1).unwrap();
+    }
+
+    fn cleared(&mut self, _: ProcessId) {
+        panic!("マッピングの突き合わせでプロセスは消えない");
+    }
+}
+
+/// 書き込み時の複製の差し替えを、準備の口 (`prepare_privatize`) と比べながら行う。範囲の先頭の頁が偶数なら
+/// 内容を写して知らせる口 (`privatize_observed`) で、奇数なら `Kernel::privatize` で直に行い、両方の口が
+/// モデルの同じ遷移を通る。準備が拒むものは差し替えも同じ理由で拒み、準備が通したものは差し替えも通る。
+fn privatize_both_ways(k: &mut Kernel, p: ProcessId, range: GuestRange, private: BackingId, offset: BackingOffset) -> Result<(), Error> {
+    let prepared = k.prepare_privatize(p, range, private, offset);
+    let mut told = Told::default();
+    let done = if (range.start().get() / PAGE).is_multiple_of(2) {
+        privatize_observed(k, &mut Zeros, &mut told, p, range, private, offset).map_err(|error| match error {
+            PrivatizeError::Kernel(error) => error,
+            PrivatizeError::Host(error) => panic!("内容の置き場は失敗しない: {error:?}"),
+        })
+    } else {
+        let done = k.privatize(p, range, private, offset);
+        told.0 = usize::from(done.is_ok());
+        done
+    };
+    assert_eq!(prepared.err(), done.as_ref().err().copied(), "準備と差し替えの答えが違う");
+    assert_eq!(told.0, usize::from(done.is_ok()), "差し替えは、受け付けたときだけ一度知らせる");
+    done.map(|_| ())
 }
 
 /// プロセスのマッピングの列を (先頭, 末尾, 許可, 元) の組で写す。操作の前後で世代が進んだかを比べるのに使う。

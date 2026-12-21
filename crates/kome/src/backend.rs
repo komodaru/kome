@@ -60,6 +60,16 @@ pub enum AccessError {
     Host(HostError),
 }
 
+/// 書き込み時の複製の差し替え ([`privatize_observed`]) が成功しなかった理由。ゲストのアクセスではないので、
+/// ゲストのアクセスの失敗 ([`AccessError::Fault`]) は起きない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivatizeError {
+    /// kome の呼び出しの失敗 (差し替えを拒んだ、古い ID など)。何も書いていない。
+    Kernel(Error),
+    /// backend が内容を読み書きできなかった。新しい実体の内容は途中まで書いてあることがある。差し替えていない。
+    Host(HostError),
+}
+
 /// 範囲を、連続してアクセスできる区間に分けて順に渡す。`visit` は (区間, 済んだバイト数, この区間のバイト数) を受け取る。
 ///
 /// # 契約
@@ -214,6 +224,15 @@ pub enum MapChange {
         /// 新しい権限。
         prot: Prot,
     },
+    /// 書き込み時の複製の範囲を、自分だけの実体へ差し替えた ([`privatize_observed`])。範囲は一つのマッピングになった。
+    Privatized {
+        /// 差し替えた範囲。
+        range: GuestRange,
+        /// 新しい中身 (実体つき)。
+        source: MapSource,
+        /// 新しい権限 (書ける)。
+        prot: Prot,
+    },
 }
 
 impl MapChange {
@@ -224,22 +243,23 @@ impl MapChange {
     #[must_use]
     pub const fn range(&self) -> GuestRange {
         match self {
-            MapChange::Mapped { range, .. } | MapChange::Unmapped { range } | MapChange::Protected { range, .. } => *range,
+            MapChange::Mapped { range, .. } | MapChange::Unmapped { range } | MapChange::Protected { range, .. } | MapChange::Privatized { range, .. } => *range,
         }
     }
 
     /// この変更の前に変換したコードを、捨てなければならないか。
     ///
     /// 空いていた範囲へ置く変更では、その範囲に変換済みのコードは無い。外す変更と権限の変更では、
-    /// 範囲の中のコードは実行できなくなったか、これから書き換えられるかもしれない。
+    /// 範囲の中のコードは実行できなくなったか、これから書き換えられるかもしれない。差し替えでは、範囲の
+    /// コードは元の実体の頁から変換したもので、これからの書き込みは新しい実体へ行き、元の頁のコードを捨てさせない。
     ///
     /// # 契約
-    /// - 後: 外す変更と権限の変更でちょうど真 @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
+    /// - 後: 外す変更・権限の変更・差し替えでちょうど真 @test(every_accepted_space_change_is_told_once_and_drops_the_code_it_must)
     #[must_use]
     pub const fn invalidates_code(&self) -> bool {
         match self {
             MapChange::Mapped { .. } => false,
-            MapChange::Unmapped { .. } | MapChange::Protected { .. } => true,
+            MapChange::Unmapped { .. } | MapChange::Protected { .. } | MapChange::Privatized { .. } => true,
         }
     }
 }
@@ -365,6 +385,63 @@ pub fn protect_observed<O: SpaceObserver + ?Sized>(
     if generation != before {
         observer.changed(process, generation, MapChange::Protected { range, prot });
     }
+    Ok(generation)
+}
+
+/// 写すときに一度に運ぶバイト数。
+const COPY_CHUNK: usize = 256;
+
+/// 書き込み時の複製の範囲の内容を `backing` の `offset` から先へ写し、[`Kernel::privatize`] で差し替えて、`observer` へ知らせる。
+/// 書き込み時の複製の頁への書き込みが [`MemFaultKind::CopyOnWrite`] で失敗したとき、ホストは新しい実体を作って
+/// (`Kernel::create_backing`) これを呼び、ゲストの書き込みをやり直させる。
+///
+/// 差し替えを準備 (確かめて席を取る) してから写すので、拒まれる差し替えでは何も書かない。内容を写せなければ差し替えない
+/// (新しい実体の内容は途中まで書いてあることがある)。
+///
+/// # 契約
+/// - 拒む: `Kernel::privatize` と同じ (割り当ての尽きも含め、何も変えず、何も書かず、何も知らせない) なら `PrivatizeError::Kernel`。backend が読み書きできなければ `PrivatizeError::Host` (差し替えない) @test(privatize_observed_copies_then_replaces_and_tells_once) @test(privatizing_refuses_what_is_not_copy_on_write_without_changing_state)
+/// - 後: 新しい実体の `offset` から先に、範囲が差し替えの前に見せていた内容がある。範囲は新しい実体を書ける権限で見せ、`observer` へ一度知らせる @test(privatize_observed_copies_then_replaces_and_tells_once)
+/// - 変える: contents, kernel.processes, kernel.backings, kernel.backing_bytes, kernel.threads, kernel.ready, kernel.effects, observer
+/// - 失敗: 変えうる contents — `Host` のときは新しい実体の内容を途中まで書いてある。kernel と observer は変えない @test(privatize_observed_copies_then_replaces_and_tells_once)
+pub fn privatize_observed<C: Contents + ?Sized, O: SpaceObserver + ?Sized>(
+    kernel: &mut Kernel,
+    contents: &mut C,
+    observer: &mut O,
+    process: ProcessId,
+    range: GuestRange,
+    backing: BackingId,
+    offset: BackingOffset,
+) -> Result<MapGen, PrivatizeError> {
+    kernel.prepare_privatize(process, range, backing, offset).map_err(PrivatizeError::Kernel)?;
+    let broken = PrivatizeError::Kernel(Error::Broken(Invariant::MemLayout));
+    let mut from = range.start().get();
+    let mut buffer = [0u8; COPY_CHUNK];
+    loop {
+        // 確かめが通ったので、範囲の全ては実体のあるマッピングが隙間なく見せている (`from` 以降で最初のマッピングは `from` を含む)。
+        let info = kernel.next_mapping(process, GuestAddr::new(from)).map_err(PrivatizeError::Kernel)?.ok_or(broken)?;
+        let MapSource::Backing { backing: old, offset: old_offset } = info.source() else { return Err(broken) };
+        let until = info.range().last().get().min(range.last().get());
+        let mut at = from;
+        while at <= until {
+            // 残りは `left + 1` バイト (u64 を超えうるので、足すのは usize へ移してから)。
+            let left = until.checked_sub(at).ok_or(broken)?;
+            let take = usize::try_from(left).ok().and_then(|left| left.checked_add(1)).map_or(COPY_CHUNK, |rest| rest.min(COPY_CHUNK));
+            let chunk = buffer.get_mut(..take).ok_or(broken)?;
+            let read_at = at.checked_sub(info.range().start().get()).and_then(|skip| old_offset.get().checked_add(skip)).ok_or(broken)?;
+            let write_at = at.checked_sub(range.start().get()).and_then(|skip| offset.get().checked_add(skip)).ok_or(broken)?;
+            contents.read(old, BackingOffset::new(read_at), chunk).map_err(PrivatizeError::Host)?;
+            contents.write(backing, BackingOffset::new(write_at), chunk).map_err(PrivatizeError::Host)?;
+            let Some(next) = at.checked_add(u64::try_from(take).map_err(|_| broken)?) else { break };
+            at = next;
+        }
+        if until >= range.last().get() {
+            break;
+        }
+        from = until.checked_add(1).ok_or(broken)?;
+    }
+    let generation = kernel.privatize(process, range, backing, offset).map_err(PrivatizeError::Kernel)?;
+    let prot = kernel.next_mapping(process, range.start()).map_err(PrivatizeError::Kernel)?.ok_or(broken)?.prot();
+    observer.changed(process, generation, MapChange::Privatized { range, source: MapSource::Backing { backing, offset }, prot });
     Ok(generation)
 }
 

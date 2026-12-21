@@ -30,6 +30,16 @@ GuestRange::overlaps	crates/kome/src/addr.rs	range_overlap_is_a_shared_byte
 Instant::checked_add	crates/kome/src/time.rs	instant_add_never_wraps
 Kernel::advance	crates/kome/src/timer.rs	a_period_moves_the_deadline_forward
 PageSize::divides	crates/kome/src/addr.rs	page_size_divides_is_remainder_zero
+Prot::allows	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
+Prot::copied	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
+Prot::copy_on_write	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
+Prot::covers	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
+Prot::guarded	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
+Prot::is_copy_on_write	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
+Prot::is_guarded	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
+Prot::shows_code	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
+Prot::unguarded	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
+Prot::with	crates/kome/src/addr.rs	protection_modifiers_follow_their_rules
 Queue::remove_first	crates/kome/src/store.rs	a_queue_removes_only_the_first_match
 Seats::forgo	crates/kome/src/effect.rs	seats_return_only_what_was_promised
 Seats::promise	crates/kome/src/effect.rs	seats_never_promise_beyond_the_limit
@@ -50,6 +60,7 @@ TlbWord::wrapping_add	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_it
 TlbWord::wrapping_sub	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
 decide	crates/kome/src/wait.rs	a_wait_is_decided_by_the_counts_alone
 detach	crates/kome/src/heap.rs	a_heap_keeps_its_order_and_every_seat
+fault_of	crates/kome/src/mem.rs	a_fault_kind_follows_the_protection
 landing	crates/kome/src/fast.rs	a_tlb_entry_of_u32_hits_exactly_its_page,a_tlb_entry_of_u64_hits_exactly_its_page
 lent_before	crates/kome/src/runq.rs	the_lending_order_is_a_strict_total_order
 page_base	crates/kome/src/fast.rs	a_code_page_is_the_one_granule_that_holds_the_byte

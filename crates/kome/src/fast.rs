@@ -1186,7 +1186,7 @@ impl<W: TlbWord> SpaceObserver for SoftTlb<W> {
         match change {
             // 空いていた範囲に、埋めた項目は無い。
             MapChange::Mapped { .. } => {}
-            MapChange::Unmapped { range } | MapChange::Protected { range, .. } => self.drop_range(range),
+            MapChange::Unmapped { range } | MapChange::Protected { range, .. } | MapChange::Privatized { range, .. } => self.drop_range(range),
         }
     }
 

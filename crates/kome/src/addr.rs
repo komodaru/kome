@@ -260,8 +260,19 @@ pub enum Access {
 }
 
 /// マッピングの権限。
+///
+/// 読み・書き・実行の三つの許可に、二つの修飾が付く。
+///
+/// - **見張り** ([`Prot::guarded`]): どのアクセスも許さず、[`crate::MemFaultKind::Guarded`] で失敗させる。
+///   一度だけの見張り (Windows の `PAGE_GUARD`) は、失敗を受けた Personality が [`Prot::unguarded`] で
+///   外す (`Kernel::protect`)。
+/// - **書き込み時の複製** ([`Prot::copy_on_write`]): 書き込みを許さず、[`crate::MemFaultKind::CopyOnWrite`]
+///   で失敗させる。失敗を受けた Personality は、その頁を自分だけの実体へ写して差し替え
+///   ([`crate::privatize_observed`])、書ける権限 ([`Prot::copied`]) にする。
+///
+/// 書き込み時の複製は書き込みの許可と同時には持たない (作る口が両方を立てない)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(flux, flux::refined_by(read: bool, write: bool, execute: bool))]
+#[cfg_attr(flux, flux::refined_by(read: bool, write: bool, execute: bool, guard: bool, copy: bool))]
 pub struct Prot {
     #[cfg_attr(flux, flux::field(bool[read]))]
     read: bool,
@@ -269,6 +280,10 @@ pub struct Prot {
     write: bool,
     #[cfg_attr(flux, flux::field(bool[execute]))]
     execute: bool,
+    #[cfg_attr(flux, flux::field(bool[guard]))]
+    guard: bool,
+    #[cfg_attr(flux, flux::field(bool[copy]))]
+    copy: bool,
 }
 
 impl Prot {
@@ -288,21 +303,21 @@ impl Prot {
     ///
     /// # 契約
     /// - 後: 読み・書き・実行がそれぞれ `read`・`write`・`execute` の権限 @flux
-    #[cfg_attr(flux, flux::spec(fn(read: bool, write: bool, execute: bool) -> Prot[read, write, execute]))]
+    #[cfg_attr(flux, flux::spec(fn(read: bool, write: bool, execute: bool) -> Prot[read, write, execute, false, false]))]
     const fn new(read: bool, write: bool, execute: bool) -> Prot {
-        Prot { read, write, execute }
+        Prot { read, write, execute, guard: false, copy: false }
     }
 
     /// `access` も許す権限。
     ///
     /// # 契約
-    /// - 後: `self` に `access` を足した権限。`self` の権限は全て残る @flux @test(prot_answers_each_access)
+    /// - 後: `self` に `access` を足した権限。`self` の権限と見張りは全て残る。書き込みを足すと、書き込み時の複製は外れる @flux @test(prot_answers_each_access) @kani(protection_modifiers_follow_their_rules)
     #[must_use]
-    #[cfg_attr(flux, flux::spec(fn(Prot[@p], Access) -> Prot{q: (p.read => q.read) && (p.write => q.write) && (p.execute => q.execute)}))]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p], Access) -> Prot{q: (p.read => q.read) && (p.write => q.write) && (p.execute => q.execute) && q.guard == p.guard}))]
     pub const fn with(self, access: Access) -> Prot {
         match access {
             Access::Read => Prot { read: true, ..self },
-            Access::Write => Prot { write: true, ..self },
+            Access::Write => Prot { write: true, copy: false, ..self },
             Access::Execute => Prot { execute: true, ..self },
         }
     }
@@ -319,24 +334,98 @@ impl Prot {
     /// `other` が許すアクセスを全て許すか (`other` からこの権限への変更で、権限が減らないか)。
     ///
     /// # 契約
-    /// - 後: `other` の権限が全て `self` にもあるときちょうど真 @flux @test(a_protection_covers_exactly_its_subsets)
+    /// - 後: `other` が許すアクセス ([`Prot::allows`]) を全て `self` も許すときちょうど真。見張りのある `other` は何も許さないので常に真、見張りのある `self` は何も許さないので `other` が何も許さないときだけ真 @flux @test(a_protection_covers_exactly_its_subsets) @kani(protection_modifiers_follow_their_rules)
     #[must_use]
-    #[cfg_attr(flux, flux::spec(fn(Prot[@have], Prot[@want]) -> bool[(have.read || !want.read) && (have.write || !want.write) && (have.execute || !want.execute)]))]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@have], Prot[@want]) -> bool[want.guard || ((!want.read || (!have.guard && have.read)) && (!want.write || (!have.guard && have.write)) && (!want.execute || (!have.guard && have.execute)))]))]
     pub const fn covers(self, other: Prot) -> bool {
-        (self.read || !other.read) && (self.write || !other.write) && (self.execute || !other.execute)
+        let open = !self.guard;
+        other.guard || ((!other.read || (open && self.read)) && (!other.write || (open && self.write)) && (!other.execute || (open && self.execute)))
     }
 
-    /// `access` を許すか。
+    /// `access` を許すか。見張りがあれば、どのアクセスも許さない。書き込み時の複製は書き込みを許さない。
     ///
     /// # 契約
-    /// - 後: `access` の権限があるときちょうど真 @test(prot_answers_each_access)
+    /// - 後: 見張りが無く、`access` の権限があるときちょうど真 @test(prot_answers_each_access) @kani(protection_modifiers_follow_their_rules)
     #[must_use]
     pub const fn allows(self, access: Access) -> bool {
-        match access {
-            Access::Read => self.read,
-            Access::Write => self.write,
-            Access::Execute => self.execute,
-        }
+        !self.guard
+            && match access {
+                Access::Read => self.read,
+                Access::Write => self.write,
+                Access::Execute => self.execute,
+            }
+    }
+
+    /// 見張りを付けた権限。読み・書き・実行の許可と書き込み時の複製は、見張りを外したときのために残る。
+    ///
+    /// # 契約
+    /// - 後: 見張りだけを立てた権限。どのアクセスも許さない @flux @kani(protection_modifiers_follow_their_rules)
+    #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p]) -> Prot[p.read, p.write, p.execute, true, p.copy]))]
+    pub const fn guarded(self) -> Prot {
+        Prot { guard: true, ..self }
+    }
+
+    /// 見張りを外した権限。
+    ///
+    /// # 契約
+    /// - 後: 見張りだけを下ろした権限 @flux @kani(protection_modifiers_follow_their_rules)
+    #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p]) -> Prot[p.read, p.write, p.execute, false, p.copy]))]
+    pub const fn unguarded(self) -> Prot {
+        Prot { guard: false, ..self }
+    }
+
+    /// 変換済みのコードを持ちうる写しか。見張りの有無によらず、実行の許可を持つときに真。
+    /// 見張りは一度きりで外れ、外れた後は同じ中身を実行できるので、見張りのある写しのコードも
+    /// 別名からの書き込みで捨てさせる。
+    ///
+    /// # 契約
+    /// - 後: 実行の許可を持つときちょうど真 @flux @kani(protection_modifiers_follow_their_rules)
+    #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p]) -> bool[p.execute]))]
+    pub const fn shows_code(self) -> bool {
+        self.execute
+    }
+
+    /// 見張りがあるか。
+    ///
+    /// # 契約
+    /// - 後: 見張りがあるときちょうど真 @flux @kani(protection_modifiers_follow_their_rules)
+    #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p]) -> bool[p.guard]))]
+    pub const fn is_guarded(self) -> bool {
+        self.guard
+    }
+
+    /// 書き込みを、書き込み時の複製に替えた権限。読み・実行の許可と見張りは残る。
+    ///
+    /// # 契約
+    /// - 後: 書き込みの許可を下ろし、書き込み時の複製を立てた権限 @flux @kani(protection_modifiers_follow_their_rules)
+    #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p]) -> Prot[p.read, false, p.execute, p.guard, true]))]
+    pub const fn copy_on_write(self) -> Prot {
+        Prot { write: false, copy: true, ..self }
+    }
+
+    /// 書き込み時の複製か。
+    ///
+    /// # 契約
+    /// - 後: 書き込み時の複製のときちょうど真 @flux @kani(protection_modifiers_follow_their_rules)
+    #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p]) -> bool[p.copy]))]
+    pub const fn is_copy_on_write(self) -> bool {
+        self.copy
+    }
+
+    /// 自分だけの実体へ写した後の権限: 書き込み時の複製を、書き込みの許可に替える。複製でなければそのまま。
+    ///
+    /// # 契約
+    /// - 後: 複製なら書き込みを許して複製を下ろした権限、そうでなければ `self`。読み・実行の許可と見張りは残る @flux @kani(protection_modifiers_follow_their_rules)
+    #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p]) -> Prot[p.read, p.write || p.copy, p.execute, p.guard, false]))]
+    pub const fn copied(self) -> Prot {
+        Prot { write: self.write || self.copy, copy: false, ..self }
     }
 }
 
@@ -378,6 +467,62 @@ mod tests {
                 let subset = [(r, r2), (w, w2), (x, x2)].iter().all(|(have, want)| *have >= *want);
                 assert_eq!(expected, subset);
                 assert_eq!(Prot::new(r, w, x).covers(Prot::new(r2, w2, x2)), subset, "{r}{w}{x} / {r2}{w2}{x2}");
+            }
+        }
+    }
+
+    /// 読み・書き・実行・見張り・複製の全ての組 (複製と書き込みを同時に持つ組は作れない)。
+    fn every_protection() -> Vec<(Prot, [bool; 5])> {
+        let mut all = Vec::new();
+        for bits in 0u8..32 {
+            let [r, w, x, g, c] = [0, 1, 2, 3, 4].map(|bit| bits & (1 << bit) != 0);
+            if w && c {
+                continue;
+            }
+            let mut prot = Prot::new(r, w, x);
+            if c {
+                prot = prot.copy_on_write();
+            }
+            if g {
+                prot = prot.guarded();
+            }
+            all.push((prot, [r, w, x, g, c]));
+        }
+        all
+    }
+
+    #[test]
+    fn modifiers_change_only_what_they_name() {
+        let accesses = [Access::Read, Access::Write, Access::Execute];
+        for (prot, [r, w, x, g, c]) in every_protection() {
+            assert_eq!((prot.is_guarded(), prot.is_copy_on_write()), (g, c), "{prot:?}");
+            for (access, granted) in accesses.into_iter().zip([r, w, x]) {
+                assert_eq!(prot.allows(access), granted && !g, "{prot:?} {access:?}");
+                assert_eq!(prot.unguarded().allows(access), granted, "{prot:?} {access:?}");
+            }
+            assert_eq!(prot.guarded().unguarded(), prot.unguarded());
+            assert_eq!(prot.unguarded().guarded(), prot.guarded());
+            let copied = prot.copied();
+            assert!(!copied.is_copy_on_write() && copied.is_guarded() == g);
+            assert_eq!(copied.unguarded().allows(Access::Write), w || c);
+            assert_eq!(copied.unguarded().allows(Access::Read), r);
+            assert_eq!(copied.unguarded().allows(Access::Execute), x);
+            let cow = prot.copy_on_write();
+            assert!(cow.is_copy_on_write() && !cow.unguarded().allows(Access::Write) && cow.is_guarded() == g);
+            assert_eq!(cow.copy_on_write(), cow);
+            // 書き込みを足すと複製は外れる (複製と書き込みを同時に持つ値は作れない)。
+            assert!(!cow.with(Access::Write).is_copy_on_write() && cow.with(Access::Write).is_guarded() == g);
+        }
+    }
+
+    #[test]
+    fn a_protection_covers_exactly_what_it_allows() {
+        let accesses = [Access::Read, Access::Write, Access::Execute];
+        let all = every_protection();
+        for (have, _) in &all {
+            for (want, _) in &all {
+                let expected = accesses.iter().all(|access| !want.allows(*access) || have.allows(*access));
+                assert_eq!(have.covers(*want), expected, "{have:?} / {want:?}");
             }
         }
     }

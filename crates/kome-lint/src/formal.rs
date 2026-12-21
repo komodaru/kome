@@ -35,7 +35,7 @@ use crate::{Repo, Report, contract};
 /// 台帳。
 pub(crate) const FORMAL_TSV: &str = "docs/formal.tsv";
 /// 覆った項目の数。減らさない。覆う項目を増やしたら、ここを上げる。
-pub(crate) const FORMAL_FLOOR: usize = 326;
+pub(crate) const FORMAL_FLOOR: usize = 336;
 /// どの検証も覆っていない項目の数。増やさない。覆ったら、ここを下げる。
 pub(crate) const FORMAL_UNCOVERED: usize = 0;
 

@@ -192,6 +192,24 @@ impl ProtectPlan {
     }
 }
 
+/// 書き込み時の複製の差し替えの計画 ([`Kernel::plan_privatize`])。確定 ([`Kernel::privatize`]) はこの値だけを使う。
+#[derive(Debug)]
+pub(crate) struct PrivatizePlan {
+    /// 範囲の最初と最後の番地。
+    start: u64,
+    last: u64,
+    /// 範囲に掛かる最初のマッピングの位置。
+    first: usize,
+    /// 差し替えた後の権限。
+    prot: Prot,
+    /// 外れる実体つきのマッピングの数 (保留の席の数)。
+    cut_backed: u32,
+    /// 一つのマッピングの内側を差し替えるか (分割で項目が一つ増える)。
+    split: bool,
+    /// 確定の後のマッピングの数 (割り当ての判定に使う)。
+    pub(crate) count: usize,
+}
+
 /// 一つのマッピングの内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MappingInfo {
@@ -311,6 +329,28 @@ pub enum MemFaultKind {
     Reserved,
     /// 権限が無い。
     Denied,
+    /// 見張りのある頁に触れた ([`Prot::guarded`])。アクセスの種類によらず、権限の判定より先に来る。
+    Guarded,
+    /// 書き込み時の複製の頁へ書こうとした ([`Prot::copy_on_write`])。
+    CopyOnWrite,
+}
+
+/// 権限 `prot` のマッピングへの `access` の失敗の種類。許すなら `None`。基準の経路と速い経路の引き当てが
+/// 同じ判定を使う。
+///
+/// # 契約
+/// - 拒む: なし
+/// - 後: 見張りがあれば `Guarded`。そうでなく許すなら `None`。書き込み時の複製への書き込みなら `CopyOnWrite`、他は `Denied` @test(every_protection_allows_exactly_its_own_accesses) @kani(a_fault_kind_follows_the_protection)
+pub(crate) const fn fault_of(prot: Prot, access: Access) -> Option<MemFaultKind> {
+    if prot.is_guarded() {
+        Some(MemFaultKind::Guarded)
+    } else if prot.allows(access) {
+        None
+    } else if prot.is_copy_on_write() && matches!(access, Access::Write) {
+        Some(MemFaultKind::CopyOnWrite)
+    } else {
+        Some(MemFaultKind::Denied)
+    }
 }
 
 plain_try_clone!(Mapping, Backing);
@@ -444,6 +484,24 @@ pub(crate) struct Backing {
     pub(crate) transit: u32,
 }
 
+/// 実体 `entry` の `offset` から先で範囲 `start..=last` を見せられるか確かめ、範囲の長さから 1 を引いた値を返す。
+///
+/// # 契約
+/// - 拒む: `offset` がページに揃っていなければ `Refused(Misaligned)`、範囲が実体を超えれば `Refused(BeyondBacking)`、実体を見せるマッピングの数が尽きていれば `Exhausted(Pins)` @test(a_mapping_must_end_inside_its_backing) @test(map_refuses_bad_placements_without_changing_state)
+/// - 後: `last - start` @test(a_mapping_must_end_inside_its_backing)
+/// - 順序: なし
+fn window(entry: &Backing, page: PageSize, offset: BackingOffset, start: u64, last: u64) -> Result<u64, Error> {
+    if !page.divides(offset.get()) {
+        return Err(Error::Refused(Refusal::Misaligned));
+    }
+    let span = last.checked_sub(start).ok_or(Error::Broken(Invariant::MemLayout))?;
+    if !offset.get().checked_add(span).is_some_and(|end| end < entry.len) {
+        return Err(Error::Refused(Refusal::BeyondBacking));
+    }
+    entry.maps.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
+    Ok(span)
+}
+
 /// `backing` を権限 `prot` で写すマッピングが一つ減ったことを記録する。
 ///
 /// # 契約
@@ -454,7 +512,7 @@ pub(crate) struct Backing {
 fn one_map_less(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId, prot: Prot) -> Result<(), Error> {
     let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     let maps = entry.maps.checked_sub(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-    let executable = entry.executable.checked_sub(u32::from(prot.allows(Access::Execute))).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    let executable = entry.executable.checked_sub(u32::from(prot.shows_code())).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     entry.maps = maps;
     entry.executable = executable;
     Ok(())
@@ -471,7 +529,7 @@ fn one_map_less(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backin
 fn one_map_more(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId, prot: Prot) -> Result<(), Error> {
     let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     let maps = entry.maps.checked_add(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-    let executable = entry.executable.checked_add(u32::from(prot.allows(Access::Execute))).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    let executable = entry.executable.checked_add(u32::from(prot.shows_code())).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     entry.maps = maps;
     entry.executable = executable;
     Ok(())
@@ -486,7 +544,7 @@ fn one_map_more(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backin
 /// - 失敗: 何も変えない
 fn one_map_reprotected(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId, old: Prot, new: Prot) -> Result<(), Error> {
     let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-    entry.executable = match (old.allows(Access::Execute), new.allows(Access::Execute)) {
+    entry.executable = match (old.shows_code(), new.shows_code()) {
         (false, true) => entry.executable.checked_add(1),
         (true, false) => entry.executable.checked_sub(1),
         (true, true) | (false, false) => Some(entry.executable),
@@ -641,19 +699,10 @@ impl Kernel {
         let (prot, mapped) = match source {
             MapSource::Reserved => (Prot::NONE, None),
             MapSource::Backing { backing, offset } => {
-                let entry = self.backings.find(backing, &self.lineage)?;
                 // 写すプロセスが実体を保持していること。別のプロセスへ写すときは、先にそのプロセスに保持させる。
-                if owner.backings.count_of(backing) == 0 {
-                    return Err(Error::Refused(Refusal::NotHeld));
-                }
-                if !space.page.divides(offset.get()) {
-                    return Err(Error::Refused(Refusal::Misaligned));
-                }
-                let span = last.checked_sub(start).ok_or(Error::Broken(Invariant::MemLayout))?;
-                if !offset.get().checked_add(span).is_some_and(|end| end < entry.len) {
-                    return Err(Error::Refused(Refusal::BeyondBacking));
-                }
-                entry.maps.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
+                let entry = self.backings.find(backing, &self.lineage)?;
+                owner.backings.require(backing)?;
+                let span = window(entry, space.page, offset, start, last)?;
                 let total = space.mapped_bytes().checked_add(span).and_then(|total| total.checked_add(1));
                 let total = total.ok_or(Error::Exhausted(Resource::MappedBytes))?;
                 self.ceiling(process, Metered::MappedBytes).admit(space.mapped_bytes(), total, Resource::MappedBytes)?;
@@ -703,12 +752,7 @@ impl Kernel {
                     .checked_add(piece)
                     .and_then(|cut| cut.checked_add(1))
                     .ok_or(Error::Broken(Invariant::MemLayout))?;
-                cut_backed = cut_backed.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
-                let entry = self.backings.get(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-                // 分割で増えるマッピングと、保留の最大数を先に確かめる。
-                if entry.maps == u32::MAX || entry.limbo.checked_add(cut_backed).is_none() {
-                    return Err(Error::Exhausted(Resource::Pins));
-                }
+                cut_backed = self.one_cut_more(backing, cut_backed)?;
             }
         }
         if bytes == 0 {
@@ -725,7 +769,27 @@ impl Kernel {
         owner.space.limbo.reserve(usize::try_from(cut_backed).map_err(|_| Error::Exhausted(Resource::HostMemory))?)?;
         // 確定。権限が減るなら、先に古い世代の実行を数えて中断を要求する。
         let hold_old = cut_backed > 0 && self.reduce(process)?;
+        self.cut(process, start, last, first, hold_old)?;
+        let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
+        owner.space.generation = generation;
+        owner.space.backed = backed;
+        Ok(bytes)
+    }
+
+    /// 範囲 `start..=last` の中のマッピングを外す確定の部分。端をまたぐものは位置を保って分割する。`first` は
+    /// 範囲に掛かりうる最初のマッピングの位置。`hold_old` なら外した実体を保留に入れる (一つの空間に一度だけ)。
+    /// 外した後、範囲の直後に来る項目の位置 (範囲へ新しい項目を入れる位置) を返す。
+    ///
+    /// # 契約
+    /// - 前: 分割で増える項目と保留の席は確保してあり、実体の参照の数は溢れないと確かめてある @caller
+    /// - 拒む: 表と実体の記録が食い違えば `Broken(..)`
+    /// - 後: 範囲の中に項目は無く、範囲の外の部分は元の権限と実体の位置のまま残る。実体の参照と保留の数を合わせ、使われなくなった実体を回収する。範囲へ入れる位置を返す @test(unmap_splits_and_keeps_offsets) @test(unmapping_the_same_backing_again_and_again_holds_it_once)
+    /// - 変える: self.processes, self.backings, self.backing_bytes, self.effects
+    /// - 失敗: 変えうる self.processes, self.backings — 前の条件を満たさない呼び出しだけが途中で失敗する
+    /// - 不変: マッピングは揃い、重ならない @inv(MEM-2) @inv(MEM-1) @verus(removing_keeps_the_order) @verus(splitting_keeps_the_order) @verus(narrowing_keeps_the_order)
+    fn cut(&mut self, process: ProcessId, start: u64, last: u64, first: usize, hold_old: bool) -> Result<usize, Error> {
         let mut at = first;
+        let mut place = first;
         loop {
             let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
             let maps = &mut owner.space.maps;
@@ -741,15 +805,18 @@ impl Kernel {
                     let entry = maps.get_mut(at).ok_or(Error::Broken(Invariant::MemLayout))?;
                     entry.last = start.checked_sub(1).ok_or(Error::Broken(Invariant::MemLayout))?;
                     at = at.saturating_add(1);
+                    place = at;
                 }
                 (false, Some(right)) => {
                     *maps.get_mut(at).ok_or(Error::Broken(Invariant::MemLayout))? = right;
+                    place = at;
                     at = at.saturating_add(1);
                 }
                 (true, Some(right)) => {
                     let entry = maps.get_mut(at).ok_or(Error::Broken(Invariant::MemLayout))?;
                     entry.last = start.checked_sub(1).ok_or(Error::Broken(Invariant::MemLayout))?;
                     maps.insert_within(at.saturating_add(1), right, Invariant::MemLayout)?;
+                    place = at.saturating_add(1);
                     at = at.saturating_add(2);
                     more_maps = true;
                 }
@@ -772,10 +839,7 @@ impl Kernel {
             }
             self.reclaim_backing_if_unused(backing)?;
         }
-        let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
-        owner.space.generation = generation;
-        owner.space.backed = backed;
-        Ok(bytes)
+        Ok(place)
     }
 
     /// 権限の変更の計画: 範囲を確かめ、分割で増える項目と、変更の後にまとまる項目を数える。何も変えない。
@@ -872,10 +936,7 @@ impl Kernel {
         let ProtectPlan { start, last, first, end, middle, right, grown, count, reduces } = plan;
         let extra = ProtectPlan::splits(middle.as_ref(), right.as_ref());
         // 計画は `self` を借りたまま作った。確定までに変わったものは無く、前の数と世代はそのまま読める。
-        let space = &self.alive(process)?.space;
-        let (before, generation) = (space.maps.len(), space.generation);
-        self.ceiling(process, Metered::Mappings).admit(wide(before), wide(count), Resource::Mappings)?;
-        let generation = generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))?;
+        let generation = self.next_generation_within(process, count)?;
         let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         let maps = &mut owner.space.maps;
         maps.reserve(extra)?;
@@ -931,6 +992,145 @@ impl Kernel {
         Ok(MapGen(generation))
     }
 
+    /// 権限か実体を変える操作の前置き: 確定の後のマッピングの数 `count` を割り当てに照らし、次の世代を返す。
+    ///
+    /// # 契約
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`。`count` が今の数より多く割り当てを超えれば `Exhausted(Mappings)`、世代が尽きれば `Exhausted(Identifiers)` @test(protect_counts_the_mappings_left_after_merging) @test(limits_are_refusals)
+    /// - 後: 今の世代に一つ足した値 @test(the_map_generation_counts_changes)
+    /// - 順序: なし
+    fn next_generation_within(&self, process: ProcessId, count: usize) -> Result<u64, Error> {
+        let space = &self.alive(process)?.space;
+        self.ceiling(process, Metered::Mappings).admit(wide(space.maps.len()), wide(count), Resource::Mappings)?;
+        space.generation.checked_add(1).ok_or(Error::Exhausted(Resource::Identifiers))
+    }
+
+    /// 外すマッピングの実体 `backing` を一つ数える。`cut` はそれまでに数えた数。分割で増える参照と、保留の
+    /// 最大数を、確定の前に確かめる ([`Kernel::unmap`] と [`Kernel::privatize`])。
+    ///
+    /// # 契約
+    /// - 拒む: 実体の記録が無ければ `Broken(MemBackingAlive)`。参照か保留の数が尽きれば `Exhausted(Pins)` @test(a_split_may_fill_the_mapping_limit_exactly)
+    /// - 後: `cut + 1` @test(unmapping_the_same_backing_again_and_again_holds_it_once)
+    /// - 順序: なし
+    fn one_cut_more(&self, backing: BackingId, cut: u32) -> Result<u32, Error> {
+        let cut = cut.checked_add(1).ok_or(Error::Exhausted(Resource::Pins))?;
+        let entry = self.backings.get(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+        if entry.maps == u32::MAX || entry.limbo.checked_add(cut).is_none() {
+            return Err(Error::Exhausted(Resource::Pins));
+        }
+        Ok(cut)
+    }
+
+    /// 書き込み時の複製の範囲を、自分だけの実体へ差し替える計画: 範囲と実体を確かめ、確定の後のマッピングの数と、
+    /// 外れる実体の数を数える。何も変えない。
+    ///
+    /// # 契約
+    /// - 拒む: [`Kernel::privatize`] と同じ (割り当てと世代と席の尽きを除く)
+    /// - 後: 範囲、範囲に掛かる最初のマッピングの位置、差し替えた後の権限、外れる実体のマッピングの数、確定の後のマッピングの数 @test(privatizing_replaces_exactly_the_range_and_keeps_the_rest)
+    fn plan_privatize(&self, process: ProcessId, range: GuestRange, backing: BackingId, offset: BackingOffset) -> Result<PrivatizePlan, Error> {
+        let owner = self.alive(process)?;
+        let space = &owner.space;
+        let (start, last, first) = space.locate(range)?;
+        // 名指した実体を先に確かめる (別の実行インスタンスの ID は、範囲の判定より先に Foreign で拒む)。
+        let entry = self.backings.find(backing, &self.lineage)?;
+        owner.backings.require(backing)?;
+        let mut at = first;
+        let mut expected = start;
+        let mut prot = None;
+        let mut cut_backed = 0u32;
+        let mut split = false;
+        let mut kept = 0usize;
+        loop {
+            let mapping = space.maps.get(at).ok_or(Error::Refused(Refusal::NotMapped))?;
+            if mapping.start > expected {
+                return Err(Error::Refused(Refusal::NotMapped));
+            }
+            let Some(old) = mapping.backing() else { return Err(Error::Refused(Refusal::NotBacked)) };
+            if !mapping.prot.is_copy_on_write() || prot.is_some_and(|prot| prot != mapping.prot) {
+                return Err(Error::Refused(Refusal::NotCopyOnWrite));
+            }
+            if old == backing {
+                return Err(Error::Refused(Refusal::SameBacking));
+            }
+            prot = Some(mapping.prot);
+            cut_backed = self.one_cut_more(old, cut_backed)?;
+            let keeps_left = mapping.start < start;
+            let keeps_right = mapping.last > last;
+            split = split || (keeps_left && keeps_right);
+            kept = kept.saturating_add(usize::from(keeps_left)).saturating_add(usize::from(keeps_right));
+            if mapping.last >= last {
+                break;
+            }
+            expected = mapping.last.checked_add(1).ok_or(Error::Broken(Invariant::MemLayout))?;
+            at = at.saturating_add(1);
+        }
+        let prot = prot.ok_or(Error::Broken(Invariant::MemLayout))?.copied();
+        window(entry, space.page, offset, start, last)?;
+        let covered = at.saturating_sub(first).saturating_add(1);
+        let count = space.maps.len().saturating_sub(covered).saturating_add(kept).saturating_add(1);
+        Ok(PrivatizePlan { start, last, first, prot, cut_backed, split, count })
+    }
+
+    /// [`Kernel::privatize`] の準備: 差し替えが通ることを確かめ、確定に要る席 (マッピングの列と保留の列) を取って
+    /// おく。マッピングと世代は変えない。内容を写すホストは、写す前にこれを呼ぶ。この後、他の操作を挟まずに同じ
+    /// 引数で呼ぶ [`Kernel::privatize`] は拒まない (拒まれる差し替えのために新しい実体へ書かない)。
+    ///
+    /// # 契約
+    /// - 拒む: [`Kernel::privatize`] と同じ @test(privatizing_refuses_what_is_not_copy_on_write_without_changing_state)
+    /// - 後: 同じ引数の [`Kernel::privatize`] が、他の操作を挟まなければ通る @test(privatize_observed_copies_then_replaces_and_tells_once) @tla(Mappings:AdmittedByResult)
+    /// - 変える: self.processes
+    /// - 失敗: 何も変えない @test(privatizing_refuses_what_is_not_copy_on_write_without_changing_state)
+    /// - 順序: なし
+    /// - 不変: マッピングの列は変えない (席だけを取る) @inv(MEM-2)
+    pub fn prepare_privatize(&mut self, process: ProcessId, range: GuestRange, backing: BackingId, offset: BackingOffset) -> Result<(), Error> {
+        self.prepared_privatize(process, range, backing, offset).map(|_| ())
+    }
+
+    /// 差し替えの計画を立て、割り当てを判定し、確定に要る席を取る。計画と次の世代を返す。
+    ///
+    /// # 契約
+    /// - 拒む: [`Kernel::privatize`] と同じ @test(privatizing_refuses_what_is_not_copy_on_write_without_changing_state)
+    /// - 後: 計画と次の世代。マッピングの列には分割と差し替えの分、保留の列には外れる実体の分の席がある @test(privatizing_replaces_exactly_the_range_and_keeps_the_rest)
+    /// - 変える: self.processes
+    /// - 失敗: 何も変えない @test(privatizing_refuses_what_is_not_copy_on_write_without_changing_state)
+    /// - 順序: なし
+    /// - 不変: マッピングの列は変えない (席だけを取る) @inv(MEM-2)
+    fn prepared_privatize(&mut self, process: ProcessId, range: GuestRange, backing: BackingId, offset: BackingOffset) -> Result<(PrivatizePlan, u64), Error> {
+        let plan = self.plan_privatize(process, range, backing, offset)?;
+        let generation = self.next_generation_within(process, plan.count)?;
+        let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
+        owner.space.maps.reserve(usize::from(plan.split).saturating_add(1))?;
+        owner.space.limbo.reserve(usize::try_from(plan.cut_backed).map_err(|_| Error::Exhausted(Resource::HostMemory))?)?;
+        Ok((plan, generation))
+    }
+
+    /// 書き込み時の複製の範囲を、`backing` の `offset` から先へ差し替える。範囲の全体は、実体のあるマッピングが
+    /// 同じ書き込み時の複製の権限で隙間なく見せていなければならない。差し替えた範囲は一つのマッピングになり、
+    /// 権限は書ける権限 ([`Prot::copied`]) になる。範囲の端をまたぐマッピングは分割し、外れた部分の実体の参照は
+    /// [`Kernel::unmap`] と同じく扱う (古い世代の実行が残る間は保留する)。
+    ///
+    /// 内容を写すのはこの操作ではない。ホストは [`crate::privatize_observed`] を通して呼ぶ (準備して内容を写してから
+    /// 差し替え、受け取り手へ知らせる)。実行中の同じプロセスのスレッドは、差し替えた範囲を古い実体で見ている
+    /// かもしれないので、権限を減らす変更と同じく止める (台帳 MEM-3)。
+    ///
+    /// # 契約
+    /// - 拒む: `process` が生きていなければ `Stale`/`Foreign`、終了中なら `Refused`。範囲が揃っていないか幅を超えれば `Refused(Misaligned)`/`Refused(OutOfSpace)`。実体が無ければ `Stale`/`Foreign`、`process` が保持していなければ `Refused(NotHeld)` (ここまでを範囲の中身より先に確かめる) @test(a_foreign_id_is_refused_in_every_position)。範囲に隙間があれば `Refused(NotMapped)`、予約だけの部分があれば `Refused(NotBacked)`、書き込み時の複製でない部分か権限の違う部分があれば `Refused(NotCopyOnWrite)`、範囲が既に `backing` を見せていれば `Refused(SameBacking)`。実体の中の位置が揃っていなければ `Refused(Misaligned)`、実体を超えれば `Refused(BeyondBacking)`。マッピングの数・実体の参照・世代が尽きれば `Exhausted(..)` @test(privatizing_refuses_what_is_not_copy_on_write_without_changing_state) @test(limits_are_refusals)
+    /// - 後: 範囲は `backing` の `offset` から先を書ける権限で見せる一つのマッピングになり、範囲の外は元のまま残る。対応づけのバイト数は変わらない。世代が一つ進んで返り、実行中の古い世代に中断を求める @test(privatizing_replaces_exactly_the_range_and_keeps_the_rest) @test(privatizing_stops_running_threads_and_holds_the_old_backing)
+    /// - 変える: self.processes, self.backings, self.backing_bytes, self.threads, self.ready, self.effects
+    /// - 失敗: 何も変えない @test(every_property_holds_for_any_operation_sequence) @test(privatizing_refuses_what_is_not_copy_on_write_without_changing_state)
+    /// - 順序: 外れた実体は、古い世代の実行が全て止まるまで解放しない @tla(MemBarrier:NoFreeInUse) @test(privatizing_stops_running_threads_and_holds_the_old_backing)
+    /// - 不変: マッピングは揃い、重ならない。古い世代の実行が残る間はそのプロセスへ貸さない @inv(MEM-2) @inv(MEM-3) @inv(MEM-1) @tla(Mappings:NoGrowthPastQuota) @verus(removing_keeps_the_order) @verus(splitting_keeps_the_order) @verus(inserting_into_a_gap_keeps_the_order)
+    pub fn privatize(&mut self, process: ProcessId, range: GuestRange, backing: BackingId, offset: BackingOffset) -> Result<MapGen, Error> {
+        let (PrivatizePlan { start, last, first, prot, .. }, generation) = self.prepared_privatize(process, range, backing, offset)?;
+        // 確定。差し替えた範囲を古い実体で見ている実行を、先に数えて中断を要求する。
+        let hold_old = self.reduce(process)?;
+        let place = self.cut(process, start, last, first, hold_old)?;
+        let owner = self.processes.get_mut(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
+        owner.space.maps.insert_within(place, Mapping { start, last, prot, source: MapSource::Backing { backing, offset } }, Invariant::MemLayout)?;
+        owner.space.generation = generation;
+        one_map_more(&mut self.backings, backing, prot)?;
+        Ok(MapGen(generation))
+    }
+
     /// 範囲の先頭から連続してアクセスできる実体の区間を引く。基準の経路。
     ///
     /// 外側の失敗は kome の呼び出しの失敗、内側の失敗はゲストのアクセスの失敗である。
@@ -938,7 +1138,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 拒む: `process` が無ければ `Stale`/`Foreign`
-    /// - 後: 先頭を含むマッピングが無ければ `Unmapped`、予約だけなら `Reserved`、権限が無ければ `Denied`。そうでなければ先頭から同じマッピングの中で続く実体の区間 @test(translate_follows_mappings_and_reports_the_first_fault) @test(every_protection_allows_exactly_its_own_accesses) @verus(containing)
+    /// - 後: 先頭を含むマッピングが無ければ `Unmapped`、予約だけなら `Reserved`、見張りがあれば `Guarded`、書き込み時の複製へ書くなら `CopyOnWrite`、他に権限が無ければ `Denied`。そうでなければ先頭から同じマッピングの中で続く実体の区間 @test(translate_follows_mappings_and_reports_the_first_fault) @test(every_protection_allows_exactly_its_own_accesses) @verus(containing)
     /// - 順序: なし
     pub fn translate(
         &self,
@@ -951,8 +1151,8 @@ impl Kernel {
         let fault = |kind| Ok(Err(MemFault { addr, kind }));
         let Some(mapping) = space.at(addr.get()) else { return fault(MemFaultKind::Unmapped) };
         let MapSource::Backing { backing, offset } = mapping.source else { return fault(MemFaultKind::Reserved) };
-        if !mapping.prot.allows(access) {
-            return fault(MemFaultKind::Denied);
+        if let Some(kind) = fault_of(mapping.prot, access) {
+            return fault(kind);
         }
         let broken = Error::Broken(Invariant::MemLayout);
         let skipped = addr.get().checked_sub(mapping.start).ok_or(broken)?;
@@ -963,7 +1163,7 @@ impl Kernel {
     }
 
     /// 速い経路が一つの頁を埋めるための、一度の引き当て。アドレス空間の世代と、`addr` を含むマッピングを
-    /// 返す。マッピングは [`Kernel::translate`] と同じ判定 (無い、予約だけ、権限が無い) を通ったもの
+    /// 返す。マッピングは [`Kernel::translate`] と同じ判定 (無い、予約だけ、見張り、書き込み時の複製、権限が無い) を通ったもの
     /// である。プロセスを一度だけ引き、マッピングを一度だけ探す (埋めるたびに通る道なので)。
     ///
     /// # 契約
@@ -978,8 +1178,8 @@ impl Kernel {
         if let MapSource::Reserved = mapping.source {
             return fault(MemFaultKind::Reserved);
         }
-        if !mapping.prot.allows(access) {
-            return fault(MemFaultKind::Denied);
+        if let Some(kind) = fault_of(mapping.prot, access) {
+            return fault(kind);
         }
         let range = GuestRange::spanning(GuestAddr::new(mapping.start), GuestAddr::new(mapping.last)).ok_or(Error::Broken(Invariant::MemLayout))?;
         Ok((generation, Ok(MappingInfo { range, prot: mapping.prot, source: mapping.source })))
@@ -1038,7 +1238,7 @@ impl Kernel {
         for (process, entry) in self.processes.iter() {
             for mapping in entry.space.maps.iter() {
                 let MapSource::Backing { backing: shown, offset: shown_from } = mapping.source else { continue };
-                if shown != backing || !mapping.prot.allows(Access::Execute) {
+                if shown != backing || !mapping.prot.shows_code() {
                     continue;
                 }
                 let size = mapping.last.checked_sub(mapping.start).ok_or(Error::Broken(Invariant::MemLayout))?;

@@ -53,7 +53,14 @@ crates/kome/src/addr.rs#PageSize::bytes	flux	spec
 crates/kome/src/addr.rs#PageSize::divides	kani	page_size_divides_is_remainder_zero
 crates/kome/src/addr.rs#PageSize::new	kani	a_code_page_is_the_one_granule_that_holds_the_byte
 crates/kome/src/addr.rs#Prot::allows	tla	Mappings
+crates/kome/src/addr.rs#Prot::copied	kani	protection_modifiers_follow_their_rules
+crates/kome/src/addr.rs#Prot::copy_on_write	kani	protection_modifiers_follow_their_rules
 crates/kome/src/addr.rs#Prot::covers	flux	spec
+crates/kome/src/addr.rs#Prot::guarded	kani	protection_modifiers_follow_their_rules
+crates/kome/src/addr.rs#Prot::is_copy_on_write	kani	protection_modifiers_follow_their_rules
+crates/kome/src/addr.rs#Prot::is_guarded	kani	protection_modifiers_follow_their_rules
+crates/kome/src/addr.rs#Prot::shows_code	kani	protection_modifiers_follow_their_rules
+crates/kome/src/addr.rs#Prot::unguarded	kani	protection_modifiers_follow_their_rules
 crates/kome/src/addr.rs#Prot::with	flux	spec
 crates/kome/src/addr.rs#Prot::with_if	kani	builders_keep_what_they_were_given
 crates/kome/src/audit.rs#Kernel::audit	lean	the_lean_model_of_the_table_moves_like_the_kernel
@@ -69,6 +76,7 @@ crates/kome/src/backend.rs#guest_read	lean	the_lean_model_of_the_table_moves_lik
 crates/kome/src/backend.rs#guest_write	lean	the_lean_model_of_the_table_moves_like_the_kernel
 crates/kome/src/backend.rs#guest_write_watched	lean	the_lean_model_of_the_table_moves_like_the_kernel
 crates/kome/src/backend.rs#map_observed	lean	the_lean_model_of_the_table_moves_like_the_kernel
+crates/kome/src/backend.rs#privatize_observed	tla	Mappings
 crates/kome/src/backend.rs#protect_observed	lean	the_lean_model_of_the_table_moves_like_the_kernel
 crates/kome/src/backend.rs#unmap_observed	lean	the_lean_model_of_the_table_moves_like_the_kernel
 crates/kome/src/due.rs	tla	ChannelWait
@@ -202,6 +210,7 @@ crates/kome/src/kernel.rs#Snapshot::restore	tla	ChannelWait
 crates/kome/src/lookup.rs	verus	containing
 crates/kome/src/mem.rs#Kernel::backing_holds	tla	Mappings
 crates/kome/src/mem.rs#Kernel::backing_len	tla	Mappings
+crates/kome/src/mem.rs#Kernel::prepare_privatize	tla	Mappings
 crates/kome/src/mem.rs#Kernel::create_backing	tla	Mappings
 crates/kome/src/mem.rs#Kernel::executable_views	tla	Mappings
 crates/kome/src/mem.rs#Kernel::find_free	tla	Mappings
@@ -211,6 +220,7 @@ crates/kome/src/mem.rs#Kernel::mapped_bytes	tla	Mappings
 crates/kome/src/mem.rs#Kernel::mapping_at	tla	MemBarrier
 crates/kome/src/mem.rs#Kernel::mapping_count	lean	the_lean_model_of_the_table_moves_like_the_kernel
 crates/kome/src/mem.rs#Kernel::next_mapping	tla	Mappings
+crates/kome/src/mem.rs#Kernel::privatize	tla	Mappings
 crates/kome/src/mem.rs#Kernel::protect	tla	Mappings
 crates/kome/src/mem.rs#Kernel::release_backing	tla	MemBarrier
 crates/kome/src/mem.rs#Kernel::retain_backing	lean	the_lean_model_of_the_table_moves_like_the_kernel

@@ -164,14 +164,24 @@ const fn fault_word(kind: MemFaultKind) -> &'static str {
         MemFaultKind::Unmapped => "Unmapped",
         MemFaultKind::Reserved => "Reserved",
         MemFaultKind::Denied => "Denied",
+        MemFaultKind::Guarded => "Guarded",
+        MemFaultKind::CopyOnWrite => "CopyOnWrite",
     }
 }
 
 /// # 契約
-/// - 後: 読み、書き、実行の順に、許せば `r` `w` `x`、許さなければ `-` の 3 文字 @test(every_operation_is_recorded_and_replayed)
+/// - 後: 見張りを外した権限が読み、書き、実行の順に、許せば `r` `w` `x`、許さなければ `-` の 3 文字。書き込み時の複製なら `c`、見張りがあれば `g` をこの順に続ける @test(every_operation_is_recorded_and_replayed)
 fn prot_word(prot: Prot) -> String {
-    let flag = |access, letter| if prot.allows(access) { letter } else { '-' };
-    [flag(kome::Access::Read, 'r'), flag(kome::Access::Write, 'w'), flag(kome::Access::Execute, 'x')].iter().collect()
+    let open = prot.unguarded();
+    let flag = |access, letter| if open.allows(access) { letter } else { '-' };
+    let mut word: String = [flag(kome::Access::Read, 'r'), flag(kome::Access::Write, 'w'), flag(kome::Access::Execute, 'x')].iter().collect();
+    if prot.is_copy_on_write() {
+        word.push('c');
+    }
+    if prot.is_guarded() {
+        word.push('g');
+    }
+    word
 }
 
 /// # 契約
@@ -219,6 +229,15 @@ fn parcel_words(tables: &Tables, parcel: Option<Parcel>) -> Option<String> {
 /// - 後: 物の番号の語。無ければ `-` @test(every_operation_is_recorded_and_replayed)
 fn optional(tables: &Tables, held: Option<ObjectId>) -> Option<String> {
     held.map_or_else(|| Some("-".to_owned()), |held| object(tables, held))
+}
+
+/// 書き込み時の複製の差し替え (`Privatize` と `PreparePrivatize`) の行: 操作の語、プロセス、範囲、実体、位置。
+///
+/// # 契約
+/// - 拒む: プロセスか実体に番号が無ければ `None`
+/// - 後: `privatize_args` が同じ値に読み戻す行 @test(every_operation_is_recorded_and_replayed)
+fn privatize_words(tables: &Tables, word: &str, owner: kome::ProcessId, range: GuestRange, to: kome::BackingId, offset: BackingOffset) -> Option<String> {
+    Some(format!("{word} {} {} {} {}", named('p', &tables.processes, owner)?, range_words(range), named('b', &tables.backings, to)?, offset.get()))
 }
 
 /// 入力の行の内容 (先頭の印を除く)。この実行インスタンスが返していない ID か実行権を含めば `None`。
@@ -320,6 +339,8 @@ pub(crate) fn write_input(tables: &Tables, input: &Input<'_>) -> Option<String> 
         Input::Protect(owner, range, prot) => {
             format!("Protect {} {} {}", process(*owner)?, range_words(*range), prot_word(*prot))
         }
+        Input::Privatize(owner, range, to, offset) => privatize_words(tables, "Privatize", *owner, *range, *to, *offset)?,
+        Input::PreparePrivatize(owner, range, to, offset) => privatize_words(tables, "PreparePrivatize", *owner, *range, *to, *offset)?,
         Input::CreateChannel(owner, spec) => match spec.framing() {
             Framing::Messages { count, max_len } => {
                 format!("CreateChannel {} Messages {count} {max_len}", process(*owner)?)
@@ -437,10 +458,20 @@ impl<'a> Words<'a> {
             Some(b'-') => Ok(false),
             Some(_) | None => Err(format!("権限ではない: {word}")),
         };
-        if word.len() != 3 {
+        let base = Prot::NONE.with_if(Access::Read, flag(0, b'r')?).with_if(Access::Write, flag(1, b'w')?).with_if(Access::Execute, flag(2, b'x')?);
+        // 修飾は `c`、`g` の順に、それぞれ高々一度。書き込みを許す権限は複製を持たない (prot_word が書かない)。
+        let (copy, guard) = match word.as_bytes().get(3..) {
+            Some(b"") => (false, false),
+            Some(b"c") => (true, false),
+            Some(b"g") => (false, true),
+            Some(b"cg") => (true, true),
+            Some(_) | None => return Err(format!("権限ではない: {word}")),
+        };
+        if copy && base.allows(Access::Write) {
             return Err(format!("権限ではない: {word}"));
         }
-        Ok(Prot::NONE.with_if(Access::Read, flag(0, b'r')?).with_if(Access::Write, flag(1, b'w')?).with_if(Access::Execute, flag(2, b'x')?))
+        let base = if copy { base.copy_on_write() } else { base };
+        Ok(if guard { base.guarded() } else { base })
     }
 
     /// # 契約
@@ -474,6 +505,8 @@ impl<'a> Words<'a> {
                     "Unmapped" => MemFaultKind::Unmapped,
                     "Reserved" => MemFaultKind::Reserved,
                     "Denied" => MemFaultKind::Denied,
+                    "Guarded" => MemFaultKind::Guarded,
+                    "CopyOnWrite" => MemFaultKind::CopyOnWrite,
                     other => return Err(unknown("メモリの失敗", other)),
                 };
                 Stop::Fault(MemFault::new(addr, kind))
@@ -529,6 +562,17 @@ fn unknown(what: &str, word: &str) -> String {
 
 /// 適用した結果と、受信したバイト列。
 type Applied = (Result<Reply, Error>, Option<Vec<u8>>);
+
+/// 書き込み時の複製の差し替えの行の残り (プロセス、範囲、実体、位置) を読み、行を読み終える。
+///
+/// # 契約
+/// - 拒む: 語が読めないか、表に無い番号か、語が余れば、その理由 @test(any_damage_to_the_text_stops_the_replay)
+/// - 後: `privatize_words` が書いた値 @test(every_operation_is_recorded_and_replayed)
+fn privatize_args(mut w: Words<'_>, tables: &Tables) -> Result<(kome::ProcessId, GuestRange, kome::BackingId, BackingOffset), String> {
+    let parsed = (w.named('p', &tables.processes)?, w.range()?, w.named('b', &tables.backings)?, BackingOffset::new(w.number()?));
+    w.end()?;
+    Ok(parsed)
+}
 
 /// 入力の行の内容を読んで適用する。実行権は、貸した返答の番号の位置から取り出して使う。
 ///
@@ -824,6 +868,14 @@ pub(crate) fn apply_input(
             let input = Input::Protect(w.named('p', &tables.processes)?, w.range()?, w.prot()?);
             w.end()?;
             kernel.apply(input)
+        }
+        "Privatize" => {
+            let (owner, range, to, offset) = privatize_args(w, tables)?;
+            kernel.apply(Input::Privatize(owner, range, to, offset))
+        }
+        "PreparePrivatize" => {
+            let (owner, range, to, offset) = privatize_args(w, tables)?;
+            kernel.apply(Input::PreparePrivatize(owner, range, to, offset))
         }
         "CreateChannel" => {
             let process = w.named('p', &tables.processes)?;
