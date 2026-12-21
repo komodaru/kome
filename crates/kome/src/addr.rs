@@ -376,6 +376,18 @@ impl Prot {
         Prot { guard: false, ..self }
     }
 
+    /// 変換済みのコードを持ちうる写しか。見張りの有無によらず、実行の許可を持つときに真。
+    /// 見張りは一度きりで外れ、外れた後は同じ中身を実行できるので、見張りのある写しのコードも
+    /// 別名からの書き込みで捨てさせる。
+    ///
+    /// # 契約
+    /// - 後: 実行の許可を持つときちょうど真 @flux @kani(protection_modifiers_follow_their_rules)
+    #[must_use]
+    #[cfg_attr(flux, flux::spec(fn(Prot[@p]) -> bool[p.execute]))]
+    pub const fn shows_code(self) -> bool {
+        self.execute
+    }
+
     /// 見張りがあるか。
     ///
     /// # 契約

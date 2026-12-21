@@ -151,6 +151,8 @@ Host が守ること:
   (Windows の `PAGE_GUARD` のように一度だけ知らせる見張りは、ホストがこの失敗を受けて印を下ろす)。
   印を下ろすのは許可を足す変更なので実行を止めず、印を付けるのは全てのアクセスを外す変更なので止める
   (`Prot::covers` は見張りのある権限を「何も許さない」として比べる)。
+  実行の許可を持つ見張りの写しは、印が外れれば同じ中身を実行できるので、実体ごとの実行できる写しの数にも
+  `Kernel::executable_views` にも入る (`Prot::shows_code`)。別名からの書き込みは、見張りのある写しのコードも捨てさせる。
 - **書き込み時の複製** (`Prot::copy_on_write`): 書き込みの許可を下ろし、書き込みを
   `MemFaultKind::CopyOnWrite` で止める。読み出しと実行は許可どおりに通る。複製の印と書き込みの許可は
   同時に立たない (`Prot::with(Access::Write)` は印を下ろす。Kani の証明 `protection_modifiers_follow_their_rules`)。

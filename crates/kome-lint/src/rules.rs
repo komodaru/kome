@@ -145,7 +145,7 @@ const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
 /// 書き換えるメソッド (`&mut self`) の全てを Kani の集合に入れる型。席の勘定と Effect のキュー (台帳 FX-1)。
 const KANI_OWNERS: [&str; 2] = ["Seats", "Effects"];
 /// Kani の集合の大きさの下限。集合から関数を外すには、この値を下げる変更が要る (黙って外せない)。
-const KANI_SET_FLOOR: usize = 67;
+const KANI_SET_FLOOR: usize = 68;
 const WORDS: &str = "crates/kome-lint/src/escape-words.txt";
 
 /// すべての規則。
@@ -911,6 +911,7 @@ pub const RULES: &[Rule] = &[
         keeps: &[
             Keep { path: MEM_RS, needle: "        if self.backings.find(backing, &self.lineage)?.executable == 0 {\n            return Ok(());\n        }", why: "実行できる写しの無い実体では、全てのプロセスのマッピングを見ない", broken: "        self.backings.find(backing, &self.lineage)?;" },
             Keep { path: AUDIT_RS, needle: "ensure(u64::from(backing.executable) == executable, Invariant::MemBackingAlive,", why: "監査が、実行できる写しの数をマッピングから数え直す", broken: "ensure(true, Invariant::MemBackingAlive," },
+            Keep { path: MEM_RS, needle: "                if shown != backing || !mapping.prot.shows_code() {", why: "コードを持ちうる写しは見張りの有無によらず実行の許可だけで決まり、マッピングごとに一つの印だけを見る", broken: "                if shown != backing || !mapping.prot.allows(Access::Execute) {" },
             Keep { path: TESTS_RS, needle: "fn a_backing_counts_the_mappings_that_may_run_it() {", why: "分割・まとめ・権限の変更・外す・終了で、実行できる写しの数が合う", broken: "fn backing_counts() {" },
         ],
         breaks: &[

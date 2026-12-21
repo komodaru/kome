@@ -947,6 +947,7 @@ fn protection_modifiers_follow_their_rules() {
     assert!(p.guarded().is_guarded() && !p.unguarded().is_guarded());
     assert!(p.guarded().unguarded() == open && p.unguarded().guarded() == p.guarded());
     assert!(p.guarded().is_copy_on_write() == p.is_copy_on_write());
+    assert!(p.shows_code() == open.allows(Access::Execute) && p.guarded().shows_code() == p.shows_code());
     let copy = p.copy_on_write();
     assert!(copy.is_copy_on_write() && copy.is_guarded() == p.is_guarded() && !copy.unguarded().allows(Access::Write));
     let copied = p.copied();

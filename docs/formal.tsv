@@ -59,6 +59,7 @@ crates/kome/src/addr.rs#Prot::covers	flux	spec
 crates/kome/src/addr.rs#Prot::guarded	kani	protection_modifiers_follow_their_rules
 crates/kome/src/addr.rs#Prot::is_copy_on_write	kani	protection_modifiers_follow_their_rules
 crates/kome/src/addr.rs#Prot::is_guarded	kani	protection_modifiers_follow_their_rules
+crates/kome/src/addr.rs#Prot::shows_code	kani	protection_modifiers_follow_their_rules
 crates/kome/src/addr.rs#Prot::unguarded	kani	protection_modifiers_follow_their_rules
 crates/kome/src/addr.rs#Prot::with	flux	spec
 crates/kome/src/addr.rs#Prot::with_if	kani	builders_keep_what_they_were_given

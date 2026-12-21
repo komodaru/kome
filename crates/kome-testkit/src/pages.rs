@@ -255,10 +255,11 @@ impl Pages {
         }
     }
 
-    /// 実体 `backing` の `offset` のバイトを、実行できる権限で見せているアドレスの全て。
+    /// 実体 `backing` の `offset` のバイトを、実行の許可で見せているアドレスの全て。見張りのある頁も、
+    /// 見張りが外れれば同じ中身を実行できるので含む。
     pub fn executes(&self, backing: BackingId, offset: u64, page_size: u64) -> impl Iterator<Item = u64> + '_ {
         self.pages.iter().filter_map(move |(page, shown)| match shown {
-            Page::Backed { backing: mine, offset: first, prot } if *mine == backing && prot.permits(Touch::Execute) => {
+            Page::Backed { backing: mine, offset: first, prot } if *mine == backing && prot.execute => {
                 let within = offset.checked_sub(*first).filter(|within| *within < page_size)?;
                 page.checked_mul(page_size)?.checked_add(within)
             }

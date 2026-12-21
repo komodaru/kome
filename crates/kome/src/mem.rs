@@ -512,7 +512,7 @@ fn window(entry: &Backing, page: PageSize, offset: BackingOffset, start: u64, la
 fn one_map_less(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId, prot: Prot) -> Result<(), Error> {
     let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     let maps = entry.maps.checked_sub(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-    let executable = entry.executable.checked_sub(u32::from(prot.allows(Access::Execute))).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    let executable = entry.executable.checked_sub(u32::from(prot.shows_code())).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     entry.maps = maps;
     entry.executable = executable;
     Ok(())
@@ -529,7 +529,7 @@ fn one_map_less(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backin
 fn one_map_more(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId, prot: Prot) -> Result<(), Error> {
     let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     let maps = entry.maps.checked_add(1).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-    let executable = entry.executable.checked_add(u32::from(prot.allows(Access::Execute))).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+    let executable = entry.executable.checked_add(u32::from(prot.shows_code())).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
     entry.maps = maps;
     entry.executable = executable;
     Ok(())
@@ -544,7 +544,7 @@ fn one_map_more(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backin
 /// - 失敗: 何も変えない
 fn one_map_reprotected(backings: &mut crate::id::Arena<crate::id::kind::Backing, Backing>, backing: BackingId, old: Prot, new: Prot) -> Result<(), Error> {
     let entry = backings.get_mut(backing).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
-    entry.executable = match (old.allows(Access::Execute), new.allows(Access::Execute)) {
+    entry.executable = match (old.shows_code(), new.shows_code()) {
         (false, true) => entry.executable.checked_add(1),
         (true, false) => entry.executable.checked_sub(1),
         (true, true) | (false, false) => Some(entry.executable),
@@ -1238,7 +1238,7 @@ impl Kernel {
         for (process, entry) in self.processes.iter() {
             for mapping in entry.space.maps.iter() {
                 let MapSource::Backing { backing: shown, offset: shown_from } = mapping.source else { continue };
-                if shown != backing || !mapping.prot.allows(Access::Execute) {
+                if shown != backing || !mapping.prot.shows_code() {
                     continue;
                 }
                 let size = mapping.last.checked_sub(mapping.start).ok_or(Error::Broken(Invariant::MemLayout))?;

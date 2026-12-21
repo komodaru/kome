@@ -5665,6 +5665,12 @@ fn a_backing_counts_the_mappings_that_may_run_it() {
     assert_eq!(executable(&k), 1);
     assert_eq!(k.executable_views(b, BackingOffset::new(0), 4 * PAGE, |_, _| seen += 1), Ok(()));
     assert_eq!(seen, 1);
+    // 見張りを付けても実行の許可は残り、見張りが外れれば同じ中身を実行できるので、数も見せ方も変わらない。
+    ok!(k, k.protect(q, range(0x8000, PAGE), Prot::READ_EXECUTE.guarded()));
+    assert_eq!(executable(&k), 1);
+    assert_eq!(k.executable_views(b, BackingOffset::new(0), 4 * PAGE, |_, _| seen += 1), Ok(()));
+    assert_eq!(seen, 2);
+    k.audit().unwrap();
     ok!(k, k.exit_process(q, ExitCode::new(0)));
     let _ = drain(&mut k);
     assert_eq!(executable(&k), 0);
