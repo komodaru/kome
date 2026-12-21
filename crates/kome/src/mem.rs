@@ -344,16 +344,36 @@ pub enum MemFaultKind {
 /// - 拒む: なし
 /// - 後: 許すなら `None`。見張りの下の権限が許さず、書き込み時の複製への書き込みでもなければ `Denied`。そうでなく見張りがあれば `Guarded`、なければ書き込み時の複製への書き込みなので `CopyOnWrite` @test(every_protection_allows_exactly_its_own_accesses) @kani(a_fault_kind_follows_the_protection)
 pub(crate) const fn fault_of(prot: Prot, access: Access) -> Option<MemFaultKind> {
-    let copying = prot.is_copy_on_write() && matches!(access, Access::Write);
-    if prot.allows(access) {
+    // 見張りの下で許す触れ方 (書き込み時の複製への書き込みを含む) は、見張りが先に止める。
+    if prot.is_guarded() {
+        if reaches_behind_guard(prot, access) { Some(MemFaultKind::Guarded) } else { Some(MemFaultKind::Denied) }
+    } else if prot.allows(access) {
         None
-    } else if !copying && !prot.unguarded().allows(access) {
-        Some(MemFaultKind::Denied)
-    } else if prot.is_guarded() {
-        Some(MemFaultKind::Guarded)
-    } else {
+    } else if copies(prot, access) {
         Some(MemFaultKind::CopyOnWrite)
+    } else {
+        Some(MemFaultKind::Denied)
     }
+}
+
+/// 見張りの下の権限か書き込み時の複製が `access` を許すか (許すなら見張りが止め、許さなければ権限なし)。
+/// 見張りの無い頁の多い引き当てを速く保つため、別の冷えた関数に置く。
+///
+/// # 契約
+/// - 拒む: なし
+/// - 後: 見張りを除いた権限が許すか、書き込み時の複製への書き込みなら真 @test(guarded_and_copy_on_write_pages_fault_with_their_own_kinds)
+#[cold]
+const fn reaches_behind_guard(prot: Prot, access: Access) -> bool {
+    prot.unguarded().allows(access) || copies(prot, access)
+}
+
+/// 書き込み時の複製の頁への書き込みか。
+///
+/// # 契約
+/// - 拒む: なし
+/// - 後: `prot` が書き込み時の複製で `access` が書き込みなら真 @test(guarded_and_copy_on_write_pages_fault_with_their_own_kinds)
+const fn copies(prot: Prot, access: Access) -> bool {
+    prot.is_copy_on_write() && matches!(access, Access::Write)
 }
 
 plain_try_clone!(Mapping, Backing);
