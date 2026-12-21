@@ -146,7 +146,9 @@ Host が守ること:
 
 権限 (`Prot`) は、読み・書き・実行の許可のほかに二つの印を持つ。
 
-- **見張り** (`Prot::guarded`): どのアクセスも、権限の判定より先に `MemFaultKind::Guarded` で止める。
+- **見張り** (`Prot::guarded`): 見張りの下の権限が許すアクセス (書き込み時の複製なら書き込みも) を
+  `MemFaultKind::Guarded` で止める。下の権限が許さないアクセスは `Denied` で、見張りは残る
+  (Windows の PAGE_GUARD を測った結果。sake の guest/guard.golden の write.page2)。
   許可は印の下に残り、ホストが `protect(.., prot.unguarded())` で印を下ろすと元の許可に戻る
   (Windows の `PAGE_GUARD` のように一度だけ知らせる見張りは、ホストがこの失敗を受けて印を下ろす)。
   印を下ろすのは許可を足す変更なので実行を止めず、印を付けるのは全てのアクセスを外す変更なので止める

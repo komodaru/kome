@@ -242,14 +242,16 @@ impl Pages {
             None => Expect::Unmapped,
             Some(Page::Reserved) => Expect::Reserved,
             Some(Page::Backed { backing, offset, prot }) => {
-                if prot.guard {
-                    Expect::Guarded
-                } else if prot.permits(touch) {
+                let copying = prot.copy && touch == Touch::Write;
+                let open = Perm { guard: false, ..*prot };
+                if prot.permits(touch) {
                     Expect::Reaches(*backing, offset.saturating_add(within))
-                } else if prot.copy && touch == Touch::Write {
-                    Expect::CopyOnWrite
-                } else {
+                } else if !copying && !open.permits(touch) {
                     Expect::Denied
+                } else if prot.guard {
+                    Expect::Guarded
+                } else {
+                    Expect::CopyOnWrite
                 }
             }
         }

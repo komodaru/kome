@@ -329,7 +329,9 @@ pub enum MemFaultKind {
     Reserved,
     /// 権限が無い。
     Denied,
-    /// 見張りのある頁に触れた ([`Prot::guarded`])。アクセスの種類によらず、権限の判定より先に来る。
+    /// 見張りのある頁に、見張りの下の権限が許す (書き込み時の複製なら書き込みも含む) アクセスで触れた
+    /// ([`Prot::guarded`])。下の権限が許さないアクセスは `Denied` で、見張りは残る (Windows の PAGE_GUARD と
+    /// 同じ。sake の guest/guard.golden の write.page2)。
     Guarded,
     /// 書き込み時の複製の頁へ書こうとした ([`Prot::copy_on_write`])。
     CopyOnWrite,
@@ -340,16 +342,17 @@ pub enum MemFaultKind {
 ///
 /// # 契約
 /// - 拒む: なし
-/// - 後: 見張りがあれば `Guarded`。そうでなく許すなら `None`。書き込み時の複製への書き込みなら `CopyOnWrite`、他は `Denied` @test(every_protection_allows_exactly_its_own_accesses) @kani(a_fault_kind_follows_the_protection)
+/// - 後: 許すなら `None`。見張りの下の権限が許さず、書き込み時の複製への書き込みでもなければ `Denied`。そうでなく見張りがあれば `Guarded`、なければ書き込み時の複製への書き込みなので `CopyOnWrite` @test(every_protection_allows_exactly_its_own_accesses) @kani(a_fault_kind_follows_the_protection)
 pub(crate) const fn fault_of(prot: Prot, access: Access) -> Option<MemFaultKind> {
-    if prot.is_guarded() {
-        Some(MemFaultKind::Guarded)
-    } else if prot.allows(access) {
+    let copying = prot.is_copy_on_write() && matches!(access, Access::Write);
+    if prot.allows(access) {
         None
-    } else if prot.is_copy_on_write() && matches!(access, Access::Write) {
-        Some(MemFaultKind::CopyOnWrite)
-    } else {
+    } else if !copying && !prot.unguarded().allows(access) {
         Some(MemFaultKind::Denied)
+    } else if prot.is_guarded() {
+        Some(MemFaultKind::Guarded)
+    } else {
+        Some(MemFaultKind::CopyOnWrite)
     }
 }
 
@@ -1138,7 +1141,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 拒む: `process` が無ければ `Stale`/`Foreign`
-    /// - 後: 先頭を含むマッピングが無ければ `Unmapped`、予約だけなら `Reserved`、見張りがあれば `Guarded`、書き込み時の複製へ書くなら `CopyOnWrite`、他に権限が無ければ `Denied`。そうでなければ先頭から同じマッピングの中で続く実体の区間 @test(translate_follows_mappings_and_reports_the_first_fault) @test(every_protection_allows_exactly_its_own_accesses) @verus(containing)
+    /// - 後: 先頭を含むマッピングが無ければ `Unmapped`、予約だけなら `Reserved`、見張りの下の権限が許さなければ `Denied`、許して見張りがあれば `Guarded`、書き込み時の複製へ書くなら `CopyOnWrite`。そうでなければ先頭から同じマッピングの中で続く実体の区間 @test(translate_follows_mappings_and_reports_the_first_fault) @test(every_protection_allows_exactly_its_own_accesses) @verus(containing)
     /// - 順序: なし
     pub fn translate(
         &self,
