@@ -972,15 +972,18 @@ fn protection_modifiers_follow_their_rules() {
     assert!(p.covers(q) == covered);
 }
 
-/// 失敗の種類は権限だけで決まる: 見張りが最初、次に許すかどうか、書き込み時の複製への書き込みは複製の失敗。
+/// 失敗の種類は権限だけで決まる: 見張りの下の権限 (書き込み時の複製の書き込みを含む) が許さなければ権限なし、
+/// 許して見張りがあれば見張り、見張りが無ければ書き込み時の複製への書き込みは複製の失敗。
 #[kani::proof]
 fn a_fault_kind_follows_the_protection() {
     let prot = any_prot();
     for access in [Access::Read, Access::Write, Access::Execute] {
         let kind = fault_of(prot, access);
         assert!(kind.is_none() == prot.allows(access));
-        assert!((kind == Some(MemFaultKind::Guarded)) == prot.is_guarded());
-        let copying = !prot.is_guarded() && prot.is_copy_on_write() && matches!(access, Access::Write);
-        assert!((kind == Some(MemFaultKind::CopyOnWrite)) == copying);
+        let copying = prot.is_copy_on_write() && matches!(access, Access::Write);
+        let reachable = prot.unguarded().allows(access) || copying;
+        assert!((kind == Some(MemFaultKind::Denied)) == !reachable);
+        assert!((kind == Some(MemFaultKind::Guarded)) == (reachable && prot.is_guarded()));
+        assert!((kind == Some(MemFaultKind::CopyOnWrite)) == (!prot.is_guarded() && copying));
     }
 }

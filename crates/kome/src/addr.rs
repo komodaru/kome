@@ -263,7 +263,7 @@ pub enum Access {
 ///
 /// 読み・書き・実行の三つの許可に、二つの修飾が付く。
 ///
-/// - **見張り** ([`Prot::guarded`]): どのアクセスも許さず、[`crate::MemFaultKind::Guarded`] で失敗させる。
+/// - **見張り** ([`Prot::guarded`]): どのアクセスも許さない。見張りの下の権限が許すアクセスは [`crate::MemFaultKind::Guarded`]、許さないアクセスは [`crate::MemFaultKind::Denied`] で失敗させる。
 ///   一度だけの見張り (Windows の `PAGE_GUARD`) は、失敗を受けた Personality が [`Prot::unguarded`] で
 ///   外す (`Kernel::protect`)。
 /// - **書き込み時の複製** ([`Prot::copy_on_write`]): 書き込みを許さず、[`crate::MemFaultKind::CopyOnWrite`]

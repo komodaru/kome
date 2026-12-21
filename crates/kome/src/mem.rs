@@ -329,7 +329,9 @@ pub enum MemFaultKind {
     Reserved,
     /// 権限が無い。
     Denied,
-    /// 見張りのある頁に触れた ([`Prot::guarded`])。アクセスの種類によらず、権限の判定より先に来る。
+    /// 見張りのある頁に、見張りの下の権限が許す (書き込み時の複製なら書き込みも含む) アクセスで触れた
+    /// ([`Prot::guarded`])。下の権限が許さないアクセスは `Denied` で、見張りは残る (Windows の PAGE_GUARD と
+    /// 同じ。sake の guest/guard.golden の write.page2)。
     Guarded,
     /// 書き込み時の複製の頁へ書こうとした ([`Prot::copy_on_write`])。
     CopyOnWrite,
@@ -340,17 +342,38 @@ pub enum MemFaultKind {
 ///
 /// # 契約
 /// - 拒む: なし
-/// - 後: 見張りがあれば `Guarded`。そうでなく許すなら `None`。書き込み時の複製への書き込みなら `CopyOnWrite`、他は `Denied` @test(every_protection_allows_exactly_its_own_accesses) @kani(a_fault_kind_follows_the_protection)
+/// - 後: 許すなら `None`。見張りの下の権限が許さず、書き込み時の複製への書き込みでもなければ `Denied`。そうでなく見張りがあれば `Guarded`、なければ書き込み時の複製への書き込みなので `CopyOnWrite` @test(every_protection_allows_exactly_its_own_accesses) @kani(a_fault_kind_follows_the_protection)
 pub(crate) const fn fault_of(prot: Prot, access: Access) -> Option<MemFaultKind> {
+    // 見張りの下で許す触れ方 (書き込み時の複製への書き込みを含む) は、見張りが先に止める。
     if prot.is_guarded() {
-        Some(MemFaultKind::Guarded)
+        if reaches_behind_guard(prot, access) { Some(MemFaultKind::Guarded) } else { Some(MemFaultKind::Denied) }
     } else if prot.allows(access) {
         None
-    } else if prot.is_copy_on_write() && matches!(access, Access::Write) {
+    } else if copies(prot, access) {
         Some(MemFaultKind::CopyOnWrite)
     } else {
         Some(MemFaultKind::Denied)
     }
+}
+
+/// 見張りの下の権限か書き込み時の複製が `access` を許すか (許すなら見張りが止め、許さなければ権限なし)。
+/// 見張りの無い頁の多い引き当てを速く保つため、別の冷えた関数に置く。
+///
+/// # 契約
+/// - 拒む: なし
+/// - 後: 見張りを除いた権限が許すか、書き込み時の複製への書き込みなら真 @test(guarded_and_copy_on_write_pages_fault_with_their_own_kinds)
+#[cold]
+const fn reaches_behind_guard(prot: Prot, access: Access) -> bool {
+    prot.unguarded().allows(access) || copies(prot, access)
+}
+
+/// 書き込み時の複製の頁への書き込みか。
+///
+/// # 契約
+/// - 拒む: なし
+/// - 後: `prot` が書き込み時の複製で `access` が書き込みなら真 @test(guarded_and_copy_on_write_pages_fault_with_their_own_kinds)
+const fn copies(prot: Prot, access: Access) -> bool {
+    prot.is_copy_on_write() && matches!(access, Access::Write)
 }
 
 plain_try_clone!(Mapping, Backing);
@@ -1138,7 +1161,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 拒む: `process` が無ければ `Stale`/`Foreign`
-    /// - 後: 先頭を含むマッピングが無ければ `Unmapped`、予約だけなら `Reserved`、見張りがあれば `Guarded`、書き込み時の複製へ書くなら `CopyOnWrite`、他に権限が無ければ `Denied`。そうでなければ先頭から同じマッピングの中で続く実体の区間 @test(translate_follows_mappings_and_reports_the_first_fault) @test(every_protection_allows_exactly_its_own_accesses) @verus(containing)
+    /// - 後: 先頭を含むマッピングが無ければ `Unmapped`、予約だけなら `Reserved`、見張りの下の権限が許さなければ `Denied`、許して見張りがあれば `Guarded`、書き込み時の複製へ書くなら `CopyOnWrite`。そうでなければ先頭から同じマッピングの中で続く実体の区間 @test(translate_follows_mappings_and_reports_the_first_fault) @test(every_protection_allows_exactly_its_own_accesses) @verus(containing)
     /// - 順序: なし
     pub fn translate(
         &self,

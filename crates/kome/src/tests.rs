@@ -4397,10 +4397,16 @@ fn guarded_and_copy_on_write_pages_fault_with_their_own_kinds() {
     ok!(k, k.map(p, range(0x1000, PAGE), backed(b, 0), Prot::READ_WRITE.guarded()));
     ok!(k, k.map(p, range(0x2000, PAGE), backed(b, PAGE), Prot::READ_EXECUTE.copy_on_write()));
     let kind = |k: &Kernel, addr, access| k.translate(p, range(addr, 1), access).unwrap().map(|span| span.offset().get()).map_err(|fault| fault.kind());
-    // 見張りは、どのアクセスも先に止める。
-    for access in [Access::Read, Access::Write, Access::Execute] {
-        assert_eq!(kind(&k, 0x1000, access), Err(MemFaultKind::Guarded), "{access:?}");
-    }
+    // 見張りは、見張りの下の権限が許すアクセスを止める。許さないアクセスは権限なしで、見張りは残る
+    // (Windows の PAGE_GUARD。sake の guest/guard.golden の write.page2)。
+    assert_eq!(kind(&k, 0x1000, Access::Read), Err(MemFaultKind::Guarded));
+    assert_eq!(kind(&k, 0x1000, Access::Write), Err(MemFaultKind::Guarded));
+    assert_eq!(kind(&k, 0x1000, Access::Execute), Err(MemFaultKind::Denied));
+    // 書き込み時の複製の見張りは、書き込みも見張りで止める。
+    ok!(k, k.map(p, range(0x3000, PAGE), backed(b, 0), Prot::READ.copy_on_write().guarded()));
+    assert_eq!(kind(&k, 0x3000, Access::Write), Err(MemFaultKind::Guarded));
+    assert_eq!(kind(&k, 0x3000, Access::Execute), Err(MemFaultKind::Denied));
+    ok!(k, k.unmap(p, range(0x3000, PAGE)));
     // 書き込み時の複製は、読み出しと実行を通し、書き込みだけを複製の失敗にする。
     assert_eq!(kind(&k, 0x2000, Access::Read), Ok(PAGE));
     assert_eq!(kind(&k, 0x2000, Access::Execute), Ok(PAGE));
