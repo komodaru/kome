@@ -22,8 +22,10 @@ pub struct Shadow {
 }
 
 fn perm(prot: Prot) -> Perm {
-    let bit = |access, value| if prot.allows(access) { value } else { 0 };
-    Perm::from_bits(bit(Access::Read, 1) | bit(Access::Write, 2) | bit(Access::Execute, 4))
+    let open = prot.unguarded();
+    let bit = |access, value| if open.allows(access) { value } else { 0 };
+    let flag = |set: bool, value| if set { value } else { 0 };
+    Perm::from_bits(bit(Access::Read, 1) | bit(Access::Write, 2) | bit(Access::Execute, 4) | flag(prot.is_guarded(), 8) | flag(prot.is_copy_on_write(), 16))
 }
 
 impl Shadow {
@@ -76,6 +78,15 @@ impl SpaceObserver for Shadow {
             }
             MapChange::Protected { prot, .. } => {
                 space.protect(first, count, perm(prot));
+            }
+            MapChange::Privatized { source, prot, .. } => {
+                // 差し替えた範囲は一つのマッピングになった。置き直すのと同じ。
+                let source = match source {
+                    MapSource::Reserved => None,
+                    MapSource::Backing { backing, offset } => Some((backing, offset.get())),
+                };
+                space.unmap(first, count);
+                space.map(first, count, source, perm(prot), page);
             }
         }
         self.generations.insert(process, generation);

@@ -10,7 +10,7 @@ use kome::{
     Deadline, Duration, Effect, End, Error, ExitCode, GuestAddr, GuestRange, HostError, InstanceId, Instant, Interruptible, IoId, IoLinks,
     IoOutcome, IoPhase, Kernel, Limits, MapSource, MemFault, MemFaultKind, NotRelinquished, ObjectId, PageSize, Parcel, Period, Priority, ProcessId, ProcessPhase, Prot, Quota,
     Received, Refusal, Resource, RunPermit, Sent, SignalMode, SignalOp, SignalSpec, Start, Stop, Tag, ThreadId, ThreadPhase, ThreadFate, Timekeeper, TimerId, WaitMode, WaitOutcome,
-    WaitStart, WorkerId, guest_read, guest_write_watched, map_observed, protect_observed, unmap_observed,
+    WaitStart, WorkerId, Input, guest_read, guest_write_watched, map_observed, privatize_observed, PrivatizeError, protect_observed, unmap_observed,
 };
 use kome_host_std::InterruptSlot;
 
@@ -310,8 +310,18 @@ fn bytes_of<'a>(owners: impl Iterator<Item = &'a (ProcessId, u64)>, owner: Optio
     owners.filter(|(made_by, _)| owner.is_none_or(|owner| owner == *made_by)).fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes))
 }
 
+/// 権限の印 (`Perm::from_bits` の 8 が見張り、16 が書き込み時の複製) を、たまにだけ付ける。多く付けると、ゲストの
+/// 書き込みと変換したコードの道に届かなくなる。見張りは 32 回に 1 回、書き込み時の複製は 16 回に 1 回。
+const fn rare_marks(byte: u8) -> u8 {
+    let guard = if byte.is_multiple_of(32) { 8 } else { 0 };
+    let copy = if byte % 16 == 1 { 16 } else { 0 };
+    guard | copy
+}
+
 fn prot_of(perm: Perm) -> Prot {
-    Prot::NONE.with_if(Access::Read, perm.read).with_if(Access::Write, perm.write).with_if(Access::Execute, perm.execute)
+    let base = Prot::NONE.with_if(Access::Read, perm.read).with_if(Access::Write, perm.write).with_if(Access::Execute, perm.execute);
+    let base = if perm.copy { base.copy_on_write() } else { base };
+    if perm.guard { base.guarded() } else { base }
 }
 
 fn pages(first: u64, count: u64) -> Option<GuestRange> {
@@ -1114,6 +1124,8 @@ impl Sim {
                         MemFaultKind::Unmapped => Expect::Unmapped,
                         MemFaultKind::Reserved => Expect::Reserved,
                         MemFaultKind::Denied => Expect::Denied,
+                        MemFaultKind::Guarded => Expect::Guarded,
+                        MemFaultKind::CopyOnWrite => Expect::CopyOnWrite,
                     },
                 };
                 let expected = model.expect(page, within, touch);
@@ -1150,6 +1162,8 @@ impl Sim {
                 Expect::Unmapped => return Err((addr, MemFaultKind::Unmapped)),
                 Expect::Reserved => return Err((addr, MemFaultKind::Reserved)),
                 Expect::Denied => return Err((addr, MemFaultKind::Denied)),
+                Expect::Guarded => return Err((addr, MemFaultKind::Guarded)),
+                Expect::CopyOnWrite => return Err((addr, MemFaultKind::CopyOnWrite)),
             }
         }
         Ok(places)
@@ -1306,6 +1320,68 @@ impl Sim {
                 Outcome::Accepted
             }
             Err(error) => Outcome::Refused(error),
+        })
+    }
+
+    /// 書き込み時の複製の範囲を差し替える一歩。モデルが差し替えられると言う範囲は、範囲や実体の理由でしか拒まない。
+    /// 受理したら、差し替え先の内容は、範囲が前に見せていた内容と同じである (モデルの内容から予想する)。
+    fn privatize_step(&mut self, process: ProcessId, first: u64, count: u64, backing: BackingId, offset: u64) -> Result<Outcome, String> {
+        let range = pages(first, count).ok_or("範囲")?;
+        let model = self.spaces.get(&process).cloned().unwrap_or_default();
+        let possible = model.privatizable(first, count, backing);
+        // 写す内容: 範囲の各バイトが今届く位置の、モデルの内容。
+        let mut copied = Vec::new();
+        if possible {
+            for index in 0..count {
+                let Some(Page::Backed { backing: from, offset: at, .. }) = model.page(first.saturating_add(index)) else { return Err("モデルの差し替えの範囲".to_owned()) };
+                let to = offset.saturating_add(index.saturating_mul(PAGE));
+                for within in 0..PAGE {
+                    copied.push((to.saturating_add(within), self.content.byte(from, at.saturating_add(within))));
+                }
+            }
+        }
+        let count_before = self.k.mapping_count(process).ok();
+        let bytes_before = self.k.mapped_bytes(process).ok();
+        // 準備の答えは、続けて行う差し替えの答えと同じ (準備が通せば、差し替えは拒まない)。
+        let prepared = self.k.prepare_privatize(process, range, backing, BackingOffset::new(offset));
+        let result = privatize_observed(&mut self.k, &mut self.store, &mut Both::new(&mut self.shadow, &mut self.fast), process, range, backing, BackingOffset::new(offset));
+        let kernel_result = match result {
+            Ok(_) => Ok(()),
+            Err(PrivatizeError::Kernel(error)) => Err(error),
+            Err(PrivatizeError::Host(error)) => return Err(format!("差し替えが backend の失敗 {error:?} (backend は失敗しない)")),
+        };
+        if prepared.err() != kernel_result.as_ref().err().copied() {
+            return Err(format!("差し替えの準備 {prepared:?} と差し替え {kernel_result:?} の答えが違う"));
+        }
+        self.named(process, &[], Some(backing), kernel_result.is_ok(), kernel_result.as_ref().err())?;
+        self.mappings_within(process, count_before, kernel_result, |k| k.apply(Input::Privatize(process, range, backing, BackingOffset::new(offset))).map(|_| ()))?;
+        Ok(match kernel_result {
+            Ok(()) if !possible => return Err(format!("モデルでは差し替えられない範囲を差し替えた: {range:?} → {backing:?}")),
+            Err(Error::Refused(Refusal::NotMapped | Refusal::NotBacked | Refusal::NotCopyOnWrite | Refusal::SameBacking)) if possible => {
+                return Err(format!("モデルでは差し替えられる範囲を拒否した: {range:?} → {backing:?}"));
+            }
+            Ok(()) => {
+                if self.k.mapped_bytes(process).ok() != bytes_before {
+                    return Err("差し替えで対応づけのバイト数が変わった".to_owned());
+                }
+                for (at, value) in copied {
+                    self.content.set(backing, at, value);
+                }
+                if self.store != self.content {
+                    return Err(format!("MEM-2: {range:?} を差し替えた後、差し替え先の内容がモデルと違う"));
+                }
+                let space = self.spaces.get_mut(&process).ok_or("モデル")?;
+                space.privatize(first, count, backing, offset, PAGE);
+                self.reached.insert("mem:privatized");
+                self.space_changed(process, true)?;
+                Outcome::Accepted
+            }
+            Err(error) => {
+                if self.store != self.content {
+                    return Err(format!("拒まれた差し替え ({error:?}) が内容を変えた"));
+                }
+                Outcome::Refused(error)
+            }
         })
     }
 
@@ -1925,7 +2001,7 @@ impl Sim {
                 let previous = first.checked_sub(1).and_then(|before| self.spaces.get(&process).and_then(|space| space.page(before)));
                 let (source, perm) = match previous {
                     Some(Page::Backed { backing, offset, prot }) if byte & 8 != 0 => (Some((backing, offset.saturating_add(PAGE))), prot),
-                    Some(Page::Backed { .. } | Page::Reserved) | None => (source, Perm::from_bits(byte & 7)),
+                    Some(Page::Backed { .. } | Page::Reserved) | None => (source, Perm::from_bits(byte & 7 | rare_marks(byte >> 4))),
                 };
                 let prot = prot_of(perm);
                 let map_source = match source {
@@ -1977,10 +2053,27 @@ impl Sim {
                     Err(error) => Outcome::Refused(error),
                 }
             }
-            48..=50 => {
+            code @ 48..=50 => {
                 let Some((process, first, count)) = self.process_and_pages(r) else { return Ok(Outcome::Skipped) };
-                let perm = Perm::from_bits(r.byte() & 7);
-                self.protect_step(process, first, count, perm)?
+                let byte = r.byte();
+                // 三つに一つの番号の、さらに四つに一つを書き込み時の複製の差し替えにする (権限の変更の頻度を保つ)。
+                if code == 50 && byte >> 6 == 3 {
+                    // 差し替え先は、たいていそのプロセスが保持する実体 (保持しない実体も選ぶ。拒否の道を通すため)。
+                    let held = |backing: &BackingId| self.k.backing_holds(process, *backing).is_ok_and(|held| held > 0);
+                    let Some(backing) = r.prefer(&self.backings, |backing| self.backed()(backing) && held(backing)) else { return Ok(Outcome::Skipped) };
+                    let offset = r.below(3).saturating_mul(PAGE);
+                    // たいていは、書き込み時の複製の頁を一つ選ぶ (印はまれにしか付けないので、でたらめな範囲は
+                    // ほとんど書き込み時の複製でない)。
+                    let copy = self.spaces.get(&process).and_then(|model| (0..PAGES).find(|page| matches!(model.page(*page), Some(Page::Backed { prot, .. }) if prot.copy)));
+                    let (first, count) = match copy {
+                        Some(page) if byte & 32 != 0 => (page, 1),
+                        Some(_) | None => (first, count),
+                    };
+                    self.privatize_step(process, first, count, backing, offset)?
+                } else {
+                    let perm = Perm::from_bits(byte & 7 | rare_marks(byte >> 3));
+                    self.protect_step(process, first, count, perm)?
+                }
             }
             51 => {
                 // 写しを取り、別の実行インスタンスとして復元して、以後はそちらを動かす。
@@ -2314,7 +2407,8 @@ impl Sim {
                         // 下げた割り当ての下で、あるマッピング全体の権限を変える。数を増やさない (結合で減りうる)
                         // ので、割り当てを理由に拒んではならない (レビュー cfdfa0a §1.3)。
                         if let Some((first, count)) = self.whole_backed_mapping(process, r.below(PAGES)) {
-                            let perm = Perm::from_bits(r.byte() & 7);
+                            let byte = r.byte();
+                            let perm = Perm::from_bits(byte & 7 | rare_marks(byte >> 3));
                             if let Outcome::Refused(Error::Exhausted(Resource::Mappings)) = self.protect_step(process, first, count, perm)? {
                                 return Err(format!("数を増やさない、ページ {first} からの {count} ページ全体の権限の変更を割り当て {mappings} で拒否した"));
                             }

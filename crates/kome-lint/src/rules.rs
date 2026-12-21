@@ -145,7 +145,7 @@ const PROOFS_RS: &str = "crates/kome/src/proofs.rs";
 /// 書き換えるメソッド (`&mut self`) の全てを Kani の集合に入れる型。席の勘定と Effect のキュー (台帳 FX-1)。
 const KANI_OWNERS: [&str; 2] = ["Seats", "Effects"];
 /// Kani の集合の大きさの下限。集合から関数を外すには、この値を下げる変更が要る (黙って外せない)。
-const KANI_SET_FLOOR: usize = 57;
+const KANI_SET_FLOOR: usize = 67;
 const WORDS: &str = "crates/kome-lint/src/escape-words.txt";
 
 /// すべての規則。
@@ -662,7 +662,10 @@ pub const RULES: &[Rule] = &[
         keeps: &[
             Keep { path: MEM_RS, needle: "            if beyond.is_some_and(|beyond| next.start > beyond) {\n                break;", why: "確定の結合は、範囲の直後の番地から始まる項目との組までで止める (その先の続いた項目までまとめると、残る数が判定に使った数より少なくなる)", broken: "            if current.start > last {\n                break;" },
             Keep { path: MEM_RS, needle: "        let plan = match self.plan_protect(process, range, prot)? {", why: "protect は計画の数で割り当てを判定し、計画の値だけで確定する", broken: "        let plan = match self.plan_protect(process, range, Prot::NONE)? {" },
-            Keep { path: MEM_RS, needle: "        self.ceiling(process, Metered::Mappings).admit(wide(before), wide(count), Resource::Mappings)?;\n        let generation = generation.checked_add(1)", why: "権限の変更の割り当ては、計画の前後の数で判定する", broken: "        let generation = generation.checked_add(1)" },
+            Keep { path: MEM_RS, needle: "        let extra = ProtectPlan::splits(middle.as_ref(), right.as_ref());\n        // 計画は `self` を借りたまま作った。確定までに変わったものは無く、前の数と世代はそのまま読める。\n        let generation = self.next_generation_within(process, count)?;", why: "権限の変更の割り当ては、計画の前後の数で判定する", broken: "        let extra = ProtectPlan::splits(middle.as_ref(), right.as_ref());\n        // 計画は `self` を借りたまま作った。確定までに変わったものは無く、前の数と世代はそのまま読める。\n        let generation = self.next_generation_within(process, 0)?;" },
+            Keep { path: MEM_RS, needle: "        let plan = self.plan_privatize(process, range, backing, offset)?;\n        let generation = self.next_generation_within(process, plan.count)?;", why: "書き込み時の複製の差し替えの割り当ては、計画が数えた差し替えの後の数で判定する (tla/Mappings.tla の変種 PrivatizeNoSplit)", broken: "        let plan = self.plan_privatize(process, range, backing, offset)?;\n        let generation = self.next_generation_within(process, plan.count.saturating_sub(usize::from(plan.split)))?;" },
+            Keep { path: BACKEND_RS, needle: "    kernel.prepare_privatize(process, range, backing, offset).map_err(PrivatizeError::Kernel)?;\n", why: "内容を写す前に差し替えを準備する (割り当ても席も先に確かめ、拒まれる差し替えのために新しい実体へ書かない)", broken: "" },
+            Keep { path: MEM_RS, needle: "        self.ceiling(process, Metered::Mappings).admit(wide(space.maps.len()), wide(count), Resource::Mappings)?;\n        space.generation.checked_add(1)", why: "割り当ては、変更の前の数と後の数で判定する", broken: "        self.ceiling(process, Metered::Mappings).admit(wide(space.maps.len()), wide(space.maps.len()), Resource::Mappings)?;\n        space.generation.checked_add(1)" },
             Keep { path: MEM_RS, needle: "        let count = space.maps.len().saturating_add(usize::from(split));", why: "外す変更で増えるのは、一つのマッピングの内側を外して分けるときだけ (そのとき外れる項目は無い)", broken: "        let count = space.maps.len();" },
             Keep { path: TESTS_RS, needle: "fn the_mapping_quota_is_judged_by_the_count_the_change_leaves() {", why: "乱数と手で選んだ取り合わせの変更について、割り当ての境目で受け付けと拒否を確かめ、計画の数と残った数を比べる", broken: "fn the_mapping_quota() {" },
             Keep { path: TESTS_RS, needle: "                assert_eq!(planned, after, ", why: "計画の数と、確定の後に残った数が一致する", broken: "                assert_eq!(planned, planned, " },
@@ -1497,6 +1500,23 @@ pub const RULES: &[Rule] = &[
         breaks: &[
             |repo| repo.append(FAST_RS, "impl<W: TlbWord> SoftTlb<W> {\n    fn grow(&mut self) {\n        self.entries.reserve(1).ok();\n    }\n}"),
             |repo| repo.edit(FAST_RS, |text| text.replace("        for entry in self.entries.iter_mut() {\n            entry.write = W::NEVER;\n        }", "        self.entries = List::new();")),
+        ],
+    },
+    Rule {
+        id: "fault-kinds",
+        about: "権限によるアクセスの失敗の種類 (権限なし、見張り、書き込み時の複製) は fault_of だけが決め、基準の経路と速い経路の引き当てがそれを使う。速い経路の表は、見張りと書き込み時の複製の頁に当てない",
+        check: fault_kinds,
+        keeps: &[
+            Keep { path: MEM_RS, needle: "        let MapSource::Backing { backing, offset } = mapping.source else { return fault(MemFaultKind::Reserved) };\n        if let Some(kind) = fault_of(mapping.prot, access) {", why: "基準の経路 (translate) は、権限による失敗を fault_of で決める", broken: "        let MapSource::Backing { backing, offset } = mapping.source else { return fault(MemFaultKind::Reserved) };\n        if let Some(kind) = (!mapping.prot.allows(access)).then_some(MemFaultKind::Unmapped) {" },
+            Keep { path: MEM_RS, needle: "            return fault(MemFaultKind::Reserved);\n        }\n        if let Some(kind) = fault_of(mapping.prot, access) {", why: "速い経路の引き当て (fast_lookup) は、基準の経路と同じ fault_of で決める", broken: "            return fault(MemFaultKind::Reserved);\n        }\n        if let Some(kind) = (!mapping.prot.allows(access)).then_some(MemFaultKind::Unmapped) {" },
+            Keep { path: MEM_RS, needle: "    if prot.is_guarded() {\n        Some(MemFaultKind::Guarded)\n    } else if prot.allows(access) {", why: "見張りは、許可の判定より先に止める", broken: "    if prot.allows(access) {\n        None\n    } else if prot.is_guarded() {" },
+            Keep { path: FAST_RS, needle: "readable: prot.allows(Access::Read), writable: prot.allows(Access::Write) };", why: "速い経路の表は、許すアクセスにだけ当てる (見張りの頁と、書き込み時の複製への書き込みは基準の経路へ落ちる)", broken: "readable: true, writable: !prot.is_copy_on_write() };" },
+            Keep { path: ADDR_RS, needle: "            Access::Write => Prot { write: true, copy: false, ..self },", why: "書き込みを足すと、書き込み時の複製の印は外れる (二つが同時に立たない)", broken: "            Access::Write => Prot { write: true, ..self }," },
+            Keep { path: TESTS_RS, needle: "fn guarded_and_copy_on_write_pages_fault_with_their_own_kinds() {", why: "見張りと書き込み時の複製の失敗の種類を、実際のマッピングで確かめる", broken: "fn guarded_pages() {" },
+        ],
+        breaks: &[
+            |repo| repo.edit(MEM_RS, |text| text.replace("        let Some(mapping) = space.at(addr.get()) else { return fault(MemFaultKind::Unmapped) };\n        let MapSource::Backing", "        let Some(mapping) = space.at(addr.get()) else { return fault(MemFaultKind::Denied) };\n        let MapSource::Backing")),
+            |repo| repo.edit(FAST_RS, |text| text.replacen("use crate::store::List;\n", "use crate::store::List;\nconst JUDGED: MemFaultKind = MemFaultKind::CopyOnWrite;\n", 1)),
         ],
     },
     Rule {
@@ -4137,10 +4157,38 @@ fn fast_path(repo: &Repo, report: &mut Report) {
     }
 }
 
+/// 権限による失敗の種類を作るのは `fault_of` だけ (試験の外の kome の全てのファイル)。
+fn fault_kinds(repo: &Repo, report: &mut Report) {
+    let kinds = ["MemFaultKind::Denied", "MemFaultKind::Guarded", "MemFaultKind::CopyOnWrite"];
+    for (path, text) in kernel_files(repo) {
+        let body = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(text);
+        let mut judging = false;
+        for (at, line) in body.lines().enumerate() {
+            if line.starts_with("pub(crate) const fn fault_of(") {
+                judging = true;
+                continue;
+            }
+            if judging {
+                judging = line != "}";
+                continue;
+            }
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            for kind in kinds {
+                if code.contains(kind) {
+                    report.add(path, at.saturating_add(1), format!("`{kind}` を fault_of の外で作っている。権限による失敗の種類は fault_of だけが決める (基準の経路と速い経路が同じ答えを出すため)"));
+                }
+            }
+        }
+    }
+}
+
 fn backend_boundary(repo: &Repo, report: &mut Report) {
     let backend = repo.text(BACKEND_RS);
     // 境界は、ホストが呼べる公開の操作と問い合わせだけで書く。状態の中身には触れない。
-    let allowed = ["translate", "next_mapping", "map_generation", "map", "unmap", "protect", "executable_views"];
+    let allowed = ["translate", "next_mapping", "map_generation", "map", "unmap", "protect", "prepare_privatize", "privatize", "executable_views"];
     for (at, line) in backend.lines().enumerate() {
         if line.trim_start().starts_with("//") {
             continue;
@@ -4181,8 +4229,8 @@ fn backend_boundary(repo: &Repo, report: &mut Report) {
             report.add(SIM_RS, 1, format!("決定的シミュレーションが backend との境界を確かめていない: {what} (`{needed}`)"));
         }
     }
-    if sim.matches(SHADOW_CHECKED).count() != 3 {
-        report.add(SIM_RS, 1, "決定的シミュレーションが、アドレス空間を変える三つの操作の全てで通知の結果を確かめていない");
+    if sim.matches(SHADOW_CHECKED).count() != 4 {
+        report.add(SIM_RS, 1, "決定的シミュレーションが、アドレス空間を変える四つの操作 (map/unmap/protect/privatize) の全てで通知の結果を確かめていない");
     }
 }
 

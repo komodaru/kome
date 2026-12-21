@@ -83,6 +83,8 @@ fn told(kind: MemFaultKind) -> Expect {
         MemFaultKind::Unmapped => Expect::Unmapped,
         MemFaultKind::Reserved => Expect::Reserved,
         MemFaultKind::Denied => Expect::Denied,
+        MemFaultKind::Guarded => Expect::Guarded,
+        MemFaultKind::CopyOnWrite => Expect::CopyOnWrite,
     }
 }
 

@@ -18,7 +18,7 @@ use crate::fast::{CodePages, LinearOffset, TlbEntry, TlbPage, TlbWord, landing, 
 use crate::id::{Arena, IoId, ThreadId, kind};
 use crate::ipc::ChannelSpec;
 use crate::io::{HostError, IoEmit, IoEvent, IoOutcome, IoState, io_step};
-use crate::mem::{MemFault, MemFaultKind};
+use crate::mem::{MemFault, MemFaultKind, fault_of};
 use crate::wait::{WaitMode, WaitOutcome};
 use crate::process::{Ceiling, ExitCode};
 use crate::runq::lent_before;
@@ -919,5 +919,67 @@ fn a_violation_names_its_invariant_and_each_code_once() {
             assert!(!holds);
             assert!(violation.invariant() == one && violation.detail().as_bytes() == "説明".as_bytes());
         }
+    }
+}
+
+/// 権限の全ての形: 読み・書き・実行の許可の組に、書き込み時の複製 (書き込みを外す) と見張りを重ねたもの。
+/// 権限の値は、この順に組み立てる公開の道からしか作れない。
+fn any_prot() -> Prot {
+    let mut prot = Prot::NONE.with_if(Access::Read, kani::any()).with_if(Access::Write, kani::any()).with_if(Access::Execute, kani::any());
+    if kani::any() {
+        prot = prot.copy_on_write();
+    }
+    if kani::any() {
+        prot = prot.guarded();
+    }
+    prot
+}
+
+/// 権限の印 (見張り、書き込み時の複製) は名指したものだけを変える。見張りのある権限は何も許さず、書き込み時の
+/// 複製は書き込みを許さない。どの組み立てでも、書き込みの許可と書き込み時の複製は同時に立たない。
+#[kani::proof]
+fn protection_modifiers_follow_their_rules() {
+    let p = any_prot();
+    let q = any_prot();
+    let accesses = [Access::Read, Access::Write, Access::Execute];
+    let open = p.unguarded();
+    assert!(!(open.allows(Access::Write) && p.is_copy_on_write()));
+    assert!(p.guarded().is_guarded() && !p.unguarded().is_guarded());
+    assert!(p.guarded().unguarded() == open && p.unguarded().guarded() == p.guarded());
+    assert!(p.guarded().is_copy_on_write() == p.is_copy_on_write());
+    let copy = p.copy_on_write();
+    assert!(copy.is_copy_on_write() && copy.is_guarded() == p.is_guarded() && !copy.unguarded().allows(Access::Write));
+    let copied = p.copied();
+    assert!(!copied.is_copy_on_write() && copied.is_guarded() == p.is_guarded());
+    assert!(p.is_copy_on_write() || copied == p);
+    assert!(!p.is_copy_on_write() || copied.unguarded().allows(Access::Write));
+    for access in accesses {
+        assert!(!p.guarded().allows(access));
+        assert!(p.allows(access) == (!p.is_guarded() && open.allows(access)));
+        if !matches!(access, Access::Write) {
+            assert!(copy.unguarded().allows(access) == open.allows(access));
+            assert!(copied.unguarded().allows(access) == open.allows(access));
+        }
+        let widened = p.with(access);
+        assert!(widened.is_guarded() == p.is_guarded() && widened.unguarded().allows(access));
+        assert!(!matches!(access, Access::Write) || !widened.is_copy_on_write());
+        for other in accesses {
+            assert!(!open.allows(other) || widened.unguarded().allows(other));
+        }
+    }
+    let covered = accesses.iter().all(|access| !q.allows(*access) || p.allows(*access));
+    assert!(p.covers(q) == covered);
+}
+
+/// 失敗の種類は権限だけで決まる: 見張りが最初、次に許すかどうか、書き込み時の複製への書き込みは複製の失敗。
+#[kani::proof]
+fn a_fault_kind_follows_the_protection() {
+    let prot = any_prot();
+    for access in [Access::Read, Access::Write, Access::Execute] {
+        let kind = fault_of(prot, access);
+        assert!(kind.is_none() == prot.allows(access));
+        assert!((kind == Some(MemFaultKind::Guarded)) == prot.is_guarded());
+        let copying = !prot.is_guarded() && prot.is_copy_on_write() && matches!(access, Access::Write);
+        assert!((kind == Some(MemFaultKind::CopyOnWrite)) == copying);
     }
 }

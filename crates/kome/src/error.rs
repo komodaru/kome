@@ -71,6 +71,10 @@ pub enum Refusal {
     NotMapped,
     /// 範囲に、実体の無い予約だけの部分がある。
     NotBacked,
+    /// 範囲の全体を、同じ書き込み時の複製の権限で見せていない。
+    NotCopyOnWrite,
+    /// 差し替え先の実体を、差し替える範囲が既に見せている。
+    SameBacking,
     /// 実体の範囲を超える。
     BeyondBacking,
     /// 長さ 0 の実体は作れない。

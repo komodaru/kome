@@ -195,7 +195,7 @@ fn the_generator_reaches_every_guest_access() {
     for seed in 0..200 {
         reached.extend(drive(&noise(seed, 3000)).unwrap().reached.into_iter().filter(|tag| tag.starts_with("mem:")));
     }
-    assert_eq!(reached, BTreeSet::from(["mem:written", "mem:read", "mem:read-across", "mem:fault", "mem:fault-inside", "mem:write-broke", "mem:untouched-beyond"]));
+    assert_eq!(reached, BTreeSet::from(["mem:written", "mem:read", "mem:read-across", "mem:fault", "mem:fault-inside", "mem:privatized", "mem:write-broke", "mem:untouched-beyond"]));
 }
 
 /// 書き込みの監視が空回りしていないこと: コードを見せていない実体への書き込み、書き込み先そのものが
@@ -252,7 +252,9 @@ fn saved_inputs_still_pass() {
 #[test]
 fn the_generator_reaches_every_fast_path_outcome() {
     let mut reached = BTreeSet::new();
-    for seed in 0..200 {
+    // コードの変換は、実行できる頁への成功したアクセスに重ねた手入れだけが行うので、変換したコードを外す形に届く列は
+    // 少ない (200 本では 1 本)。印 (見張り、書き込み時の複製) を足して列が変わっても届くよう、本数を倍にする。
+    for seed in 0..400 {
         reached.extend(drive(&noise(seed, 3000)).unwrap().reached.into_iter().filter(|tag| tag.starts_with("fast:")));
     }
     let all = [

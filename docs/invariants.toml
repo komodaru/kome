@@ -235,6 +235,7 @@ tests = [
     "crates/kome/src/tests.rs::two_backings_unmapped_together_are_each_held_once",
     "crates/kome/src/tests.rs::a_mapped_backing_outlives_its_last_hold",
     "crates/kome/src/tests.rs::process_exit_releases_holds_and_mappings",
+    "crates/kome/src/tests.rs::privatizing_stops_running_threads_and_holds_the_old_backing",
     "crates/kome-testkit/tests/sim.rs::every_property_holds_for_any_operation_sequence",
 ]
 proofs = []
@@ -265,6 +266,8 @@ tests = [
     "crates/kome/src/tests.rs::protect_needs_full_coverage_and_splits_at_both_ends",
     "crates/kome/src/tests.rs::find_free_returns_the_lowest_aligned_gap",
     "crates/kome/src/tests.rs::a_lowered_mapping_quota_refuses_only_growth",
+    "crates/kome/src/tests.rs::privatizing_replaces_exactly_the_range_and_keeps_the_rest",
+    "crates/kome/src/tests.rs::privatizing_refuses_what_is_not_copy_on_write_without_changing_state",
     "crates/kome-testkit/tests/sim.rs::every_property_holds_for_any_operation_sequence",
     "crates/kome-testkit/tests/sim.rs::the_generator_reaches_every_quota",
 ]
@@ -290,9 +293,14 @@ tests = [
     "crates/kome/src/tests.rs::only_a_change_that_takes_a_permission_away_stops_running_threads",
     "crates/kome/src/tests.rs::a_reducing_change_bars_the_process_until_old_runs_stop",
     "crates/kome/src/tests.rs::unmapping_a_reservation_interrupts_nobody",
+    "crates/kome/src/tests.rs::guarded_and_copy_on_write_pages_fault_with_their_own_kinds",
+    "crates/kome/src/tests.rs::privatizing_stops_running_threads_and_holds_the_old_backing",
     "crates/kome-testkit/tests/sim.rs::every_property_holds_for_any_operation_sequence",
 ]
-proofs = []
+proofs = [
+    "protection_modifiers_follow_their_rules",
+]
+proved = "権限の比較 (Prot::covers) が、減らす変更かどうかを決める。比較が「片方が許す全てのアクセスをもう片方も許す」ちょうどそのときに真であること、見張りのある権限は何も許さず、書き込み時の複製は書き込みを許さないこと、印を変える組み立て (guarded・unguarded・copy_on_write・copied・with) が名指したものだけを変え、書き込みの許可と複製の印が同時に立たないことを、公開の道で組み立てられる権限の全ての形と三つのアクセスの全てについて示す。前提は無い。変更が古い世代の実行を止めることそのものは示していない (MemBarrier と試験が見る)。"
 models = [
     "MemBarrier:NoLendBehindBarrier",
     "MemBarrier:StaleAreAsked",
@@ -328,9 +336,10 @@ proofs = [
     "a_tlb_entry_of_u64_hits_exactly_its_page",
     "a_code_page_is_the_one_granule_that_holds_the_byte",
     "pages_of_any_granules_overlap_exactly_when_they_share_a_byte",
+    "a_fault_kind_follows_the_protection",
 ]
 models = []
-proved = "一つの項目の照合について、頁の大きさ (2 の冪の全て)、アドレスと位置 (u64 の全ての値)、許可の全ての組。項目が埋めた頁にだけ、許した側でだけ当たり、位置が回り込まないことを示す。粒度の全ての値と位置の全ての値について、コードの頁がバイトを含む粒度の区切りちょうど一つであることを示す (表は粒度と同じ大きさの、粒度に揃った頁だけを載せるので、同じバイトを含む頁は同じ頁になる)。頁は作った粒度を持ち、粒度の違う二つの頁が重なる (BackingPage::overlaps) のは同じバイトを含むとき、そのときだけであることを、粒度 2 から 2^40 と位置 2^48 未満について示す (粒度の違う集まりは頁を受け取らず、表は重なる項目の書き込みを止める)。表の全体 (アドレス空間が変わった後に古い項目が残らないこと、コードの頁、書かれた頁) は Kani では示していない。それは Lean が、モデルについて、操作の列の長さに上限なく証明する (docs/lean.tsv の Kome.Tlb.a_hit_is_allowed_after_any_operations。モデルと実装の動きは crates/kome-testkit/tests/lean.rs が比べる)。決定的シミュレーションは、実装そのものについて同じ性質を見る。"
+proved = "一つの項目の照合について、頁の大きさ (2 の冪の全て)、アドレスと位置 (u64 の全ての値)、許可の全ての組。項目が埋めた頁にだけ、許した側でだけ当たり、位置が回り込まないことを示す。基準の経路と速い経路が共に使う失敗の種類の判定 (fault_of) が、権限の全ての形とアクセスの全てについて、見張り・許可・書き込み時の複製・権限なしの順に決まることを示す。粒度の全ての値と位置の全ての値について、コードの頁がバイトを含む粒度の区切りちょうど一つであることを示す (表は粒度と同じ大きさの、粒度に揃った頁だけを載せるので、同じバイトを含む頁は同じ頁になる)。頁は作った粒度を持ち、粒度の違う二つの頁が重なる (BackingPage::overlaps) のは同じバイトを含むとき、そのときだけであることを、粒度 2 から 2^40 と位置 2^48 未満について示す (粒度の違う集まりは頁を受け取らず、表は重なる項目の書き込みを止める)。表の全体 (アドレス空間が変わった後に古い項目が残らないこと、コードの頁、書かれた頁) は Kani では示していない。それは Lean が、モデルについて、操作の列の長さに上限なく証明する (docs/lean.tsv の Kome.Tlb.a_hit_is_allowed_after_any_operations。モデルと実装の動きは crates/kome-testkit/tests/lean.rs が比べる)。決定的シミュレーションは、実装そのものについて同じ性質を見る。"
 scope = "表は Kernel の外にあり、audit は数え直さない。決定的シミュレーションが、操作のたびに全てのプロセスの全ての頁について、表に当たるアドレスを頁ごとの独立したモデルと比べる。アドレス空間の変更を表へ知らせること (通知つきの口を使う、復元の後に空にする) は Host の責任で、知らせなかった表は古い項目を持ち続ける。変換したコードが項目を読む命令列そのものは kome の外にある。"
 
 [[invariant]]

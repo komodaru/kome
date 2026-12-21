@@ -77,8 +77,8 @@ mod wait;
 pub use addr::{Access, AddrWidth, BackingOffset, GuestAddr, GuestRange, PageSize, Prot};
 pub use audit::Violation;
 pub use backend::{
-    AccessError, Both, CodeCache, CodeWatch, Contents, MapChange, SpaceObserver, guest_read, guest_write, guest_write_watched,
-    map_observed, protect_observed, unmap_observed,
+    AccessError, PrivatizeError, Both, CodeCache, CodeWatch, Contents, MapChange, SpaceObserver, guest_read, guest_write, guest_write_watched,
+    map_observed, privatize_observed, protect_observed, unmap_observed,
 };
 pub use effect::{Completion, CompletionKind, Effect};
 pub use error::{Error, Invariant, Refusal, Resource};

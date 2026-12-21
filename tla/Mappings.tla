@@ -1,14 +1,17 @@
 ------------------------------ MODULE Mappings ------------------------------
 (* 一つのプロセスのマッピングの数と、その割り当て (台帳 QUOTA-1)。自前レビュー 282563c §R8:
    権限の変更 (protect) が、確定でまとめる項目を判定の数より先まで広げ、割り当ての判定に使った数と
-   残る数がずれていた (§R2-1)。数を変える三つの操作 (map・unmap・protect) を頁の単位で書き、
+   残る数がずれていた (§R2-1)。数を変える四つの操作 (map・unmap・protect・privatize) を頁の単位で書き、
    判定が「変更の後に残る数」でされること、まとめるのが範囲とその両隣だけであることを調べる。
 
    空間は Pages 頁。マッピングは <<先頭の頁, 最後の頁, 権限, 見せ方>> の列で、先頭の頁の順に並ぶ。
-   権限は 0 (なし。予約だけ)、1 (読む)、2 (読み書き)。見せ方は 0 が予約だけ、1 と 2 が実体を
-   見せるもので、実体の頁 = アドレスの頁 + (見せ方 - 1)。隣り合う二つの項目は、同じ権限で、同じ実体の
-   続きを見せているとき (見せ方が同じで 0 でない) に一つで表せる。map はまとめず、protect だけが
-   範囲の中の部分と両隣をまとめる。
+   権限は 0 (なし。予約だけ)、1 (読む)、2 (読み書き)、3 (読むだけの書き込み時の複製)。見せ方は 0 が
+   予約だけ、1 と 2 が共有の実体を見せるもので、実体の頁 = アドレスの頁 + (見せ方 - 1)。3 は自分だけの
+   実体 (書き込み時の複製を写した先) を見せるもので、その実体の頁 = アドレスの頁。隣り合う二つの項目は、
+   同じ権限で、同じ実体の続きを見せているとき (見せ方が同じで 0 でない) に一つで表せる。map と
+   privatize はまとめず、protect だけが範囲の中の部分と両隣をまとめる。privatize は、範囲の全てが
+   権限 3 の項目で隙間なく覆われ、どれも見せ方 3 でないときに、範囲を一つの <<s, l, 2, 3>> に
+   差し替え、端をまたぐ項目を unmap と同じく分ける。
 
    モデルの変数と実装の対応 (scripts/ci/tla.sh が、状態と遷移の全体を実際の Kernel の動きと
    突き合わせる。docs/tla-conformance.md):
@@ -24,6 +27,7 @@
      NoGrowthPastQuota  割り当てを超えて数を増やす操作を受け付けない。
      AdmittedByResult   変更の後に残る数が、割り当てか今の数を超えない操作は拒まない (判定は残る数でする)。
      KeptBeyond         protect は、範囲とその両隣の外の項目を変えない。
+                        (privatize の判定も「変更の後に残る数」でする: 変種 PrivatizeNoSplit が NoGrowthPastQuota を破る)
      Sorted             項目は重ならず、先頭の頁の順に並ぶ。
 
    定数は、守るべき規則を一つずつ外した変種を作る。変種では反例が出なければならない
@@ -35,21 +39,23 @@ CONSTANTS
     MaxQuota,       \* 設定する割り当ての上限 (Pages 以上なら「割り当てなし」と区別が付かない)
     CountSplits,    \* TRUE: protect の判定を、まとまる分を引かずに今の数 + 分割で増える数でする (誤り)
     MergeBeyond,    \* TRUE: protect の後、列の全体で続いている項目をまとめる (誤り。§R2-1)
-    UnmapNoSplit    \* TRUE: unmap の判定を、分割で増える分を数えずにする (誤り)
+    UnmapNoSplit,   \* TRUE: unmap の判定を、分割で増える分を数えずにする (誤り)
+    PrivatizeNoSplit \* TRUE: privatize の判定を、端の分割で残る分を数えずにする (誤り)
 
 VARIABLES
     maps,     \* マッピングの列
     quota,    \* マッピングの数の割り当て
     overrun,  \* 割り当てを超えて増やす操作を受け付けたか (履歴)
     stray,    \* protect が範囲とその両隣の外を変えたか (履歴)
-    done      \* 最後に行った操作: <<種類, 引数 4 つ>>。種類は 0 初期、1 map、2 unmap、3 protect、4 割り当て
+    done      \* 最後に行った操作: <<種類, 引数 4 つ>>。種類は 0 初期、1 map、2 unmap、3 protect、4 割り当て、5 privatize
 
 vars == <<maps, quota, overrun, stray, done>>
 
 Page == 0..(Pages - 1)
 Ranges == {r \in Page \X Page : r[1] <= r[2]}
-Prots == {1, 2}
+Prots == {1, 2, 3}
 Sources == {0, 1, 2}
+Private == 3
 
 Start(m) == m[1]
 Last(m) == m[2]
@@ -169,6 +175,24 @@ ProtectSame(s, l, p) ==
     /\ done' = <<3, s, l, p, 0>>
     /\ UNCHANGED <<maps, quota, overrun, stray>>
 
+\* ---- privatize: 書き込み時の複製の範囲を、自分だけの実体を書ける権限で見せる一つの項目に差し替える ----
+CopyOnWrite(s, l) ==
+    /\ Covered(s, l)
+    /\ \A i \in 1..Len(Overlapping(s, l)) : Prot(Overlapping(s, l)[i]) = 3
+    /\ \A i \in 1..Len(Overlapping(s, l)) : Src(Overlapping(s, l)[i]) # Private
+
+Privatized(s, l) == BeforeOf(s) \o LeftPart(s, l) \o <<<<s, l, 2, Private>>>> \o RightPart(s, l) \o AfterOf(l)
+
+PrivatizeCount(s, l) == IF PrivatizeNoSplit THEN Len(maps) - Len(Overlapping(s, l)) + 1 ELSE Len(Privatized(s, l))
+
+Privatize(s, l) ==
+    /\ CopyOnWrite(s, l)
+    /\ ~Refuses(Len(maps), PrivatizeCount(s, l))
+    /\ maps' = Privatized(s, l)
+    /\ Admit(Len(Privatized(s, l)))
+    /\ done' = <<5, s, l, 0, 0>>
+    /\ UNCHANGED <<quota, stray>>
+
 SetQuota(q) ==
     /\ quota' = q
     /\ done' = <<4, q, 0, 0, 0>>
@@ -185,12 +209,13 @@ Next ==
     \/ \E r \in Ranges : Unmap(r[1], r[2]) \/ UnmapNothing(r[1], r[2])
     \/ \E r \in Ranges, p \in Prots : Protect(r[1], r[2], p) \/ ProtectSame(r[1], r[2], p)
     \/ \E q \in 0..MaxQuota : SetQuota(q)
+    \/ \E r \in Ranges : Privatize(r[1], r[2])
 
 Spec == Init /\ [][Next]_vars
 
 \* ---- 性質 ----
 TypeOK ==
-    /\ \A i \in 1..Len(maps) : Start(maps[i]) \in Page /\ Last(maps[i]) \in Page /\ Prot(maps[i]) \in 0..2 /\ Src(maps[i]) \in Sources
+    /\ \A i \in 1..Len(maps) : Start(maps[i]) \in Page /\ Last(maps[i]) \in Page /\ Prot(maps[i]) \in 0..3 /\ Src(maps[i]) \in Sources \cup {Private}
     /\ quota \in 0..MaxQuota
     /\ overrun \in BOOLEAN /\ stray \in BOOLEAN
 
@@ -209,6 +234,9 @@ AdmittedByResult ==
     /\ \A r \in Ranges :
          (Len(Overlapping(r[1], r[2])) > 0 /\ Len(Unmapped(r[1], r[2])) <= Max(quota, Len(maps)))
             => ENABLED Unmap(r[1], r[2])
+    /\ \A r \in Ranges :
+         (CopyOnWrite(r[1], r[2]) /\ Len(Privatized(r[1], r[2])) <= Max(quota, Len(maps)))
+            => ENABLED Privatize(r[1], r[2])
 
 \* 到達確認: 割り当てちょうどの数のまま、分けてからまとめる protect が受け付けられる状態に届く
 \* (違反として検出されるのが正しい)。

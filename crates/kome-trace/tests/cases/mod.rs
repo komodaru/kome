@@ -17,7 +17,7 @@ use proptest::prelude::*;
 const PAGE: u64 = 0x1000;
 const INSTANCE: InstanceId = InstanceId::new(7);
 /// [`Input`] の項目の数。`step` が全ての項目を作る。
-const KINDS: u64 = 44;
+const KINDS: u64 = 46;
 
 fn limits() -> Limits {
     Limits::DEFAULT.with_workers(2).with_threads(24).with_effects(64)
@@ -41,10 +41,29 @@ fn pick<T: Copy>(pool: &[T], seed: u64) -> Option<T> {
     pool.get(at).copied()
 }
 
+/// 書き込み時の複製の差し替えの引数。でたらめな範囲はほとんど拒まれるので、たいていは書き込み時の複製の
+/// マッピングの範囲と、そのプロセスが保持する別の実体を選ぶ。
+fn privatizing(k: &kome::Kernel, pools: &Pools, process: ProcessId, range: GuestRange, backing: Option<BackingId>, (b, c): (u64, u64)) -> Option<(ProcessId, GuestRange, BackingId, BackingOffset)> {
+    let copy = k.next_mapping(process, GuestAddr::new(0)).ok().flatten().filter(|mapping| mapping.prot().is_copy_on_write());
+    let (range, source) = match copy {
+        Some(mapping) if b % 4 != 0 => (mapping.range(), Some(mapping.source())),
+        _ => (range, None),
+    };
+    let held: Vec<BackingId> = pools
+        .backings
+        .iter()
+        .copied()
+        .filter(|other| k.backing_holds(process, *other).is_ok_and(|held| held > 0))
+        .filter(|other| !matches!(source, Some(MapSource::Backing { backing, .. }) if backing == *other))
+        .collect();
+    let backing = if held.is_empty() || c % 5 == 0 { backing? } else { pick(&held, c)? };
+    Some((process, range, backing, BackingOffset::new(PAGE * (c % 2))))
+}
+
 /// 一つの操作を作って適用する。引数が揃わなければ、何もせず `None`。
 fn step(r: &mut Recording, keeper: &mut Timekeeper, pools: &mut Pools, (kind, a, b, c): (u64, u64, u64, u64)) -> Option<()> {
     let range = GuestRange::new(GuestAddr::new(PAGE * (1 + a % 6)), PAGE * (1 + b % 2)).unwrap();
-    let prot = [Prot::NONE, Prot::READ, Prot::READ_WRITE, Prot::READ_EXECUTE][usize::try_from(c % 4).unwrap()];
+    let prot = [Prot::NONE, Prot::READ, Prot::READ_WRITE, Prot::READ_EXECUTE, Prot::READ.copy_on_write(), Prot::READ_WRITE.guarded()][usize::try_from(c % 6).unwrap()];
     let code = ExitCode::new(c % 5);
     let now = r.kernel().now();
     let later = now.checked_add(Duration::from_nanos(1 + c % 900)).unwrap();
@@ -170,6 +189,14 @@ fn step(r: &mut Recording, keeper: &mut Timekeeper, pools: &mut Pools, (kind, a,
             Input::AbandonRun(worker, permit.run())
         }
         42 => Input::CodePages(PageSize::new(PAGE).unwrap()),
+        43 => {
+            let (process, range, backing, offset) = privatizing(r.kernel(), pools, process?, range, backing, (b, c))?;
+            Input::Privatize(process, range, backing, offset)
+        }
+        44 => {
+            let (process, range, backing, offset) = privatizing(r.kernel(), pools, process?, range, backing, (b, c))?;
+            Input::PreparePrivatize(process, range, backing, offset)
+        }
         _ => Input::PollEffect,
     };
     match r.apply(input) {
@@ -381,7 +408,7 @@ fn every_operation_is_recorded_and_replayed() {
         "ReleaseObject", "Signal", "Wait", "InterruptWait", "CreateTimer", "ArmTimer", "DisarmTimer", "DropTimer", "Advance",
         "PrepareIo", "IssueIo", "CancelIo", "Complete", "PublishIo", "ReleaseIo", "CreateBacking", "RetainBacking",
         "ReleaseBacking", "Map", "Unmap", "Protect", "CreateChannel", "RetainChannel", "ReleaseChannel", "Send", "Receive",
-        "AbandonRun", "CodePages", "PollEffect",
+        "AbandonRun", "CodePages", "PollEffect", "Privatize", "PreparePrivatize",
     ];
     assert_eq!(u64::try_from(names.len()).unwrap(), KINDS);
     let mut succeeded = std::collections::BTreeSet::new();
@@ -436,7 +463,7 @@ fn received_bytes_and_parcels_are_part_of_the_record() {
 #[test]
 fn a_different_implementation_stops_at_the_first_different_reply() {
     // 同じ入力列を、スレッドの上限が小さい状態で再生する。上限に当たる最初の返答で止まる。
-    let (text, _) = record(&seeded(1, 300));
+    let (text, _) = record(&seeded(2, 300));
     let mut lines: Vec<String> = contents(&text).unwrap().into_iter().map(str::to_owned).collect();
     assert!(lines[2].contains(" threads=24 "));
     lines[2] = lines[2].replace(" threads=24 ", " threads=2 ");

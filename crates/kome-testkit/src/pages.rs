@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use kome::BackingId;
 
-/// モデルの権限。入力の三つの真偽値をそのまま持つ。
+/// モデルの権限。三つの許可と二つの修飾 (見張り、書き込み時の複製) を、入力の真偽値のまま持つ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Perm {
     /// 読み出せる。
@@ -20,21 +20,30 @@ pub struct Perm {
     pub write: bool,
     /// 実行できる。
     pub execute: bool,
+    /// 見張り: どのアクセスもできず、触れると見張りの失敗になる。
+    pub guard: bool,
+    /// 書き込み時の複製: 書き込みは複製の失敗になる。書き込みの許可とは同時に持たない。
+    pub copy: bool,
 }
 
 impl Perm {
     /// どのアクセスもできない。
-    pub const NONE: Perm = Perm { read: false, write: false, execute: false };
+    pub const NONE: Perm = Perm { read: false, write: false, execute: false, guard: false, copy: false };
 
-    /// 3 ビットの数から作る (読み出し 1、書き込み 2、実行 4)。全部で 8 通り。
+    /// 5 ビットの数から作る (読み出し 1、書き込み 2、実行 4、見張り 8、複製 16)。複製のビットが立っていれば、
+    /// 書き込みのビットは無視する (書き込みと複製を同時に持つ権限は無い)。
     #[must_use]
     pub const fn from_bits(bits: u8) -> Perm {
-        Perm { read: bits & 1 != 0, write: bits & 2 != 0, execute: bits & 4 != 0 }
+        let copy = bits & 16 != 0;
+        Perm { read: bits & 1 != 0, write: bits & 2 != 0 && !copy, execute: bits & 4 != 0, guard: bits & 8 != 0, copy }
     }
 
     /// このアクセスができるか。
     #[must_use]
     pub const fn permits(self, touch: Touch) -> bool {
+        if self.guard {
+            return false;
+        }
         match touch {
             Touch::Read => self.read,
             Touch::Write => self.write,
@@ -46,6 +55,12 @@ impl Perm {
     #[must_use]
     pub fn loses(self, to: Perm) -> bool {
         Touch::ALL.into_iter().any(|touch| self.permits(touch) && !to.permits(touch))
+    }
+
+    /// 自分だけの実体へ写した後の権限: 複製を書き込みの許可に替える。
+    #[must_use]
+    pub const fn copied(self) -> Perm {
+        Perm { write: self.write || self.copy, copy: false, ..self }
     }
 }
 
@@ -90,6 +105,10 @@ pub enum Expect {
     Reserved,
     /// 権限が無い。
     Denied,
+    /// 見張りのあるページ。
+    Guarded,
+    /// 書き込み時の複製のページへの書き込み。
+    CopyOnWrite,
     /// 実体のこの位置に届く。
     Reaches(BackingId, u64),
 }
@@ -173,6 +192,29 @@ impl Pages {
         (changed, lost)
     }
 
+    /// 範囲を `backing` の `offset` から先へ差し替えられるか: 全てのページが実体を見せ、同じ権限で、それが書き込み時の
+    /// 複製であり、どのページも `backing` を見せていない。
+    #[must_use]
+    pub fn privatizable(&self, first: u64, count: u64, backing: BackingId) -> bool {
+        let mut prots = (first..first.saturating_add(count)).map(|page| match self.pages.get(&page) {
+            Some(Page::Backed { backing: shown, prot, .. }) if *shown != backing && prot.copy => Some(*prot),
+            Some(Page::Backed { .. } | Page::Reserved) | None => None,
+        });
+        let Some(Some(head)) = prots.next() else { return false };
+        prots.all(|prot| prot == Some(head))
+    }
+
+    /// 範囲のページを、`backing` の `offset` から先を写した後の権限で見せるページに替える。
+    pub fn privatize(&mut self, first: u64, count: u64, backing: BackingId, offset: u64, page_size: u64) {
+        for index in 0..count {
+            let page = first.saturating_add(index);
+            if let Some(Page::Backed { prot, .. }) = self.pages.get(&page).copied() {
+                let at = offset.saturating_add(index.saturating_mul(page_size));
+                self.pages.insert(page, Page::Backed { backing, offset: at, prot: prot.copied() });
+            }
+        }
+    }
+
     /// ページ `page` の中身。
     #[must_use]
     pub fn page(&self, page: u64) -> Option<Page> {
@@ -200,8 +242,12 @@ impl Pages {
             None => Expect::Unmapped,
             Some(Page::Reserved) => Expect::Reserved,
             Some(Page::Backed { backing, offset, prot }) => {
-                if prot.permits(touch) {
+                if prot.guard {
+                    Expect::Guarded
+                } else if prot.permits(touch) {
                     Expect::Reaches(*backing, offset.saturating_add(within))
+                } else if prot.copy && touch == Touch::Write {
+                    Expect::CopyOnWrite
                 } else {
                     Expect::Denied
                 }
@@ -212,7 +258,7 @@ impl Pages {
     /// 実体 `backing` の `offset` のバイトを、実行できる権限で見せているアドレスの全て。
     pub fn executes(&self, backing: BackingId, offset: u64, page_size: u64) -> impl Iterator<Item = u64> + '_ {
         self.pages.iter().filter_map(move |(page, shown)| match shown {
-            Page::Backed { backing: mine, offset: first, prot } if *mine == backing && prot.execute => {
+            Page::Backed { backing: mine, offset: first, prot } if *mine == backing && prot.permits(Touch::Execute) => {
                 let within = offset.checked_sub(*first).filter(|within| *within < page_size)?;
                 page.checked_mul(page_size)?.checked_add(within)
             }
