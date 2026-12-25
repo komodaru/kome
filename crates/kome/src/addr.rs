@@ -34,6 +34,9 @@
 //! let _ = kome::Prot::new(true, false, true);
 //! ```
 
+use crate::error::Error;
+use crate::save::{LoadError, Persist, Restore, Writer, persist_enum, persist_newtype, record};
+
 /// ゲストが見る仮想アドレス。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(flux, flux::refined_by(addr: int))]
@@ -426,6 +429,41 @@ impl Prot {
     #[cfg_attr(flux, flux::spec(fn(Prot[@p]) -> Prot[p.read, p.write || p.copy, p.execute, p.guard, false]))]
     pub const fn copied(self) -> Prot {
         Prot { write: self.write || self.copy, copy: false, ..self }
+    }
+}
+
+persist_newtype!(BackingOffset(u64));
+persist_enum!(AddrWidth { 1 => Bits32 {}, 2 => Bits64 {} });
+
+impl Persist for PageSize {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        self.bytes().save(out)
+    }
+}
+
+impl Restore for PageSize {
+    fn load(input: &[u8]) -> Result<PageSize, LoadError> {
+        PageSize::new(u64::load(input)?).ok_or(LoadError::Malformed)
+    }
+}
+
+impl Persist for Prot {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        let Prot { read, write, execute, guard, copy } = self;
+        out.field(1, read)?;
+        out.field(2, write)?;
+        out.field(3, execute)?;
+        out.field(4, guard)?;
+        out.field(5, copy)
+    }
+}
+
+/// 書ける権限と書き込み時コピーは、同時には持てない ([`Prot::with`]、[`Prot::copy_on_write`])。
+impl Restore for Prot {
+    fn load(input: &[u8]) -> Result<Prot, LoadError> {
+        let [read, write, execute, guard, copy] = record(input, [1, 2, 3, 4, 5])?;
+        let prot = Prot { read: bool::load(read)?, write: bool::load(write)?, execute: bool::load(execute)?, guard: bool::load(guard)?, copy: bool::load(copy)? };
+        if prot.write && prot.copy { Err(LoadError::Malformed) } else { Ok(prot) }
     }
 }
 

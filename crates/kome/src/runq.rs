@@ -9,6 +9,7 @@
 //! 古い世代の実行が残るプロセスのスレッドは列から外し、残りが無くなった時に、元の順番の
 //! まま戻す。
 
+use crate::save::persist_record;
 use crate::error::{Error, Invariant};
 use crate::heap::{self, Ordered};
 use crate::id::{Arena, ProcessId, ThreadId, kind};
@@ -59,6 +60,18 @@ impl Ordered for Waiting {
 }
 
 impl Kernel {
+    /// 読み込んだ列の席の位置を、それぞれのスレッドに入れる。
+    ///
+    /// # 契約
+    /// - 拒む: 席のスレッドが無ければ `Broken(RunQueue)`
+    /// - 後: 列の全ての席を、そのスレッドが自分の位置として持つ
+    /// - 変える: self.ready, self.threads
+    /// - 失敗: 変えうる self.ready, self.threads — 読み込みは失敗した `Kernel` を捨てる
+    /// - 不変: 列の席と、スレッドが持つ位置は一致する @inv(RUN-2)
+    pub(crate) fn ready_rebuild(&mut self) -> Result<(), Error> {
+        heap::rebuild(&mut self.ready, &mut |waiting, at| seat(&mut self.threads, waiting, at))
+    }
+
     /// 実行待ちの末尾の順番を与えて、列へ入れる。容量は [`Kernel::create_thread`] が確保してある。
     ///
     /// # 契約
@@ -233,3 +246,5 @@ fn seat(threads: &mut Arena<kind::Thread, Thread>, waiting: Waiting, at: usize) 
     threads.get_mut(waiting.thread).ok_or(BROKEN)?.queued = Some(at);
     Ok(())
 }
+
+persist_record!(Waiting { 1 => priority, 2 => turn, 3 => thread });

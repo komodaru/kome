@@ -8,6 +8,7 @@
 //! 閉じれば減る。**固定** (`pins`) は kome 自身の使用中の印で、待機・タイマ・未完了 I/O・
 //! 生きているスレッドやプロセスの終了通知が持つ。両方が 0 になったとき初めて破棄する。
 
+use crate::save::{persist_enum, persist_record};
 use crate::effect::Effect;
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ProcessId, ThreadId};
@@ -522,3 +523,6 @@ impl Kernel {
         self.effects.emit(Effect::ObjectReclaimed { object })
     }
 }
+
+persist_record!(Object { 1 => mode, 2 => count, 3 => max, 4 => driven, 5 => waiters } derived { handles: 0, pins: 0, sweep: None, all_waiters: 0 });
+persist_enum!(SignalMode { 1 => Keep {}, 2 => Consume {} });

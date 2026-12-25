@@ -419,6 +419,22 @@ impl<T> List<T> {
         Ok(())
     }
 
+    /// 列の中身をまとめて末尾に写す。
+    ///
+    /// # 契約
+    /// - 拒む: 記憶域を確保できなければ `Exhausted(HostMemory)`
+    /// - 後: `values` を順に末尾に足す
+    /// - 変える: self
+    /// - 失敗: 何も変えない
+    pub(crate) fn append(&mut self, values: &[T]) -> Result<(), Error>
+    where
+        T: Copy,
+    {
+        self.reserve(values.len())?;
+        self.items.extend_from_slice(values);
+        Ok(())
+    }
+
     /// 全ての要素を取り除く。容量は残す。
     ///
     /// # 契約
@@ -600,6 +616,12 @@ impl<T> Queue<T> {
     /// - 失敗: 何も変えない
     pub(crate) fn reserve(&mut self, extra: usize) -> Result<(), Error> {
         self.items.try_reserve(extra).map_err(|_| Error::Exhausted(Resource::HostMemory))
+    }
+
+    /// # 契約
+    /// - 後: 中身を順に並べた二つの切れ目
+    pub(crate) fn as_slices(&self) -> (&[T], &[T]) {
+        self.items.as_slices()
     }
 
     /// 確保済みの容量。検査が、予約した容量が残っていることを確かめるのに使う。

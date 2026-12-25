@@ -25,6 +25,7 @@
 //! [`Kernel::translate`] は、範囲外・権限違反・マッピングの境界をまたぐアクセスを
 //! 明示的に扱う基準の経路である。高速経路は、同じ結果になることをこの経路と比べて確かめる。
 
+use crate::save::{persist_enum, persist_record};
 #[cfg(verus_keep_ghost)]
 use verus_builtin_macros::{verus_spec, verus_verify};
 
@@ -1469,3 +1470,8 @@ impl Kernel {
         self.effects.emit(Effect::BackingReclaimed { backing })
     }
 }
+
+persist_record!(Mapping { 1 => start, 2 => last, 3 => prot, 4 => source });
+persist_enum!(MapSource { 1 => Reserved {}, 2 => Backing { 1 => backing as backing, 2 => offset as offset } });
+persist_record!(Space { 1 => width, 2 => page, 3 => maps, 4 => generation } derived { backed: 0, limbo: List::new() });
+persist_record!(Backing { 1 => len, 2 => owner } derived { holds: 0, maps: 0, executable: 0, limbo: 0, transit: 0 });

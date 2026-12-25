@@ -23,6 +23,7 @@
 //! 側は、残っている間、同じ時刻でもう一度呼ぶ。目安は上限ではない: 同じ時刻に並ぶ期限と、まとめ処理一回の分だけ
 //! 超えうる ([`Timekeeper::advance`] の説明)。
 
+use crate::save::persist_record;
 use core::cmp::Reverse;
 
 use crate::due::Booking;
@@ -666,3 +667,6 @@ impl Bound {
         room.and_then(|room| room.checked_div(step)).unwrap_or(0)
     }
 }
+
+persist_record!(Timer { 1 => process, 2 => object, 3 => armed });
+persist_record!(Armed { 1 => booking, 2 => period });

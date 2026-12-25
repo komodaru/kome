@@ -63,6 +63,7 @@ mod process;
 #[cfg(kani)]
 mod proofs;
 mod runq;
+mod save;
 mod sched;
 mod store;
 #[cfg(test)]
@@ -94,6 +95,7 @@ pub use mem::{MapGen, MapSource, MappingInfo, MemFault, MemFaultKind, Span};
 pub use object::{SignalMode, SignalOp, SignalSpec};
 pub use observe::Observe;
 pub use process::{ExitCode, ProcessCreated, ProcessPhase, Quota};
+pub use save::{LoadError, Saved};
 pub use sched::{NotRelinquished, Budget, Priority, RunGen, RunPermit, Stop, ThreadFate, WorkerId};
 pub use thread::{Start, ThreadCreated, ThreadPhase};
 pub use time::{Deadline, Duration, Instant, Period};

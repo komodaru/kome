@@ -7,6 +7,7 @@
 //! 手放して `Draining` になり、終了を通知する。ホストの応答を待つ I/O がすべて終端
 //! したとき、プロセスの記録を回収する。
 
+use crate::save::{LoadError, Persist, Restore, Writer, persist_enum, persist_newtype, persist_record, record};
 use crate::addr::{AddrWidth, PageSize};
 use crate::effect::Effect;
 use crate::error::{Error, Invariant, Refusal, Resource};
@@ -336,6 +337,21 @@ impl<K: Kind> Holdings<K> {
         self.list.is_empty()
     }
 
+    /// # 契約
+    /// - 後: 保持している ID を昇順に返す
+    pub(crate) fn ids(&self) -> impl Iterator<Item = Id<K>> {
+        self.list.iter().map(|held| held.id)
+    }
+
+    /// 読み込みが、通信路の中身から数え直した値を入れる。
+    ///
+    /// # 契約
+    /// - 後: 運ばれている数は `carried`
+    /// - 変える: self.carried
+    pub(crate) fn set_carried(&mut self, carried: u32) {
+        self.carried = carried;
+    }
+
     /// 昇順で、数が 0 の項目が無いか。
     ///
     /// # 契約
@@ -420,7 +436,7 @@ impl Charged {
 }
 
 macro_rules! quota {
-    ($($(#[$doc:meta])* $name:ident / $with:ident : $ty:ty;)*) => {
+    ($($(#[$doc:meta])* $number:literal => $name:ident / $with:ident : $ty:ty;)*) => {
         /// 一つのプロセスへの割り当て。[`crate::Limits`] が状態全体の上限を決め、これは
         /// その中で一つのプロセスが使える量を決める。効くのは、二つのうち小さい方である。
         ///
@@ -430,6 +446,8 @@ macro_rules! quota {
         pub struct Quota {
             $($name: $ty,)*
         }
+
+        persist_record!(Quota { $($number => $name),* });
 
         impl Quota {
             /// 割り当てなし (状態全体の上限だけが効く)。作った直後のプロセスの値。
@@ -470,22 +488,22 @@ macro_rules! quota {
 
 quota! {
     /// スレッドの数。超えると `Exhausted(ProcessThreads)`。
-    threads / with_threads: u32;
+    1 => threads / with_threads: u32;
     /// I/O 要求の数 (回収されるまで数える)。超えると `Exhausted(ProcessIos)`。
-    ios / with_ios: u32;
+    2 => ios / with_ios: u32;
     /// 参照できる資源の種類数 (待機可能な資源、実体、通信路の端のそれぞれ)。超えると `Exhausted(Holdings)`。
-    holdings / with_holdings: u32;
+    3 => holdings / with_holdings: u32;
     /// アドレス空間のマッピング数。超えると `Exhausted(Mappings)`。
-    mappings / with_mappings: u32;
+    4 => mappings / with_mappings: u32;
     /// 実体つきで対応づけているバイト数。超えると `Exhausted(MappedBytes)`。
-    mapped_bytes / with_mapped_bytes: u64;
+    5 => mapped_bytes / with_mapped_bytes: u64;
     /// タイマの数。超えると `Exhausted(Timers)`。
-    timers / with_timers: u32;
+    6 => timers / with_timers: u32;
     /// このプロセスが作った実体の長さの合計 (実体が回収されるまで数える。保持を手放しても、他へ渡しても
     /// 作ったプロセスに数える)。超えると `Exhausted(BackingBytes)`。
-    backing_bytes / with_backing_bytes: u64;
+    7 => backing_bytes / with_backing_bytes: u64;
     /// このプロセスが作った通信路の記憶域の合計 (中身とメッセージの記録、[`crate::ChannelSpec::FRAME_BYTES`]。通信路が回収されるまで数える)。超えると `Exhausted(ChannelBytes)`。
-    channel_bytes / with_channel_bytes: u64;
+    8 => channel_bytes / with_channel_bytes: u64;
 }
 
 /// 数の上限。中の数は読めず、比べられるのは公開操作の前後の数 ([`Ceiling::refuses`]) だけである。
@@ -800,6 +818,39 @@ impl Kernel {
         }
         self.processes.remove(process).ok_or(Error::Broken(Invariant::ProcessTree))?;
         self.effects.emit(Effect::ProcessReclaimed { process })
+    }
+}
+
+persist_newtype!(ExitCode(u64));
+persist_enum!(Life { 1 => Alive {}, 2 => Exiting { 1 => 0 as code }, 3 => Draining { 1 => 0 as code } });
+persist_record!(Process { 1 => life, 2 => quota, 3 => exit_signal, 4 => threads, 5 => objects, 6 => backings, 7 => senders, 8 => receivers, 9 => space } derived { ios: 0, stale_runners: 0, charged: Charged::NONE });
+
+impl<K: Kind> Persist for Held<K> {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        let Held { id, count } = self;
+        out.field(1, id)?;
+        out.field(2, count)
+    }
+}
+
+impl<K: Kind> Restore for Held<K> {
+    fn load(input: &[u8]) -> Result<Held<K>, LoadError> {
+        let [id, count] = record(input, [1, 2])?;
+        Ok(Held { id: Restore::load(id)?, count: Restore::load(count)? })
+    }
+}
+
+/// 運ばれている数は通信路の中身から数え直す。
+impl<K: Kind> Persist for Holdings<K> {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        let Holdings { list, carried: _ } = self;
+        list.save(out)
+    }
+}
+
+impl<K: Kind> Restore for Holdings<K> {
+    fn load(input: &[u8]) -> Result<Holdings<K>, LoadError> {
+        Ok(Holdings { list: Restore::load(input)?, carried: 0 })
     }
 }
 

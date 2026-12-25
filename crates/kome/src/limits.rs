@@ -2,11 +2,13 @@
 
 use core::num::NonZeroU32;
 
+use crate::error::Error;
+use crate::save::{LoadError, Persist, Restore, Writer, persist_record};
 use crate::sched::Budget;
 use crate::time::{Duration, Period};
 
 macro_rules! limits {
-    ($($(#[$doc:meta])* $name:ident / $with:ident : $ty:ty = $default:expr;)*) => {
+    ($($(#[$doc:meta])* $number:literal => $name:ident / $with:ident : $ty:ty = $default:expr;)*) => {
         /// 一つの [`crate::Kernel`] が持てる資源の上限。
         ///
         /// 製品の品質設定や利用方針から値を決めるのは kome の外の仕事である。
@@ -14,6 +16,8 @@ macro_rules! limits {
         pub struct Limits {
             $($name: $ty,)*
         }
+
+        persist_record!(Limits { $($number => $name),* });
 
         impl Limits {
             /// 試験と小さな構成のための既定値。
@@ -115,41 +119,41 @@ impl Word for Period {
 
 limits! {
     /// プロセスの数。
-    processes / with_processes: u32 = 16;
+    1 => processes / with_processes: u32 = 16;
     /// スレッドの数。
-    threads / with_threads: u32 = 256;
+    2 => threads / with_threads: u32 = 256;
     /// 待機可能な資源の数。
-    objects / with_objects: u32 = 4096;
+    3 => objects / with_objects: u32 = 4096;
     /// メモリの実体の数。
-    backings / with_backings: u32 = 1024;
+    4 => backings / with_backings: u32 = 1024;
     /// 実体の合計バイト数。
-    backing_bytes / with_backing_bytes: u64 = 1 << 32;
+    5 => backing_bytes / with_backing_bytes: u64 = 1 << 32;
     /// タイマの数。
-    timers / with_timers: u32 = 256;
+    6 => timers / with_timers: u32 = 256;
     /// I/O 要求の数。
-    ios / with_ios: u32 = 1024;
+    7 => ios / with_ios: u32 = 1024;
     /// 通信路の数。
-    channels / with_channels: u32 = 1024;
+    8 => channels / with_channels: u32 = 1024;
     /// 通信路が持つ記憶域のバイト数の合計 (中身のバイトと、メッセージ一通ごとの記録 [`crate::ChannelSpec::FRAME_BYTES`])。
-    channel_bytes / with_channel_bytes: u64 = 1 << 26;
+    9 => channel_bytes / with_channel_bytes: u64 = 1 << 26;
     /// 同時に実行権を持てる worker の数。
-    workers / with_workers: u32 = 1;
+    10 => workers / with_workers: u32 = 1;
     /// ホストが取り出すまで保持できる `Effect` の数 (予約を含む)。
-    effects / with_effects: u32 = 16384;
+    11 => effects / with_effects: u32 = 16384;
     /// 一つのアドレス空間のマッピング数。
-    mappings / with_mappings: u32 = 4096;
+    12 => mappings / with_mappings: u32 = 4096;
     /// 一つの待機の対象数。
-    wait_targets / with_wait_targets: u32 = 64;
+    13 => wait_targets / with_wait_targets: u32 = 64;
     /// 一つのプロセスが参照できる資源の種類数 (待機可能な資源と実体のそれぞれ)。
-    holdings / with_holdings: u32 = 4096;
+    14 => holdings / with_holdings: u32 = 4096;
     /// 一度の実行権で実行してよい量。0 の実行権は貸さない。
-    quantum / with_quantum: Budget = Budget::new(100_000);
+    15 => quantum / with_quantum: Budget = Budget::new(100_000);
     /// 周期タイマの周期の下限。これより短い周期は拒否する。0 にはできない。
-    min_period / with_min_period: Period = DEFAULT_MIN_PERIOD;
+    16 => min_period / with_min_period: Period = DEFAULT_MIN_PERIOD;
     /// 一度の [`crate::Timekeeper::advance`] の仕事の量 ([`crate::Advanced::taken`]) の目安。これに達したら、同じ時刻の
     /// 期限を処理し終えたところで返る。上限ではない: 同じ時刻に並ぶ期限と、周期タイマのまとめ処理一回
     /// (O(D + T log T)。D は期限の列の長さ、T は進めるタイマの数) の分だけ超えうる。0 にはできない。
-    advance_batch / with_advance_batch: NonZeroU32 = DEFAULT_ADVANCE_BATCH;
+    17 => advance_batch / with_advance_batch: NonZeroU32 = DEFAULT_ADVANCE_BATCH;
 }
 
 const DEFAULT_MIN_PERIOD: Period = match Period::new(Duration::from_nanos(100_000)) {
@@ -165,6 +169,18 @@ const DEFAULT_ADVANCE_BATCH: NonZeroU32 = match NonZeroU32::new(4096) {
 impl Default for Limits {
     fn default() -> Limits {
         Limits::DEFAULT
+    }
+}
+
+impl Persist for NonZeroU32 {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        self.get().save(out)
+    }
+}
+
+impl Restore for NonZeroU32 {
+    fn load(input: &[u8]) -> Result<NonZeroU32, LoadError> {
+        NonZeroU32::new(u32::load(input)?).ok_or(LoadError::Malformed)
     }
 }
 

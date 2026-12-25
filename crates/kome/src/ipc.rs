@@ -15,6 +15,7 @@
 //!
 //! 容量は作るときに確保する。送信と解放は確保しない。
 
+use crate::save::{persist_enum, persist_record};
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{BackingId, ChannelId, ObjectId, ProcessId};
 use crate::kernel::Kernel;
@@ -294,6 +295,23 @@ impl Channel {
             Some(frame) => Some(u64::from(frame.len)),
             None => Some(self.queued()).filter(|queued| *queued != 0),
         }
+    }
+
+    /// 読み込んだ通信路の容量と記憶域の量を、形式の指定から入れ直し、記憶域を確保する。
+    ///
+    /// # 契約
+    /// - 拒む: 指定が通信路を作れない値なら `Refused(BadChannelSpec)`、確保できなければ `Exhausted(HostMemory)`
+    /// - 後: 容量と記憶域の量は、指定から作ったときと同じ
+    /// - 変える: self.capacity, self.footprint, self.bytes, self.frames
+    /// - 失敗: 変えうる self.capacity, self.footprint, self.bytes, self.frames — 読み込みは失敗した `Kernel` を捨てる
+    pub(crate) fn size_from_spec(&mut self) -> Result<(), Error> {
+        let (frames, capacity, footprint) = self.spec.sizes().ok_or(Error::Refused(Refusal::BadChannelSpec))?;
+        self.capacity = capacity;
+        self.footprint = footprint;
+        let bytes = usize::try_from(capacity).map_err(|_| Error::Exhausted(Resource::HostMemory))?;
+        self.bytes.reserve_total(bytes)?;
+        let frames = usize::try_from(frames).map_err(|_| Error::Exhausted(Resource::HostMemory))?;
+        self.frames.reserve_total(frames)
     }
 
     /// 持てるメッセージの数 (流れでは 0)。
@@ -822,3 +840,10 @@ impl Kernel {
         }
     }
 }
+
+persist_record!(ChannelSpec { 1 => framing });
+persist_enum!(Framing { 1 => Messages { 1 => count as count, 2 => max_len as max_len }, 2 => Stream { 1 => bytes as bytes } });
+persist_record!(Channel { 1 => spec, 2 => owner, 3 => bytes, 4 => frames, 5 => readable, 6 => writable } derived { capacity: 0, footprint: 0, senders: 0, receivers: 0 });
+persist_record!(Frame { 1 => len, 2 => carried });
+persist_record!(Carried { 1 => parcel, 2 => sender });
+persist_enum!(Parcel { 1 => Object { 1 => 0 as object }, 2 => Backing { 1 => 0 as backing } });

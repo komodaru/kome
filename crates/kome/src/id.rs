@@ -28,6 +28,7 @@
 //! let _ = kome::ThreadId { slot: 0, generation: 1 };
 //! ```
 
+use crate::save::{LoadError, Persist, Restore, Writer, persist_record, record, variant};
 use core::fmt;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
@@ -231,6 +232,84 @@ impl<K: Kind, T: TryClone> TryClone for Arena<K, T> {
 }
 
 /// 実行インスタンスと、復元元をさかのぼった祖先の列。ID の発行元がこの系列にあるかを判定する。
+/// 保存から読んだ表の中身。[`Arena::assemble`] が表にする。
+pub(crate) struct SavedArena<T> {
+    slots: List<Slot<T>>,
+    free: List<u32>,
+}
+
+/// 上限、発行元、生きている数は書かない。
+impl<K: Kind, T: Persist> Persist for Arena<K, T> {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        let Arena { slots, free, live: _, limit: _, first_generation: _, issuer: _, kind: _ } = self;
+        out.field(1, slots)?;
+        out.field(2, free)
+    }
+}
+
+impl<T: Restore> Restore for SavedArena<T> {
+    fn load(input: &[u8]) -> Result<SavedArena<T>, LoadError> {
+        let [slots, free] = record(input, [1, 2])?;
+        Ok(SavedArena { slots: Restore::load(slots)?, free: Restore::load(free)? })
+    }
+}
+
+impl<T: Persist> Persist for Slot<T> {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        let Slot { generation, issuer, cell } = self;
+        out.field(1, generation)?;
+        out.field(2, issuer)?;
+        out.field(3, cell)
+    }
+}
+
+impl<T: Restore> Restore for Slot<T> {
+    fn load(input: &[u8]) -> Result<Slot<T>, LoadError> {
+        let [generation, issuer, cell] = record(input, [1, 2, 3])?;
+        Ok(Slot { generation: Restore::load(generation)?, issuer: Restore::load(issuer)?, cell: Restore::load(cell)? })
+    }
+}
+
+impl<T: Persist> Persist for Entry<T> {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        match self {
+            Entry::Live(value) => out.field(1, value),
+            Entry::Free => out.field(2, &None::<u32>),
+            Entry::Retired => out.field(3, &None::<u32>),
+        }
+    }
+}
+
+impl<T: Restore> Restore for Entry<T> {
+    fn load(input: &[u8]) -> Result<Entry<T>, LoadError> {
+        match variant(input)? {
+            (1, value) => T::load(value).map(Entry::Live),
+            (2, []) => Ok(Entry::Free),
+            (3, []) => Ok(Entry::Retired),
+            (2 | 3, [..]) => Err(LoadError::Malformed),
+            (0 | 4..=u64::MAX, [..]) => Err(LoadError::Newer),
+        }
+    }
+}
+
+impl<K: Kind> Persist for Id<K> {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        let Id { slot, generation, issuer, kind: _ } = self;
+        out.field(1, slot)?;
+        out.field(2, generation)?;
+        out.field(3, issuer)
+    }
+}
+
+impl<K: Kind> Restore for Id<K> {
+    fn load(input: &[u8]) -> Result<Id<K>, LoadError> {
+        let [slot, generation, issuer] = record(input, [1, 2, 3])?;
+        Ok(Id { slot: Restore::load(slot)?, generation: Restore::load(generation)?, issuer: Restore::load(issuer)?, kind: PhantomData })
+    }
+}
+
+persist_record!(Lineage { 1 => instance, 2 => ancestors });
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Lineage {
     instance: InstanceId,
@@ -610,6 +689,34 @@ impl<K: Kind, T> Arena<K, T> {
         self.live = live;
     }
 
+    /// 読み込んだスロットと空き一覧から表を作る。上限と発行元は読み込み先のもの。
+    ///
+    /// # 契約
+    /// - 拒む: 生きている数が上限を超えれば `Exhausted`、空き一覧の容量を確保できなければ `Exhausted(HostMemory)`
+    /// - 後: 同じ中身の表で、次に作る項目は `issuer` が発行する
+    pub(crate) fn assemble(saved: SavedArena<T>, issuer: InstanceId, limit: u32) -> Result<Arena<K, T>, Error> {
+        let SavedArena { slots, mut free } = saved;
+        let live = u32::try_from(slots.iter().filter(|slot| matches!(slot.cell, Entry::Live(_))).count()).map_err(|_| Error::Exhausted(Resource::Identifiers))?;
+        if live > limit {
+            return Err(Error::Exhausted(K::RESOURCE));
+        }
+        free.reserve_total(slots.len().saturating_add(1))?;
+        Ok(Arena { slots, free, live, limit, first_generation: NonZeroU32::MIN, issuer, kind: PhantomData })
+    }
+
+    /// # 契約
+    /// - 拒む: 無ければ `None`
+    /// - 後: スロット `first` 以降で最初の生きている項目の ID
+    pub(crate) fn next_from(&self, first: u32) -> Option<Id<K>> {
+        self.iter_from(first).next().map(|(id, _)| id)
+    }
+
+    /// # 契約
+    /// - 後: 生きている項目の発行元が全て `lineage` にあれば真
+    pub(crate) fn issued_within(&self, lineage: &Lineage) -> bool {
+        self.iter().all(|(id, _)| lineage.includes(id.issuer))
+    }
+
     /// 表の内部が一貫しているか。空きスロットの列と生存数を数え直す。
     ///
     /// # 契約
@@ -644,6 +751,26 @@ mod tests {
     type Things = Arena<kind::Object, u32>;
 
     /// 世代を使い切ったスロットは退役する。古い ID では読めず、書けず、取り除けず、写しにも退役のまま写る。
+    /// 世代を使い切って退役したスロットは、読み込んだ後も使い回さない。
+    #[test]
+    fn a_retired_slot_stays_retired_after_loading() {
+        let issuer = InstanceId::new(1);
+        let mut things = Things::starting_at(issuer, 2, NonZeroU32::MAX);
+        let old = things.insert(1).unwrap();
+        assert_eq!(things.remove(old), Some(1));
+        let mut out = Writer::new();
+        things.save(&mut out).unwrap();
+        let mut loaded = Things::assemble(SavedArena::load(out.as_slice()).unwrap(), issuer, 2).unwrap();
+        assert_eq!(loaded, things);
+        assert_eq!(loaded.insert(2).unwrap().slot(), 1);
+        assert_eq!(loaded.get(old), None);
+        // 空きと退役に中身は無く、4 番の種類は知らない。
+        for tag in [2, 3] {
+            assert!(matches!(Entry::<u32>::load(&[tag, 1, 0]), Err(LoadError::Malformed)));
+        }
+        assert!(matches!(Entry::<u32>::load(&[4, 0]), Err(LoadError::Newer)));
+    }
+
     #[test]
     fn a_retired_slot_stays_retired_in_a_copy() {
         let mut arena: Things = Arena::starting_at(InstanceId::new(1), 2, NonZeroU32::MAX);

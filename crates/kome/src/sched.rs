@@ -39,6 +39,7 @@
 //! }
 //! ```
 
+use crate::save::{LoadError, Persist, Restore, Writer, persist_newtype};
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ProcessId, ThreadId};
 use crate::kernel::{InstanceId, Kernel, Lent};
@@ -678,5 +679,19 @@ impl Kernel {
     #[must_use]
     pub fn ready_count(&self) -> usize {
         self.ready.len()
+    }
+}
+
+persist_newtype!(Budget(u64), WorkerId(u32), RunGen(u64));
+
+impl Persist for Priority {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        u32::from(self.get()).save(out)
+    }
+}
+
+impl Restore for Priority {
+    fn load(input: &[u8]) -> Result<Priority, LoadError> {
+        u8::try_from(u32::load(input)?).map(Priority::new).map_err(|_| LoadError::Malformed)
     }
 }

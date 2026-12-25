@@ -8,7 +8,7 @@ use kome::{
     Both,
     Access, AccessError, AddrWidth, BackingId, BackingOffset, Budget, CancelReply, ChannelId, ChannelSpec, Completion, CompletionKind,
     Deadline, Duration, Effect, End, Error, ExitCode, GuestAddr, GuestRange, HostError, InstanceId, Instant, Interruptible, IoId, IoLinks,
-    IoOutcome, IoPhase, Kernel, Limits, MapSource, MemFault, MemFaultKind, NotRelinquished, ObjectId, PageSize, Parcel, Period, Priority, ProcessId, ProcessPhase, Prot, Quota,
+    IoOutcome, IoPhase, Kernel, Limits, LoadError, MapSource, MemFault, MemFaultKind, NotRelinquished, ObjectId, PageSize, Parcel, Period, Priority, ProcessId, ProcessPhase, Prot, Quota,
     Received, Refusal, Resource, RunPermit, Sent, SignalMode, SignalOp, SignalSpec, Start, Stop, Tag, ThreadId, ThreadPhase, ThreadFate, Timekeeper, TimerId, WaitMode, WaitOutcome,
     WaitStart, WorkerId, Input, guest_read, guest_write_watched, map_observed, privatize_observed, PrivatizeError, protect_observed, unmap_observed,
 };
@@ -2076,7 +2076,7 @@ impl Sim {
                 }
             }
             51 => {
-                // 写しを取り、別の実行インスタンスとして復元して、以後はそちらを動かす。
+                // 状態を書き出し、別の実行インスタンスとして読み込んで、以後はそちらを動かす。
                 if r.below(4) != 0 {
                     return Ok(Outcome::Skipped);
                 }
@@ -2087,26 +2087,46 @@ impl Sim {
                 if snapshot.restore(self.k.instance()).err() != Some(Error::Refused(Refusal::SameInstance)) {
                     return Err("同じ実行インスタンスとして復元できた".to_owned());
                 }
-                let quiet = self.held.is_empty() && self.in_flight.is_empty();
+                let saved = match self.k.save() {
+                    Ok(saved) if self.held.is_empty() => saved,
+                    Err(Error::Refused(Refusal::PermitsLent)) if !self.held.is_empty() => return Ok(Outcome::Skipped),
+                    other => return Err(format!("書き出しの受理が状況と合わない: {other:?}")),
+                };
                 let next = InstanceId::new(self.restores.saturating_add(100));
-                match snapshot.restore(next) {
-                    Ok((restored, keeper)) if quiet => {
-                        if keeper.instance() != next || restored.instance() != next || restored.census() != self.k.census() {
-                            return Err("復元した状態が写しと違う".to_owned());
-                        }
-                        self.k = restored;
-                        self.keeper = Some(keeper);
-                        self.fast.restored();
-                        self.restores = self.restores.saturating_add(1);
-                        Outcome::Accepted
-                    }
-                    Ok(_) => return Err("実行権か I/O が外に残っている写しを復元できた".to_owned()),
-                    Err(Error::Refused(Refusal::PermitsLent)) if !self.held.is_empty() => Outcome::Skipped,
-                    Err(Error::Refused(Refusal::IoInFlight)) if self.held.is_empty() && !self.in_flight.is_empty() => {
-                        Outcome::Skipped
-                    }
-                    Err(error) => return Err(format!("復元の拒否が状況と合わない: {error:?}")),
+                if Kernel::load(saved.as_bytes(), self.k.instance()).err() != Some(LoadError::Kernel(Error::Refused(Refusal::SameInstance))) {
+                    return Err("保存した側と同じ実行インスタンスとして読み込めた".to_owned());
                 }
+                let (loaded, keeper) = Kernel::load(saved.as_bytes(), next).map_err(|error| format!("読み込めない: {error:?}"))?;
+                // 応答待ちの I/O が無ければ、読み込んだ状態は写しからの復元と欄ごとに一致する。
+                match snapshot.restore(next) {
+                    Ok((restored, _)) if self.in_flight.is_empty() => {
+                        if loaded != restored {
+                            return Err("読み込んだ状態が、写しから復元した状態と違う".to_owned());
+                        }
+                    }
+                    Err(Error::Refused(Refusal::IoInFlight)) if !self.in_flight.is_empty() => {}
+                    other => return Err(format!("復元の受理が状況と合わない: {:?}", other.err())),
+                }
+                // 開始の要求がまだ積まれているものは、読み込んだ側が取り出したときに届く。
+                let queued: BTreeSet<IoId> = (0..self.k.pending_effects())
+                    .filter_map(|at| match self.k.peek_effect(at) {
+                        Some(Effect::IoSubmit { io }) => Some(io),
+                        _ => None,
+                    })
+                    .collect();
+                let taken: BTreeSet<IoId> = self.in_flight.iter().copied().filter(|io| !queued.contains(io)).collect();
+                if loaded.unanswered_ios().collect::<BTreeSet<_>>() != taken {
+                    return Err("応答待ちの I/O が、ホストが取り出したまま終えていないものと違う".to_owned());
+                }
+                self.reached.insert(if taken.is_empty() { "load:quiet" } else { "load:in_flight" });
+                if keeper.instance() != next || loaded.instance() != next || loaded.census() != self.k.census() {
+                    return Err("読み込んだ状態が保存した状態と違う".to_owned());
+                }
+                self.k = loaded;
+                self.keeper = Some(keeper);
+                self.fast.restored();
+                self.restores = self.restores.saturating_add(1);
+                Outcome::Accepted
             }
             52 => {
                 let Some(process) = r.prefer(&self.processes, self.alive()) else { return Ok(Outcome::Skipped) };

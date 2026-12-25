@@ -9,6 +9,7 @@
 //!
 //! 対象の無い待機は成立しない。期限だけで終わる (一定時間の休止)。
 
+use crate::save::{persist_enum, persist_record};
 use crate::effect::Effect;
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ThreadId};
@@ -529,3 +530,13 @@ pub(crate) fn decide(mode: WaitMode, counts: impl IntoIterator<Item = Result<u64
         WaitMode::All => (any_target && all).then_some(WaitOutcome::AllSignaled),
     })
 }
+
+persist_record!(Wait { 1 => targets, 2 => mode, 3 => due, 4 => interruptible } derived { unset: 0 });
+persist_enum!(WaitMode { 1 => Any {}, 2 => All {} });
+persist_enum!(Interruptible { 1 => Yes {}, 2 => No {} });
+persist_enum!(WaitOutcome {
+    1 => Signaled { 1 => index as index },
+    2 => AllSignaled {},
+    3 => TimedOut {},
+    4 => Interrupted {},
+});
