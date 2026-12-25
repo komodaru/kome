@@ -2584,6 +2584,15 @@ fn audit_names_every_violation_it_can_report() {
             ("通信路が持てるバイト数の合計が一致しない", piped(|k, _, _| k.limits = k.limits.with_channel_bytes(1))),
             ("通信路が、容量ぶんの記憶域を持っていない", piped(|k, _, c| k.channels.get_mut(c).unwrap().frames.corrupt_capacity())),
             ("資源の固定数が一致しない", piped(|k, _, c| k.channels.get_mut(c).unwrap().frames.clear())),
+            ("この状態も祖先も発行していない ID の項目がある", bent(|w| w.k.lineage = crate::id::Lineage::new(InstanceId::new(44)))),
+            ("期限の登録順が、まだ配っていない番号である", bent(|w| {
+                let first = w.k.due.get(0).unwrap().seq;
+                w.k.seq = first;
+            })),
+            ("無い資源を指す記録がある", bent(|w| {
+                let lone = event(&mut w.k, w.p);
+                w.k.objects.remove(lone).unwrap();
+            })),
             (
                 "実体の参照の数が一致しない",
                 piped(|k, p, _| {
@@ -6745,4 +6754,286 @@ fn the_shared_heap_steps_agree_with_a_sorted_list_over_long_runs() {
             }
         }
     }
+}
+
+// ---- 保存と読み込み ----
+
+/// 保存する種類の値を一通り持つ状態。
+fn eventful() -> Kernel {
+    let mut k = kernel_with(Limits::DEFAULT.with_workers(2).with_effects(4096));
+    let (p, _) = process(&mut k);
+    let (q, _) = ok!(k, k.create_process(AddrWidth::Bits64, PageSize::new(PAGE).unwrap()));
+    ok!(k, k.set_quota(q, Quota::UNLIMITED.with_threads(9)));
+    let (event, tickets) = (event(&mut k, p), semaphore(&mut k, p, 0, 5));
+    let threads: [ThreadId; 4] = core::array::from_fn(|_| {
+        thread(&mut k, p);
+        trap(&mut k, W0)
+    });
+    let ready = thread(&mut k, p).0;
+    ok!(k, k.set_priority(ready, Priority::new(7)));
+    thread(&mut k, q);
+    ok!(k, k.create_thread(q, Start::Suspended));
+    let [any, all, forever, _servicing] = threads;
+    ok!(k, k.wait(any, &[event, tickets], WaitMode::Any, Deadline::At(at(900)), Interruptible::Yes));
+    ok!(k, k.wait(all, &[tickets, event], WaitMode::All, Deadline::At(at(700)), Interruptible::No));
+    assert_eq!(wait_any(&mut k, forever, &[tickets]), WaitStart::Blocked);
+    let timers: [TimerId; 3] = core::array::from_fn(|_| ok!(k, k.create_timer(p, tickets)));
+    ok!(k, k.arm_timer(timers[0], at(500_000), Some(Period::new(Duration::from_nanos(200_000)).unwrap())));
+    ok!(k, k.arm_timer(timers[1], at(300), None));
+
+    let (code, data) = (ok!(k, k.create_backing(p, 4 * PAGE)), ok!(k, k.create_backing(p, 2 * PAGE)));
+    ok!(k, k.map(p, range(0x10000, 2 * PAGE), backed(code, PAGE), Prot::READ_EXECUTE));
+    ok!(k, k.map(p, range(0x20000, PAGE), backed(data, 0), Prot::READ.copy_on_write()));
+    ok!(k, k.map(p, range(0x30000, PAGE), backed(data, PAGE), Prot::READ_WRITE.guarded()));
+    ok!(k, k.map(p, range(0x40000, 3 * PAGE), MapSource::Reserved, Prot::NONE));
+
+    let mail = ok!(k, k.create_channel(p, ChannelSpec::messages(3).each_up_to(8)));
+    ok!(k, k.send(p, mail.channel(), b"kome", Some(Parcel::Backing(data))));
+    ok!(k, k.send(p, mail.channel(), &[], Some(Parcel::Object(event))));
+    let stream = ok!(k, k.create_channel(p, ChannelSpec::stream(6)));
+    ok!(k, k.send(p, stream.channel(), &[0, 0xff, 0x80], None));
+
+    // 積まれたままの Effect を残す: 開始の要求と、回収の通知。
+    let ios: [IoId; 6] = core::array::from_fn(|_| ok!(k, k.prepare_io(p, IoLinks::NONE.with_notify(tickets))));
+    for io in ios.iter().skip(1).take(4) {
+        ok!(k, k.issue_io(*io));
+    }
+    drain(&mut k);
+    let here = k.instance();
+    let done = |io, outcome| Completion::new(here, CompletionKind::Io { io, outcome });
+    ok!(k, k.cancel_io(ios[2]));
+    ok!(k, k.complete(done(ios[3], IoOutcome::Failed { error: HostError::new(5), transferred: 1 })));
+    ok!(k, k.complete(done(ios[4], IoOutcome::Done { transferred: 300 })));
+    ok!(k, k.publish_io(ios[4]));
+    ok!(k, k.issue_io(ios[5]));
+    let gone = self::event(&mut k, q);
+    ok!(k, k.release_object(q, gone));
+    k
+}
+
+fn loaded(k: &Kernel, instance: u64) -> Kernel {
+    Kernel::load(k.save().unwrap().as_bytes(), InstanceId::new(instance)).unwrap().0
+}
+
+/// 中身を直接壊した状態は、保存できても読み込めない。
+fn refused_after(damage: impl FnOnce(&mut Kernel)) -> LoadError {
+    let mut k = eventful();
+    damage(&mut k);
+    Kernel::load(k.save().unwrap().as_bytes(), InstanceId::new(2)).err().unwrap()
+}
+
+fn inconsistent(error: LoadError) -> &'static str {
+    match error {
+        LoadError::Inconsistent(violation) => violation.detail(),
+        LoadError::Malformed | LoadError::Newer | LoadError::Kernel(_) => panic!("不変条件の違反ではない: {error:?}"),
+    }
+}
+
+/// 数え直した値も、ヒープの位置も、応答待ちの I/O も、保存したときと同じになる。
+#[test]
+fn a_loaded_state_equals_the_saved_one_field_by_field() {
+    let k = eventful();
+    let copy = k.duplicate(k.lineage.succeeded_by(InstanceId::new(2)).unwrap()).unwrap();
+    let mut once = loaded(&k, 2);
+    assert_eq!(once, copy);
+    once.audit().unwrap();
+    // 読み込んだ状態は動き続け、もう一度保存できる。
+    let (p, _) = process(&mut once);
+    thread(&mut once, p);
+    assert_eq!(loaded(&once, 3).census(), once.census());
+}
+
+#[test]
+fn a_lent_permit_cannot_be_saved() {
+    let (mut k, _, _, _, permit) = first_of_two_lent();
+    assert_eq!(k.save().err(), Some(Error::Refused(Refusal::PermitsLent)));
+    ok!(k, k.relinquish(permit, Stop::Yielded, Budget::new(1)));
+    assert!(k.save().is_ok());
+}
+
+#[test]
+fn a_save_is_loaded_only_as_another_instance() {
+    let k = eventful();
+    let same = Some(LoadError::Kernel(Error::Refused(Refusal::SameInstance)));
+    let load = |k: &Kernel, instance| Kernel::load(k.save().unwrap().as_bytes(), InstanceId::new(instance)).err();
+    assert_eq!(load(&k, 1), same);
+    let next = loaded(&k, 2);
+    assert_eq!((load(&next, 1), load(&next, 2), load(&next, 3)), (same, same, None));
+}
+
+/// 応答待ちの I/O は、完了するまで一覧に出る。前の実行インスタンス宛ての完了は受け取らない。
+#[test]
+fn a_request_in_flight_is_listed_until_it_completes() {
+    let k = eventful();
+    let mut next = loaded(&k, 2);
+    let waiting: Vec<(IoId, IoPhase)> = next.unanswered_ios().map(|io| (io, next.io_phase(io).unwrap())).collect();
+    let phases: Vec<IoPhase> = waiting.iter().map(|(_, phase)| *phase).collect();
+    assert_eq!(phases, [IoPhase::Issued, IoPhase::CancelRequested]);
+    let outcome = IoOutcome::Cancelled { transferred: 0 };
+    for (io, _) in &waiting {
+        let kind = CompletionKind::Io { io: *io, outcome };
+        assert_eq!(next.complete(Completion::new(k.instance(), kind)), Err(Error::Foreign));
+        assert_eq!(ok!(next, next.complete(Completion::new(next.instance(), kind))), IoSettled::Held(outcome));
+    }
+    assert_eq!(next.unanswered_ios().count(), 0);
+    // 積まれたままだった開始の要求は、取り出した後で一覧に出る。
+    let submitted: Vec<IoId> = drain(&mut next)
+        .into_iter()
+        .filter_map(|effect| if let Effect::IoSubmit { io } = effect { Some(io) } else { None })
+        .collect();
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(next.unanswered_ios().collect::<Vec<_>>(), submitted);
+}
+
+/// 前の版が書いた保存は読めて、今の版は最後のものと同じ列を書く。
+///
+/// ファイルは一度置いたら書き換えない。形式を変えたら、今の列を次の番号のファイルに置いて `SAVES` に足す。
+/// 32 ビットの Wasm でも同じ試験が走るので、保存がホストの幅に依らないことも確かめる。
+#[test]
+fn saves_of_every_released_format_still_load() {
+    const SAVES: [&str; 1] = [include_str!("../testdata/save/1.hex")];
+    let made: String = eventful().save().unwrap().as_bytes().chunks(32).map(|line| line.iter().map(|b| format!("{b:02x}")).collect::<String>() + "\n").collect();
+    assert!(SAVES.last() == Some(&made.as_str()), "今の版が書く列が最後の保存と違う。形式を変えたなら次の番号で置く:\n{made}");
+    for saved in SAVES {
+        let digits: Vec<u8> = saved.bytes().filter(u8::is_ascii_hexdigit).collect();
+        let bytes: Vec<u8> = digits.chunks(2).map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap()).collect();
+        let (k, _) = Kernel::load(&bytes, InstanceId::new(2)).unwrap();
+        assert_eq!(k.census(), eventful().census());
+    }
+}
+
+/// どの一バイトを変えても、どこで切っても、読み込みは拒むか、不変条件を満たす状態を返す。
+#[test]
+fn a_damaged_save_is_refused_or_loads_a_consistent_state() {
+    let saved = eventful().save().unwrap();
+    let saved = saved.as_bytes();
+    let step = if cfg!(miri) { 401 } else { 1 };
+    let mut refused = 0usize;
+    let mut check = |bytes: &[u8]| match Kernel::load(bytes, InstanceId::new(2)) {
+        Ok((k, _)) => k.audit().unwrap(),
+        Err(_) => refused += 1,
+    };
+    for at in (0..saved.len()).step_by(step) {
+        check(saved.get(..at).unwrap());
+        for change in [0x01u8, 0x80, 0xff] {
+            let mut bytes = saved.to_vec();
+            *bytes.get_mut(at).unwrap() ^= change;
+            check(&bytes);
+        }
+    }
+    assert!(refused > saved.len() / step, "拒んだのは {refused} 回だけ");
+}
+
+#[test]
+fn a_save_of_another_shape_is_named() {
+    let load = |bytes: &[u8]| Kernel::load(bytes, InstanceId::new(2)).err().unwrap();
+    assert_eq!(load(b""), LoadError::Malformed);
+    assert_eq!(load(b"kome\x02"), LoadError::Newer);
+    assert_eq!(load(b"kome\x01"), LoadError::Malformed);
+    // 知らない欄 (16 番) と、二つある欄。
+    assert_eq!(load(b"kome\x01\x10\x00"), LoadError::Newer);
+    assert_eq!(load(b"kome\x01\x03\x01\x00\x03\x01\x00"), LoadError::Malformed);
+}
+
+#[test]
+fn values_outside_their_type_are_malformed() {
+    use crate::save::Restore;
+    let malformed = LoadError::Malformed;
+    // 64 ビットを超える数、続きの無い数、最も短くない数。
+    assert_eq!(u64::load(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]), Ok(u64::MAX));
+    assert_eq!(u64::load(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]), Err(malformed));
+    assert_eq!(u64::load(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x81, 0x01]), Err(malformed));
+    assert_eq!(u64::load(&[0x80]), Err(malformed));
+    assert_eq!(u64::load(&[0x80, 0x00]), Err(malformed));
+    assert_eq!(u64::load(&[1, 1]), Err(malformed));
+    assert_eq!(u32::load(&[0xff, 0xff, 0xff, 0xff, 0x1f]), Err(malformed));
+    assert_eq!(bool::load(&[2]), Err(malformed));
+    assert_eq!(Priority::load(&[0x80, 0x02]), Err(malformed));
+    assert_eq!(PageSize::load(&[3]), Err(malformed));
+    assert_eq!(Period::load(&[0]), Err(malformed));
+    assert_eq!(core::num::NonZeroU32::load(&[0]), Err(malformed));
+    // 書ける権限と書き込み時コピーを同時に持つ権限。
+    assert_eq!(Prot::load(&[1, 1, 1, 2, 1, 1, 3, 1, 0, 4, 1, 0, 5, 1, 1]), Err(malformed));
+    // 種類の番号の後ろに余りがある、中身の無い種類に中身がある、知らない種類。
+    assert_eq!(WaitMode::load(&[1, 0, 0]), Err(malformed));
+    assert_eq!(WaitMode::load(&[3, 0]), Err(LoadError::Newer));
+    assert_eq!(Run::load(&[1, 1, 0]), Err(malformed));
+    assert_eq!(Run::load(&[4, 0]), Err(LoadError::Newer));
+}
+
+#[test]
+fn a_save_that_names_a_missing_entry_is_refused() {
+    // 保持だけが指す資源を表から消す。数の照合は、表にある資源しか見ない。
+    let detail = inconsistent(refused_after(|k| {
+        let p = k.processes.next_from(0).unwrap();
+        let object = k.create_object(p, SignalSpec::new(SignalMode::Keep, 1)).unwrap();
+        k.objects.remove(object).unwrap();
+    }));
+    assert_eq!(detail, "無い資源を指す記録がある");
+}
+
+#[test]
+fn a_save_from_no_known_instance_is_refused() {
+    let detail = inconsistent(refused_after(|k| k.lineage = crate::id::Lineage::new(InstanceId::new(44))));
+    assert_eq!(detail, "この状態も祖先も発行していない ID の項目がある");
+}
+
+#[test]
+fn a_save_with_an_order_not_handed_out_is_refused() {
+    let detail = inconsistent(refused_after(|k| {
+        k.seq = k.due.iter().map(|entry| entry.seq).max().unwrap();
+        while let Some(first) = k.ready.get(0).copied() {
+            k.suspend_thread(first.thread).unwrap();
+        }
+    }));
+    assert_eq!(detail, "期限の登録順が、まだ配っていない番号である");
+}
+
+#[test]
+fn a_save_over_its_own_limits_is_refused() {
+    let over = |limits: Limits| refused_after(|k| k.limits = limits);
+    let limits = *eventful().limits();
+    assert_eq!(over(limits.with_threads(3)), LoadError::Kernel(Error::Exhausted(Resource::Threads)));
+    assert_eq!(over(limits.with_effects(4)), LoadError::Kernel(Error::Exhausted(Resource::Effects)));
+}
+
+/// 中断の要求は実行権を貸している間だけあるので、保存に入らない。入っていれば拒む。
+#[test]
+fn a_save_with_an_interrupt_is_refused() {
+    let error = refused_after(|k| {
+        let thread = k.threads.next_from(0).unwrap();
+        k.effects.promise(1).unwrap();
+        k.effects.emit_interrupt(W0, thread, RunGen::new(1)).unwrap();
+    });
+    assert_eq!(error, LoadError::Kernel(Error::Broken(Invariant::EffectsKept)));
+}
+
+/// 欄を足した後の版は、前の保存を決めた値で読み、やめた欄を読み飛ばす。前の版は、知らない欄を拒む。
+#[test]
+fn a_later_version_reads_the_fields_an_earlier_one_wrote() {
+    use crate::save::{Persist, Restore, Writer, persist_record};
+    #[derive(Debug, PartialEq)]
+    struct Before {
+        kept: u64,
+        dropped: u32,
+    }
+    #[derive(Debug, PartialEq)]
+    struct After {
+        added: Option<u64>,
+        kept: u64,
+    }
+    persist_record!(Before { 1 => kept, 2 => dropped });
+    persist_record!(After { 3 => added or Some(8), 1 => kept } retired [2]);
+    let written = |value: &dyn Fn(&mut Writer) -> Result<(), Error>| {
+        let mut out = Writer::new();
+        value(&mut out).unwrap();
+        out.as_slice().to_vec()
+    };
+    let old = written(&|out| Before { kept: 300, dropped: 9 }.save(out));
+    assert_eq!(After::load(&old), Ok(After { added: Some(8), kept: 300 }));
+    let new = written(&|out| After { added: None, kept: 1 }.save(out));
+    assert_eq!(After::load(&new), Ok(After { added: None, kept: 1 }));
+    assert_eq!(Before::load(&new), Err(LoadError::Newer));
+    assert_eq!(Before::load(&[]), Err(LoadError::Malformed));
+    assert!(!crate::save::distinct(&[1, 2, 3, 2]) && crate::save::distinct(&[1, 2, 3]));
 }

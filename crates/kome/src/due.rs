@@ -6,6 +6,7 @@
 //! 詰め直しと、外すたびの線形の探索と、`advance` が先頭を一つずつ抜く手数が期限の数に比例していた
 //! (自前レビュー 538391c P1)。
 
+use crate::save::persist_record;
 use crate::error::{Error, Invariant};
 use crate::heap::{self, Ordered};
 use crate::id::{Arena, kind};
@@ -222,3 +223,5 @@ fn seat(booking: &mut Booking, entry: DueEntry, at: usize) -> Result<(), Error> 
     booking.place = at;
     Ok(())
 }
+
+persist_record!(Booking { 1 => at, 2 => seq } derived { place: 0 });

@@ -9,6 +9,7 @@
 //!
 //! TEB・TLS の配置、APC、signal、例外の規則は Personality が持つ。
 
+use crate::save::{LoadError, Persist, Restore, Writer, persist_record, variant};
 use crate::effect::Effect;
 use crate::error::{Error, Invariant, Refusal, Resource};
 use crate::id::{ObjectId, ProcessId, ThreadId};
@@ -364,5 +365,34 @@ impl Kernel {
         self.unpin(entry.exit_signal)?;
         self.effects.emit(Effect::ThreadExited { thread, process, code })?;
         if last { self.finish_process(process) } else { Ok(()) }
+    }
+}
+
+persist_record!(Thread { 1 => process, 2 => exit_signal, 3 => run, 4 => suspend, 5 => kill, 6 => run_gen, 7 => executed, 8 => priority, 9 => turn } derived { queued: None, spare: List::new() });
+
+/// 実行中のスレッドは保存しない。保存は実行権を貸していないときだけ受け付ける。
+impl Persist for Run {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        match self {
+            Run::Ready => out.field(1, &None::<Wait>),
+            Run::Running { .. } => Err(Error::Broken(Invariant::RunOnePermit)),
+            Run::Servicing => out.field(2, &None::<Wait>),
+            Run::Blocked(wait) => {
+                out.number(3)?;
+                out.chunk(|out| wait.save(out))
+            }
+        }
+    }
+}
+
+impl Restore for Run {
+    fn load(input: &[u8]) -> Result<Run, LoadError> {
+        match variant(input)? {
+            (1, []) => Ok(Run::Ready),
+            (2, []) => Ok(Run::Servicing),
+            (3, wait) => Wait::load(wait).map(Run::Blocked),
+            (1 | 2, [..]) => Err(LoadError::Malformed),
+            (0 | 4..=u64::MAX, [..]) => Err(LoadError::Newer),
+        }
     }
 }

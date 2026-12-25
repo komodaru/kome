@@ -1,5 +1,6 @@
 //! [`Kernel`]: 一つの実行インスタンスの制御状態。
 
+use crate::save::{persist_enum, persist_newtype, persist_record};
 use crate::effect::{Effect, Effects};
 use crate::error::{Error, Refusal};
 use crate::id::{Arena, Lineage, ThreadId, TimerId, kind};
@@ -319,7 +320,7 @@ impl Kernel {
     /// - 前: `lineage` は `self.lineage` と同じか、その後継である
     /// - 拒む: 表を写す確保に失敗したら `Exhausted(HostMemory)`
     /// - 後: 欄が全て等しく、これから作る資源の発行元が `lineage` の実行インスタンスである写し
-    fn duplicate(&self, lineage: Lineage) -> Result<Kernel, Error> {
+    pub(crate) fn duplicate(&self, lineage: Lineage) -> Result<Kernel, Error> {
         let instance = lineage.instance();
         let Kernel {
             lineage: _,
@@ -484,3 +485,7 @@ impl PartialEq<Snapshot> for Kernel {
         *self == other.state
     }
 }
+
+persist_newtype!(InstanceId(u64));
+persist_record!(DueEntry { 1 => at, 2 => seq, 3 => what });
+persist_enum!(Due { 1 => Wait { 1 => 0 as thread }, 2 => Timer { 1 => 0 as timer } });

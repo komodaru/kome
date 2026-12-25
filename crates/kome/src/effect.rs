@@ -7,6 +7,7 @@
 //! 予約できなければ受理前に `Exhausted(Effects)` を返す。予約済みの `Effect` を出す
 //! 操作 (`emit`) は確保せず、失敗しない (台帳 FX-1)。
 
+use crate::save::{Persist, Writer, persist_enum};
 use crate::error::{Error, Invariant, Resource};
 use crate::id::{BackingId, IoId, ObjectId, ProcessId, ThreadId};
 use crate::io::IoOutcome;
@@ -128,6 +129,25 @@ pub enum CompletionKind {
 }
 
 plain_try_clone!(Effect);
+
+/// 保存するのは積まれた `Effect` だけである。予約の数は状態から数え直す。
+impl Persist for Effects {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        self.queue.save(out)
+    }
+}
+
+persist_enum!(Effect {
+    1 => Interrupt { 1 => worker as worker, 2 => thread as thread, 3 => run as run },
+    2 => WaitDone { 1 => thread as thread, 2 => outcome as outcome },
+    3 => ThreadExited { 1 => thread as thread, 2 => process as process, 3 => code as code },
+    4 => ProcessExited { 1 => process as process, 2 => code as code },
+    5 => ProcessReclaimed { 1 => process as process },
+    6 => ObjectReclaimed { 1 => object as object },
+    7 => BackingReclaimed { 1 => backing as backing },
+    8 => IoSubmit { 1 => io as io },
+    9 => IoCancel { 1 => io as io },
+});
 
 impl TryClone for Effects {
     fn try_clone(&self) -> Result<Effects, Error> {
@@ -363,6 +383,12 @@ impl Effects {
         if removed.is_some() {
             self.interrupts = self.interrupts.saturating_sub(1);
         }
+    }
+
+    /// # 契約
+    /// - 後: `io` の開始の要求がキューに残っていれば真
+    pub(crate) fn submitting(&self, io: IoId) -> bool {
+        self.queue.iter().any(|effect| matches!(effect, Effect::IoSubmit { io: asked } if *asked == io))
     }
 
     /// # 契約

@@ -261,6 +261,11 @@ crates/kome/src/process.rs#Kernel::quota	tla	Mappings
 crates/kome/src/process.rs#Kernel::set_quota	tla	Mappings
 crates/kome/src/process.rs#Kernel::thread_count	tla	RunPermits
 crates/kome/src/runq.rs	kani	the_lending_order_is_a_strict_total_order
+crates/kome/src/save.rs	tla	IoLifecycle
+crates/kome/src/save.rs#Kernel::load	tla	IoLifecycle
+crates/kome/src/save.rs#Kernel::save	tla	IoLifecycle
+crates/kome/src/save.rs#Kernel::unanswered_ios	tla	IoLifecycle
+crates/kome/src/save.rs#Saved::as_bytes	tla	IoLifecycle
 crates/kome/src/sched.rs#Budget::get	kani	every_number_type_gives_back_what_it_was_made_from
 crates/kome/src/sched.rs#Budget::new	kani	a_stop_reason_is_accepted_only_when_it_fits
 crates/kome/src/sched.rs#Kernel::abandon_run	tla	RunPermits

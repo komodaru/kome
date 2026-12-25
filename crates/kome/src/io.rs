@@ -21,6 +21,7 @@ use crate::error::{Error, Invariant, Refusal};
 use crate::id::{IoId, ObjectId, ProcessId};
 use crate::kernel::Kernel;
 use crate::process::{Life, Metered};
+use crate::save::{persist_enum, persist_newtype, persist_record};
 use crate::store::plain_try_clone;
 
 /// ホストが報告する失敗の番号。意味はホスト実装とサービスの間で決める。
@@ -505,6 +506,21 @@ impl Kernel {
         }
     }
 }
+
+persist_newtype!(HostError(u32));
+persist_record!(Io { 1 => process, 2 => target, 3 => notify, 4 => state });
+persist_enum!(IoState {
+    1 => Prepared {},
+    2 => Issued {},
+    3 => CancelRequested {},
+    4 => Settled { 1 => 0 as outcome },
+    5 => Published { 1 => 0 as outcome },
+});
+persist_enum!(IoOutcome {
+    1 => Done { 1 => transferred as transferred },
+    2 => Failed { 1 => error as error, 2 => transferred as transferred },
+    3 => Cancelled { 1 => transferred as transferred },
+});
 
 #[cfg(test)]
 mod tests {

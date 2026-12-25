@@ -25,6 +25,8 @@
 //! let _ = kome::Limits::DEFAULT.with_min_period(kome::Duration::from_nanos(0));
 //! ```
 
+use crate::error::Error;
+use crate::save::{LoadError, Persist, Restore, Writer, persist_newtype};
 use core::num::NonZeroU64;
 
 /// 仮想単調時刻 (起点からのナノ秒)。日時や時差は Personality が持つ。
@@ -129,6 +131,20 @@ pub enum Deadline {
     At(Instant),
     /// 期限なし。
     Never,
+}
+
+persist_newtype!(Instant(u64));
+
+impl Persist for Period {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        self.get().nanos().save(out)
+    }
+}
+
+impl Restore for Period {
+    fn load(input: &[u8]) -> Result<Period, LoadError> {
+        Period::new(Duration::from_nanos(u64::load(input)?)).ok_or(LoadError::Malformed)
+    }
 }
 
 #[cfg(test)]

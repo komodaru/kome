@@ -72,7 +72,7 @@ const COVER_SH: &str = "scripts/ci/cover.sh";
 const COVER_RS: &str = "crates/kome-lint/src/cover.rs";
 const ISSUER_GUARD: &str = "if slot.generation != id.generation || slot.issuer != id.issuer {";
 const BACKING_UNCHARGED: &str = "maker.charged.backing_bytes = maker.charged.backing_bytes.checked_sub(len)";
-const CHARGED_AUDITED: &str = "ensure(process.charged == recount, Invariant::ProcessTree,";
+const CHARGED_AUDITED: &str = "ensure(process.charged == self.charged_of(id), Invariant::ProcessTree,";
 /// 割り当ての比べ方 (レビュー 3d324ba §1): 規則 process-quota が場所を確かめ、自己試験が消す行。
 const QUOTA_THREADS: &str = "self.ceiling(process, Metered::Threads).admit(count, count.saturating_add(1), Resource::ProcessThreads)?;";
 const QUOTA_TIMERS_BEFORE: &str = "        let before = self.alive(process)?.charged.timers;\n";
@@ -678,7 +678,7 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "unset-targets",
-        about: "「すべて」の待機は、数が 0 の対象の数を持ち、通知のたびに対象を全て見直さない。資源の数は Object の外から書けず、書くのは Kernel::set_count だけで、数が 0 と 0 でないの間を移ったときに待機列をたどって直す。資源が数える「すべて」の待機の数を書くのは、待機の登録と取り外しだけ (自前レビュー e1d5472 §P2)",
+        about: "「すべて」の待機は、数が 0 の対象の数を持ち、通知のたびに対象を全て見直さない。資源の数は Object の外から書けず、書くのは Kernel::set_count だけで、数が 0 と 0 でないの間を移ったときに待機列をたどって直す。資源が数える「すべて」の待機の数を書くのは、待機の登録と取り外し、保存を読み込んだときの数え直し (Kernel::recount) だけ (自前レビュー e1d5472 §P2)",
         check: unset_targets,
         keeps: &[
             Keep { path: OBJECT_RS, needle: "    count: u64,\n", why: "資源の数のフィールドは Object の外から見えない (書き換えを set_count に限る)", broken: "    pub(crate) count: u64,\n" },
@@ -1098,7 +1098,7 @@ pub const RULES: &[Rule] = &[
             |repo| repo.edit(IPC_RS, |text| text.replace(QUOTA_CHANNEL_BYTES, "")),
             |repo| repo.edit(TIMER_RS, |text| text.replace("self.ceiling(process, Metered::Timers).admit(", "Ok::<(), Error>(()).and(")),
             |repo| repo.edit("crates/kome/src/mem.rs", |text| text.replace(BACKING_UNCHARGED, "maker.charged.backing_bytes = maker.charged.backing_bytes.checked_sub(0)")),
-            |repo| repo.edit("crates/kome/src/audit.rs", |text| text.replace(CHARGED_AUDITED, "ensure(process.charged == process.charged || recount == recount, Invariant::ProcessTree,")),
+            |repo| repo.edit("crates/kome/src/audit.rs", |text| text.replace(CHARGED_AUDITED, "ensure(process.charged == process.charged, Invariant::ProcessTree,")),
         ],
     },
     Rule {
@@ -1486,7 +1486,7 @@ pub const RULES: &[Rule] = &[
             Keep { path: FAST_MODEL_RS, needle: "            if !self.writable.get(&process).is_some_and(|pages| pages.contains(&spot)) {", why: "速い経路で書ける頁が、書かれた頁に入っていることを確かめる", broken: "            if false {" },
             Keep { path: FAST_MODEL_RS, needle: "        if count != seen.len() || seen != writable || !wrote.is_subset(&seen) {", why: "取り出した書かれた頁を、モデルと比べる", broken: "        if false {" },
             Keep { path: SIM_RS, needle: "        self.fast.check(&self.spaces, PAGES.saturating_add(4))?;\n", why: "操作のたびに、全ての表の全ての頁をモデルと比べる", broken: "" },
-            Keep { path: SIM_RS, needle: "                        self.fast.restored();\n", why: "復元の後に、表を空にする", broken: "" },
+            Keep { path: SIM_RS, needle: "                self.fast.restored();\n", why: "復元の後に、表を空にする", broken: "" },
             Keep { path: SIM_TESTS_RS, needle: "        \"fast:code-not-written\",\n", why: "決定的シミュレーションが、変換したコードの頁への書き込みに到達することを確かめる", broken: "" },
             Keep { path: MEMORY_MD, needle: "検査: lint `fast-path`。", why: "速い経路の約束と検査の対応が文書にある", broken: "" },
             Keep { path: FAST_RS, needle: "    fn code_pages_refuse_a_page_of_another_granule() {", why: "粒度の違う頁の受け渡しの試験", broken: "    fn other_granule() {" },
@@ -2135,6 +2135,7 @@ fn unset_targets(repo: &Repo, report: &mut Report) {
         "                object.all_waiters = object.all_waiters.checked_add(1).ok_or(Error::Broken(Invariant::WaitOnce))?;\n",
         "                object.all_waiters = object.all_waiters.checked_sub(1).ok_or(Error::Broken(Invariant::WaitOnce))?;\n",
     ];
+    const RECOUNT_ALL: &str = "            object.all_waiters = narrow(all)?;\n";
     let object = repo.text(OBJECT_RS);
     let writes = object.matches(".count = ").count().saturating_add(object.matches(".count += ").count()).saturating_add(object.matches(".count -= ").count());
     if writes != ALLOWED_COUNT.len() || ALLOWED_COUNT.iter().any(|allowed| !object.contains(allowed)) {
@@ -2142,7 +2143,11 @@ fn unset_targets(repo: &Repo, report: &mut Report) {
     }
     for (path, text) in kernel_files(repo) {
         let writes = ["all_waiters = ", "all_waiters += ", "all_waiters -= "].iter().map(|write| text.matches(write).count()).fold(0usize, usize::saturating_add);
-        let allowed = if path == WAIT_RS { ALLOWED_ALL.iter().filter(|allowed| text.contains(*allowed)).count() } else { 0 };
+        let allowed = if path == WAIT_RS {
+            ALLOWED_ALL.iter().filter(|allowed| text.contains(*allowed)).count()
+        } else {
+            usize::from(path == AUDIT_RS && text.contains(RECOUNT_ALL))
+        };
         if writes != allowed || (path == WAIT_RS && allowed != ALLOWED_ALL.len()) {
             report.add_at(repo, path, "all_waiters", "資源の数える「すべて」の待機の数を、待機の登録と取り外しの外で書いている");
         }

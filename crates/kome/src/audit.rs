@@ -6,10 +6,11 @@
 //! testkit の履歴の監視が受け持つ。
 
 use crate::effect::Effect;
-use crate::error::Invariant;
-use crate::id::{BackingId, ObjectId, ProcessId};
+use crate::error::{Error, Invariant, Resource};
+use crate::id::{BackingId, ChannelId, ObjectId, ProcessId};
+use crate::object::Object;
 use crate::io::IoState;
-use crate::ipc::{Carried, ChannelSpec, Parcel};
+use crate::ipc::{Carried, ChannelSpec, End, Parcel};
 use crate::kernel::{Due, Kernel};
 use crate::mem::MapSource;
 use crate::addr::Prot;
@@ -58,6 +59,13 @@ fn count(items: impl Iterator) -> u64 {
     u64::try_from(items.count()).unwrap_or(u64::MAX)
 }
 
+/// # 契約
+/// - 拒む: 32 ビットを超えれば `Exhausted(Identifiers)`
+/// - 後: 同じ値
+fn narrow(value: u64) -> Result<u32, Error> {
+    u32::try_from(value).map_err(|_| Error::Exhausted(Resource::Identifiers))
+}
+
 impl Kernel {
     /// すべての不変条件を検査する。最初に見つかった違反を返す。
     ///
@@ -77,6 +85,7 @@ impl Kernel {
         self.audit_memory()?;
         self.audit_channels()?;
         self.audit_charged()?;
+        self.audit_references()?;
         self.audit_effects()
     }
 
@@ -91,7 +100,16 @@ impl Kernel {
             && self.timers.consistent()
             && self.ios.consistent()
             && self.channels.consistent();
-        ensure(consistent, Invariant::IdFresh, "表の空きスロットと生存数が一致しない")
+        ensure(consistent, Invariant::IdFresh, "表の空きスロットと生存数が一致しない")?;
+        let lineage = &self.lineage;
+        let issued = self.processes.issued_within(lineage)
+            && self.threads.issued_within(lineage)
+            && self.objects.issued_within(lineage)
+            && self.backings.issued_within(lineage)
+            && self.timers.issued_within(lineage)
+            && self.ios.issued_within(lineage)
+            && self.channels.issued_within(lineage);
+        ensure(issued, Invariant::IdFresh, "この状態も祖先も発行していない ID の項目がある")
     }
 
     /// 確保しない操作 (解放、終了、起床、実行権の貸し出し、`Effect` の発行) が使う容量が、
@@ -215,40 +233,204 @@ impl Kernel {
     }
 
     /// # 契約
+    /// - 後: `process` が作った生きているタイマの数、実体の長さの合計、通信路の記憶域の合計
+    fn charged_of(&self, process: ProcessId) -> Charged {
+        let mut charged = Charged::NONE;
+        for (_, timer) in self.timers.iter() {
+            if timer.process == process {
+                charged.timers = charged.timers.saturating_add(1);
+            }
+        }
+        for (_, backing) in self.backings.iter() {
+            if backing.owner == process {
+                charged.backing_bytes = charged.backing_bytes.saturating_add(backing.len);
+            }
+        }
+        for (_, channel) in self.channels.iter() {
+            if channel.owner == process {
+                charged.channel_bytes = charged.channel_bytes.saturating_add(channel.footprint);
+            }
+        }
+        charged
+    }
+
+    /// # 契約
+    /// - 後: `process` が送って通信路にある (資源の, 実体の) 数
+    fn carried_by(&self, process: ProcessId) -> (u32, u32) {
+        let (mut objects, mut backings) = (0u32, 0u32);
+        for (_, channel) in self.channels.iter() {
+            for frame in channel.frames.iter() {
+                match frame.carried {
+                    Some(Carried { parcel: Parcel::Object(_), sender }) if sender == process => objects = objects.saturating_add(1),
+                    Some(Carried { parcel: Parcel::Backing(_), sender }) if sender == process => backings = backings.saturating_add(1),
+                    Some(_) | None => {}
+                }
+            }
+        }
+        (objects, backings)
+    }
+
+    /// # 契約
+    /// - 後: 全てのプロセスが `object` を保持している数の合計
+    fn handles_of(&self, object: ObjectId) -> u64 {
+        self.processes.iter().map(|(_, process)| u64::from(process.objects.count_of(object))).fold(0u64, u64::saturating_add)
+    }
+
+    /// # 契約
+    /// - 後: 全てのプロセスが通信路の端 `end` を保持している数の合計
+    fn ends_held(&self, channel: ChannelId, end: End) -> u64 {
+        self.processes
+            .iter()
+            .map(|(_, process)| {
+                u64::from(match end {
+                    End::Send => process.senders.count_of(channel),
+                    End::Receive => process.receivers.count_of(channel),
+                })
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// # 契約
+    /// - 後: `backing` を実行できる権限で見せているマッピングの数
+    fn code_mappings(&self, backing: BackingId) -> u64 {
+        self.processes
+            .iter()
+            .map(|(_, process)| {
+                count(process.space.maps.iter().filter(|mapping| {
+                    mapping.prot.shows_code() && matches!(mapping.source, MapSource::Backing { backing: mapped, .. } if mapped == backing)
+                }))
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// # 契約
+    /// - 後: `object` を含む「すべて」の待機として、待機列に登録されている数
+    fn all_waiters_of(&self, object: &Object) -> u64 {
+        count(object.waiters.iter().filter(|waiter| {
+            self.threads.get(**waiter).is_some_and(|thread| matches!(&thread.run, Run::Blocked(wait) if wait.mode == WaitMode::All))
+        }))
+    }
+
+    /// # 契約
+    /// - 後: `targets` のうち数が 0 の対象の数
+    fn unset_among(&self, targets: &[ObjectId]) -> u64 {
+        count(targets.iter().filter(|target| self.objects.get(**target).is_some_and(|object| object.count() == 0)))
+    }
+
+    /// 保持、終了の通知、運んでいる資源が指す先が、表にあること。数の照合は表にある資源しか
+    /// 調べないので、無い資源を指す記録はここで見つける。
+    ///
+    /// # 契約
+    /// - 拒む: 無い資源を指す記録があれば `ObjectRefs` の違反 @test(a_save_that_names_a_missing_entry_is_refused)
+    /// - 後: 保持、終了の通知、運んでいる資源は、生きている項目を指す @inv(OBJ-1)
+    fn audit_references(&self) -> Result<(), Violation> {
+        let processes = self.processes.iter().all(|(_, process)| {
+            process.objects.ids().all(|id| self.objects.contains(id))
+                && process.backings.ids().all(|id| self.backings.contains(id))
+                && process.senders.ids().all(|id| self.channels.contains(id))
+                && process.receivers.ids().all(|id| self.channels.contains(id))
+                && (matches!(process.life, Life::Draining(_)) || self.objects.contains(process.exit_signal))
+        });
+        let threads = self.threads.iter().all(|(_, thread)| self.objects.contains(thread.exit_signal));
+        let parcels = self.channels.iter().all(|(_, channel)| {
+            channel.frames.iter().all(|frame| match frame.carried.map(|carried| carried.parcel) {
+                Some(Parcel::Object(id)) => self.objects.contains(id),
+                Some(Parcel::Backing(id)) => self.backings.contains(id),
+                None => true,
+            })
+        });
+        ensure(processes && threads && parcels, Invariant::ObjectRefs, "無い資源を指す記録がある")
+    }
+
+    /// 状態から数え直せる値を全て入れ直す。保存は元になる値だけを持つので、読み込みが使う。
+    /// 数え方は監査と同じ関数を使う。元になる値の誤りは、この後の監査が見つける。
+    ///
+    /// # 契約
+    /// - 拒む: 数が表現を超えるか容量を確保できなければ `Exhausted`、ヒープの項目に持ち主が無ければ `Broken`
+    /// - 後: 参照の数、バイト数の合計、割り当てに数える量、ヒープの中の位置が、状態と一致する
+    /// - 変える: self.processes, self.threads, self.objects, self.backings, self.channels, self.timers, self.ready, self.running, self.due, self.backing_bytes, self.channel_bytes
+    /// - 失敗: 変えうる self.processes, self.threads, self.objects, self.backings, self.channels, self.timers, self.ready, self.running, self.due, self.backing_bytes, self.channel_bytes — 読み込みは失敗した `Kernel` を捨てる
+    /// - 不変: 数え直した値は、監査が表から数える値と同じ @inv(OBJ-1) @inv(MEM-1) @inv(IPC-1) @inv(PROC-1)
+    pub(crate) fn recount(&mut self) -> Result<(), Error> {
+        let workers = usize::try_from(self.limits.workers()).map_err(|_| Error::Exhausted(Resource::HostMemory))?;
+        self.running.reserve_total(workers)?;
+        self.channel_bytes = 0;
+        let mut at = 0u32;
+        while let Some(id) = self.channels.next_from(at) {
+            at = id.slot().saturating_add(1);
+            let (senders, receivers) = (self.ends_held(id, End::Send), self.ends_held(id, End::Receive));
+            let channel = self.channels.get_mut(id).ok_or(Error::Broken(Invariant::ChannelKept))?;
+            channel.senders = narrow(senders)?;
+            channel.receivers = narrow(receivers)?;
+            channel.size_from_spec()?;
+            self.channel_bytes = self.channel_bytes.saturating_add(channel.footprint);
+        }
+        self.backing_bytes = 0;
+        let mut at = 0u32;
+        while let Some(id) = self.backings.next_from(at) {
+            at = id.slot().saturating_add(1);
+            let (holds, maps, limbo, transit) = self.backing_refs(id);
+            let executable = self.code_mappings(id);
+            let backing = self.backings.get_mut(id).ok_or(Error::Broken(Invariant::MemBackingAlive))?;
+            backing.holds = narrow(holds)?;
+            backing.maps = narrow(maps)?;
+            backing.limbo = narrow(limbo)?;
+            backing.transit = narrow(transit)?;
+            backing.executable = narrow(executable)?;
+            self.backing_bytes = self.backing_bytes.saturating_add(backing.len);
+        }
+        let mut at = 0u32;
+        while let Some(id) = self.processes.next_from(at) {
+            at = id.slot().saturating_add(1);
+            let charged = self.charged_of(id);
+            let (objects, backings) = self.carried_by(id);
+            let ios = count(self.ios.iter().filter(|(_, io)| io.process == id));
+            let process = self.processes.get_mut(id).ok_or(Error::Broken(Invariant::ProcessTree))?;
+            process.charged = charged;
+            process.ios = narrow(ios)?;
+            process.objects.set_carried(objects);
+            process.backings.set_carried(backings);
+            process.space.backed = process.space.count_mapped_bytes();
+        }
+        let mut at = 0u32;
+        while let Some(id) = self.objects.next_from(at) {
+            at = id.slot().saturating_add(1);
+            let handles = self.handles_of(id);
+            let pins = self.pins_of(id);
+            let all = self.objects.get(id).map_or(0, |object| self.all_waiters_of(object));
+            let object = self.objects.get_mut(id).ok_or(Error::Broken(Invariant::ObjectRefs))?;
+            object.handles = narrow(handles)?;
+            object.pins = narrow(pins)?;
+            object.all_waiters = narrow(all)?;
+        }
+        let threads = usize::try_from(self.threads.len()).map_err(|_| Error::Exhausted(Resource::HostMemory))?;
+        self.ready.reserve_total(threads)?;
+        let mut at = 0u32;
+        while let Some(id) = self.threads.next_from(at) {
+            at = id.slot().saturating_add(1);
+            let unset = match self.threads.get(id).map(|thread| &thread.run) {
+                Some(Run::Blocked(wait)) if wait.mode == WaitMode::All => self.unset_among(wait.targets.as_slice()),
+                Some(Run::Blocked(_) | Run::Ready | Run::Running { .. } | Run::Servicing) | None => 0,
+            };
+            let thread = self.threads.get_mut(id).ok_or(Error::Broken(Invariant::RunQueue))?;
+            if let Run::Blocked(wait) = &mut thread.run {
+                wait.unset = narrow(unset)?;
+            }
+        }
+        self.ready_rebuild()?;
+        self.due_rebuild()
+    }
+
+    /// # 契約
     /// - 拒む: プロセスが作った資源の量の記録が表から数え直した値と違えば `ProcessTree`、送って運ばれている資源の数が通信路の中身と違えば `ChannelKept` の違反 @test(audit_detects_a_thread_outside_its_process) @test(audit_names_every_violation_it_can_report)
     /// - 後: 各プロセスの `charged` は、そのプロセスが作った生きているタイマの数・実体の長さ・通信路の記憶域の合計と等しく、保持の運ばれている数は、そのプロセスが送って通信路にある資源の数と等しい @inv(PROC-1) @inv(IPC-1)
     fn audit_charged(&self) -> Result<(), Violation> {
         for (id, process) in self.processes.iter() {
             // 作った資源の量は、作るときと回収するときに数える。表から数え直した値と一致する。
             // 一つずつ足す素直な繰り返しで数える (要素の組を分ける閉包を fold に渡す形は、Flux の推論が扱えない)。
-            let mut recount = Charged::NONE;
-            for (_, timer) in self.timers.iter() {
-                if timer.process == id {
-                    recount.timers = recount.timers.saturating_add(1);
-                }
-            }
-            for (_, backing) in self.backings.iter() {
-                if backing.owner == id {
-                    recount.backing_bytes = recount.backing_bytes.saturating_add(backing.len);
-                }
-            }
-            for (_, channel) in self.channels.iter() {
-                if channel.owner == id {
-                    recount.channel_bytes = recount.channel_bytes.saturating_add(channel.footprint);
-                }
-            }
-            ensure(process.charged == recount, Invariant::ProcessTree, "プロセスが作った資源の量の記録が、表から数え直した値と合わない")?;
+            ensure(process.charged == self.charged_of(id), Invariant::ProcessTree, "プロセスが作った資源の量の記録が、表から数え直した値と合わない")?;
             // 送って運ばれている資源の数は、通信路の中身から数え直した値と一致する (自前レビュー 538391c S2)。
-            let (mut objects, mut backings) = (0u32, 0u32);
-            for (_, channel) in self.channels.iter() {
-                for frame in channel.frames.iter() {
-                    match frame.carried {
-                        Some(Carried { parcel: Parcel::Object(_), sender }) if sender == id => objects = objects.saturating_add(1),
-                        Some(Carried { parcel: Parcel::Backing(_), sender }) if sender == id => backings = backings.saturating_add(1),
-                        Some(_) | None => {}
-                    }
-                }
-            }
+            let (objects, backings) = self.carried_by(id);
             ensure(
                 process.objects.carried() == objects && process.backings.carried() == backings,
                 Invariant::ChannelKept,
@@ -375,11 +557,7 @@ impl Kernel {
     /// - 後: 資源の参照数と固定数は実際の保持者の数と一致する @inv(OBJ-1)
     fn audit_objects(&self) -> Result<(), Violation> {
         for (id, object) in self.objects.iter() {
-            let handles: u64 = self
-                .processes
-                .iter()
-                .map(|(_, process)| u64::from(process.objects.count_of(id)))
-                .fold(0u64, u64::saturating_add);
+            let handles = self.handles_of(id);
             ensure(u64::from(object.handles) == handles, Invariant::ObjectRefs, "資源の保持数が一致しない")?;
             ensure(u64::from(object.pins) == self.pins_of(id), Invariant::ObjectRefs, "資源の固定数が一致しない")?;
             ensure(handles > 0 || object.pins > 0, Invariant::ObjectRefs, "参照の無い資源が残っている")?;
@@ -413,7 +591,7 @@ impl Kernel {
             ensure(!satisfiable, Invariant::WaitNoLostWake, "成立している待機が登録されたまま残っている")?;
             // 「すべて」の待機は、数が 0 の対象の数で成立を判断する (自前レビュー e1d5472 §P2)。食い違えば起床を失う。
             if wait.mode == WaitMode::All {
-                let unset = count(wait.targets.iter().filter(|target| self.objects.get(**target).is_some_and(|object| object.count() == 0)));
+                let unset = self.unset_among(wait.targets.as_slice());
                 ensure(u64::from(wait.unset) == unset, Invariant::WaitNoLostWake, "「すべて」の待機が持つ、数が 0 の対象の数が、対象の今の数と合わない")?;
             }
             if let Some(booking) = wait.due {
@@ -431,9 +609,7 @@ impl Kernel {
                 )
             });
             ensure(real, Invariant::WaitOnce, "待機列に、この資源を待っていないスレッドがある")?;
-            let all = count(object.waiters.iter().filter(|waiter| {
-                self.threads.get(**waiter).is_some_and(|thread| matches!(&thread.run, Run::Blocked(wait) if wait.mode == WaitMode::All))
-            }));
+            let all = self.all_waiters_of(object);
             ensure(u64::from(object.all_waiters) == all, Invariant::WaitOnce, "資源が数える「すべて」の待機の数が、登録中の待機と合わない")?;
             ensure(object.sweep.is_none(), Invariant::WaitOnce, "待機列に詰め残した跡の印が、操作の後に残っている")?;
         }
@@ -458,6 +634,7 @@ impl Kernel {
             };
             let real = booking.is_some_and(|booking| booking.at == entry.at && booking.seq == entry.seq);
             ensure(real, Invariant::TimeOrder, "期限の列に、対応する待機もタイマも無い項目がある")?;
+            ensure(entry.seq < self.seq, Invariant::TimeOrder, "期限の登録順が、まだ配っていない番号である")?;
             ensure(booking.is_some_and(|booking| booking.place == place), Invariant::TimeOrder, "期限を持つものが覚えている列の位置が、実際の位置と違う")?;
         }
         let armed = count(self.timers.iter().filter(|(_, timer)| timer.armed.is_some()));
@@ -556,15 +733,7 @@ impl Kernel {
         let mut bytes = 0u64;
         for (id, backing) in self.backings.iter() {
             let (holds, maps, limbo, transit) = self.backing_refs(id);
-            let executable = self
-                .processes
-                .iter()
-                .map(|(_, process)| {
-                    count(process.space.maps.iter().filter(|mapping| {
-                        mapping.prot.shows_code() && matches!(mapping.source, MapSource::Backing { backing: mapped, .. } if mapped == id)
-                    }))
-                })
-                .fold(0u64, u64::saturating_add);
+            let executable = self.code_mappings(id);
             ensure(u64::from(backing.executable) == executable, Invariant::MemBackingAlive, "実体を実行できる権限で見せているマッピングの数が一致しない")?;
             let matches = u64::from(backing.holds) == holds
                 && u64::from(backing.maps) == maps
@@ -591,16 +760,9 @@ impl Kernel {
     fn audit_channels(&self) -> Result<(), Violation> {
         let mut bytes = 0u64;
         for (id, channel) in self.channels.iter() {
-            let held = |senders: bool| -> u64 {
-                self.processes
-                    .iter()
-                    .map(|(_, process)| {
-                        u64::from(if senders { process.senders.count_of(id) } else { process.receivers.count_of(id) })
-                    })
-                    .fold(0u64, u64::saturating_add)
-            };
+            let (senders, receivers) = (self.ends_held(id, End::Send), self.ends_held(id, End::Receive));
             ensure(
-                u64::from(channel.senders) == held(true) && u64::from(channel.receivers) == held(false),
+                u64::from(channel.senders) == senders && u64::from(channel.receivers) == receivers,
                 Invariant::ChannelKept,
                 "通信路の端の保持数が一致しない",
             )?;
@@ -655,7 +817,7 @@ impl Kernel {
     ///
     /// # 契約
     /// - 後: 状態から数え直した、予約しているはずの `Effect` の席の数
-    fn expected_promises(&self) -> u64 {
+    pub(crate) fn expected_promises(&self) -> u64 {
         let processes: u64 = self
             .processes
             .iter()

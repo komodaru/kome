@@ -250,6 +250,7 @@ fn audited(k: &Kernel) {
         assert!(k.due.iter().all(|entry| !entry.before(&first)), "期限の列の先頭より先の項目がある");
     }
     assert_eq!(*k.limits(), k.limits);
+    survives_a_save(k);
     let snapshot: Snapshot = k.snapshot().unwrap();
     assert_eq!(snapshot.instance(), k.instance());
     assert!(k.changed_fields(&snapshot).iter().all(|(_, changed)| !changed), "写しを取っただけで、写しと違う欄がある");
@@ -277,6 +278,22 @@ fn audited(k: &Kernel) {
         Err(Error::Refused(Refusal::PermitsLent)) => assert_ne!(k.running_count(), 0, "実行権を貸していないのに、貸していると断った"),
         Err(Error::Refused(Refusal::IoInFlight)) => assert!(k.ios.iter().any(|(_, io)| io.state.awaits_host()), "応答待ちの I/O が無いのに、あると断った"),
         Err(other) => panic!("写しを戻すのが {other:?} で失敗した"),
+    }
+}
+
+/// 実行権を貸していない状態は、書き出して読み込むと、発行元の識別の他は全ての欄が同じ状態になる。
+/// 応答待ちの I/O があってもよい。
+fn survives_a_save(k: &Kernel) {
+    match k.save() {
+        Ok(saved) => {
+            let saved: Saved = saved;
+            let other = InstanceId::new(k.instance().get().checked_add(1).unwrap());
+            let (loaded, keeper) = Kernel::load(saved.as_bytes(), other).unwrap();
+            assert_eq!(keeper.instance(), other);
+            assert_eq!(loaded, k.duplicate(k.lineage.succeeded_by(other).unwrap()).unwrap(), "読み込んだ状態が、保存した状態と違う");
+        }
+        Err(Error::Refused(Refusal::PermitsLent)) => assert_ne!(k.running_count(), 0, "実行権を貸していないのに、貸していると断った"),
+        Err(other) => panic!("書き出しが {other:?} で失敗した"),
     }
 }
 
@@ -671,6 +688,9 @@ impl Driven for IoLifecycle {
             Some(IoPhase::Published) => "Published",
             None => "Gone",
         };
+        // Effect は全て取り出してある。応答待ちの一覧は、発行してから確定するまでの要求そのもの。
+        let unanswered: Vec<IoId> = k.unanswered_ios().collect();
+        assert_eq!(!unanswered.is_empty(), matches!(state, "Issued" | "CancelRequested"), "{state} のときの応答待ちが {unanswered:?}");
         // 確定した結果が見えるのは、確定してから回収されるまでだけ。
         match (state, k.io_outcome(io)) {
             ("Settled" | "Published", Ok(Some(_))) | ("Prepared" | "Issued" | "CancelRequested", Ok(None)) | ("Gone", Err(Error::Stale(Tag::Io))) => {}
