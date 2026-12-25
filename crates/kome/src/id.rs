@@ -751,6 +751,26 @@ mod tests {
     type Things = Arena<kind::Object, u32>;
 
     /// 世代を使い切ったスロットは退役する。古い ID では読めず、書けず、取り除けず、写しにも退役のまま写る。
+    /// 世代を使い切って退役したスロットは、読み込んだ後も使い回さない。
+    #[test]
+    fn a_retired_slot_stays_retired_after_loading() {
+        let issuer = InstanceId::new(1);
+        let mut things = Things::starting_at(issuer, 2, NonZeroU32::MAX);
+        let old = things.insert(1).unwrap();
+        assert_eq!(things.remove(old), Some(1));
+        let mut out = Writer::new();
+        things.save(&mut out).unwrap();
+        let mut loaded = Things::assemble(SavedArena::load(out.as_slice()).unwrap(), issuer, 2).unwrap();
+        assert_eq!(loaded, things);
+        assert_eq!(loaded.insert(2).unwrap().slot(), 1);
+        assert_eq!(loaded.get(old), None);
+        // 空きと退役に中身は無く、4 番の種類は知らない。
+        for tag in [2, 3] {
+            assert!(matches!(Entry::<u32>::load(&[tag, 1, 0]), Err(LoadError::Malformed)));
+        }
+        assert!(matches!(Entry::<u32>::load(&[4, 0]), Err(LoadError::Newer)));
+    }
+
     #[test]
     fn a_retired_slot_stays_retired_in_a_copy() {
         let mut arena: Things = Arena::starting_at(InstanceId::new(1), 2, NonZeroU32::MAX);
