@@ -13,7 +13,7 @@
 use crate::audit::Violation;
 use crate::effect::{Effect, Effects};
 use crate::error::{Error, Refusal, Resource};
-use crate::id::{Arena, IoId, Lineage, SavedArena};
+use crate::id::{Arena, BackingId, IoId, Lineage, SavedArena};
 use crate::kernel::{DueEntry, InstanceId, Kernel};
 use crate::limits::Limits;
 use crate::runq::Waiting;
@@ -588,5 +588,16 @@ impl Kernel {
     pub fn unanswered_ios(&self) -> impl Iterator<Item = IoId> {
         let effects = &self.effects;
         self.ios.iter().filter_map(move |(id, io)| (io.state.awaits_host() && !effects.submitting(id)).then_some(id))
+    }
+
+    /// 生きている全てのメモリの実体と、その長さ。
+    ///
+    /// 実体の内容はホストが保存する。読み込んだホストは、戻した内容がこの状態と組になっているかを、これと比べて確かめる。
+    ///
+    /// # 契約
+    /// - 後: 回収していない実体を、表の順に、長さと組で返す @test(a_host_checks_its_contents_against_the_loaded_backings)
+    /// - 順序: なし
+    pub fn backings(&self) -> impl Iterator<Item = (BackingId, u64)> {
+        self.backings.iter().map(|(id, backing)| (id, backing.len))
     }
 }

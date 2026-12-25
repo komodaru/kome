@@ -6860,6 +6860,21 @@ fn a_host_keeps_its_ids_across_a_save() {
     ok!(after, after.release_object(kept(p), kept(e)));
 }
 
+/// 読み込んだ状態は、対応づけだけが残る実体も含めて、生きている実体の全てと長さを挙げる。
+#[test]
+fn a_host_checks_its_contents_against_the_loaded_backings() {
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let [held, mapped, gone] = [1, 2, 3].map(|pages| ok!(k, k.create_backing(p, pages * PAGE)));
+    let range = GuestRange::new(GuestAddr::new(PAGE), PAGE).unwrap();
+    ok!(k, k.map(p, range, MapSource::Backing { backing: mapped, offset: BackingOffset::new(0) }, Prot::READ));
+    ok!(k, k.release_backing(p, mapped));
+    ok!(k, k.release_backing(p, gone));
+    let expected = [(held, PAGE), (mapped, 2 * PAGE)];
+    assert_eq!(k.backings().collect::<Vec<_>>(), expected);
+    assert_eq!(loaded(&k, 2).backings().collect::<Vec<_>>(), expected);
+}
+
 #[test]
 fn a_lent_permit_cannot_be_saved() {
     let (mut k, _, _, _, permit) = first_of_two_lent();

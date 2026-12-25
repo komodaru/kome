@@ -263,6 +263,7 @@ crates/kome/src/process.rs#Kernel::set_quota	tla	Mappings
 crates/kome/src/process.rs#Kernel::thread_count	tla	RunPermits
 crates/kome/src/runq.rs	kani	the_lending_order_is_a_strict_total_order
 crates/kome/src/save.rs	tla	IoLifecycle
+crates/kome/src/save.rs#Kernel::backings	tla	MemBarrier
 crates/kome/src/save.rs#Kernel::load	tla	IoLifecycle
 crates/kome/src/save.rs#Kernel::save	tla	IoLifecycle
 crates/kome/src/save.rs#Kernel::unanswered_ios	tla	IoLifecycle
