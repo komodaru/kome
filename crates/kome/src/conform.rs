@@ -1386,6 +1386,7 @@ impl Driven for MemBarrier {
             Some(other) => panic!("この筋書きに無い権限: {other:?}"),
         };
         let live = k.backings.get(backing).is_some();
+        assert_eq!(k.backings().any(|(listed, _)| listed == backing), live, "生きている実体の一覧が表と合わない");
         assert_eq!(reclaimed, u32::from(!live), "回収の通知の数が、実体の有無と合わない");
         // P が持つ実体はこの一つだけである。
         let hold = !owner.backings.is_empty();
