@@ -14,7 +14,6 @@ use crate::audit::Violation;
 use crate::effect::{Effect, Effects};
 use crate::error::{Error, Refusal, Resource};
 use crate::id::{Arena, IoId, Lineage, SavedArena};
-use crate::io::IoState;
 use crate::kernel::{DueEntry, InstanceId, Kernel};
 use crate::limits::Limits;
 use crate::runq::Waiting;
@@ -252,9 +251,9 @@ pub(crate) fn record<const N: usize>(input: &[u8], numbers: [u64; N]) -> Result<
 /// - 後: 同じ番号が二つ無ければ真
 pub(crate) const fn distinct(numbers: &[u64]) -> bool {
     let mut rest = numbers;
-    while let [first, tail @ ..] = rest {
+    while let Some((first, tail)) = rest.split_first() {
         let mut others = tail;
-        while let [other, after @ ..] = others {
+        while let Some((other, after)) = others.split_first() {
             if *first == *other {
                 return false;
             }
@@ -587,10 +586,7 @@ impl Kernel {
     /// - 後: 進行状態が `Issued` か `CancelRequested` で、開始の `Effect` がキューに無い I/O を、表の順に返す @test(a_request_in_flight_is_listed_until_it_completes)
     /// - 順序: なし
     pub fn unanswered_ios(&self) -> impl Iterator<Item = IoId> {
-        self.ios
-            .iter()
-            .filter(|(_, io)| matches!(io.state, IoState::Issued | IoState::CancelRequested))
-            .map(|(id, _)| id)
-            .filter(|id| !self.effects.submitting(*id))
+        let effects = &self.effects;
+        self.ios.iter().filter_map(move |(id, io)| (io.state.awaits_host() && !effects.submitting(id)).then_some(id))
     }
 }
