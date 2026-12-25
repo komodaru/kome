@@ -127,16 +127,29 @@ pub struct Id<K: Kind> {
 }
 
 impl<K: Kind> Id<K> {
-    /// スロット番号。記録と診断のための値で、ここから ID は作れない。
+    /// ホストの保存に書いた三つの値から、書いた ID に戻す。
+    ///
+    /// ホストの状態は kome の ID を持つので、[`Kernel::save`](crate::Kernel::save) と一緒に保存するときに使う。
+    /// 発行されていない値から作った ID は、どの操作も `Stale` か `Foreign` で拒む。
     ///
     /// # 契約
-    /// - 後: 資源のスロット番号。ここから ID は作れない @test(a_resource_id_from_another_kernel_is_foreign)
+    /// - 前: 三つの値は、同じ種類の一つの ID の `slot`・`generation`・`issuer` である @caller
+    /// - 後: 書いた ID と等しい @test(a_host_keeps_its_ids_across_a_save)
+    #[must_use]
+    pub const fn saved(slot: u32, generation: NonZeroU32, issuer: InstanceId) -> Id<K> {
+        Id { slot, generation, issuer, kind: PhantomData }
+    }
+
+    /// スロット番号。記録と診断と保存のための値。
+    ///
+    /// # 契約
+    /// - 後: 資源のスロット番号 @test(a_resource_id_from_another_kernel_is_foreign)
     #[must_use]
     pub const fn slot(self) -> u32 {
         self.slot
     }
 
-    /// 世代番号。記録と診断のための値。
+    /// 世代番号。記録と診断と保存のための値。
     ///
     /// # 契約
     /// - 後: 世代番号 (0 にならない) @test(a_resource_id_from_another_kernel_is_foreign)

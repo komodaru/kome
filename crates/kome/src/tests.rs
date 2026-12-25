@@ -6843,6 +6843,23 @@ fn a_loaded_state_equals_the_saved_one_field_by_field() {
     assert_eq!(loaded(&once, 3).census(), once.census());
 }
 
+/// ホストが三つの値で保存した ID は、読み込んだ状態の同じ資源を指す。発行していない値の ID は拒まれる。
+#[test]
+fn a_host_keeps_its_ids_across_a_save() {
+    fn kept<K: Kind>(id: Id<K>) -> Id<K> {
+        Id::saved(id.slot(), core::num::NonZeroU32::new(id.generation()).unwrap(), id.issuer())
+    }
+    let mut k = kernel();
+    let (p, _) = process(&mut k);
+    let (t, _) = thread(&mut k, p);
+    let e = event(&mut k, p);
+    let mut after = loaded(&k, 2);
+    assert_eq!((kept(p), kept(t), kept(e)), (p, t, e));
+    let unborn = Id::saved(e.slot(), core::num::NonZeroU32::MAX, e.issuer());
+    assert_eq!(after.release_object(kept(p), unborn), Err(Error::Stale(Tag::Object)));
+    ok!(after, after.release_object(kept(p), kept(e)));
+}
+
 #[test]
 fn a_lent_permit_cannot_be_saved() {
     let (mut k, _, _, _, permit) = first_of_two_lent();

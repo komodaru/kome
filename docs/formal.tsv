@@ -155,6 +155,7 @@ crates/kome/src/heap.rs	kani	rebuilding_puts_any_order_into_a_heap
 crates/kome/src/id.rs	kani	a_removed_id_never_resolves_again
 crates/kome/src/id.rs#Id::generation	kani	builders_keep_what_they_were_given
 crates/kome/src/id.rs#Id::issuer	kani	builders_keep_what_they_were_given
+crates/kome/src/id.rs#Id::saved	kani	builders_keep_what_they_were_given
 crates/kome/src/id.rs#Id::slot	kani	builders_keep_what_they_were_given
 crates/kome/src/input.rs	tla	ObjectLife
 crates/kome/src/input.rs#Kernel::apply	tla	ObjectLife

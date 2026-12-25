@@ -884,6 +884,8 @@ fn builders_keep_what_they_were_given() {
     let (Ok(first), Ok(second)) = (objects.insert(()), objects.insert(())) else { return };
     let first: Id<kind::Object> = first;
     assert!(first.issuer() == issuer && first.generation() != 0 && first.slot() == 0 && second.slot() == 1);
+    let Some(generation) = core::num::NonZeroU32::new(second.generation()) else { return };
+    assert!(Id::saved(second.slot(), generation, second.issuer()) == second);
     let links: IoLinks = IoLinks::NONE;
     assert!(links.target().is_none() && links.notify().is_none());
     let linked: IoLinks = IoLinks::NONE.with_target(first).with_notify(second);
